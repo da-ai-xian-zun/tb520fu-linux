@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily local read-only btrfs snapshot timer for TB520FU
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target

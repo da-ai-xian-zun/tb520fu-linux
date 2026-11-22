@@ -2,18 +2,22 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 use crate::power_key::is_panel_on;
+use crate::sync_util::lock_unpoison;
 
 const BL_DIR: &str = "/sys/class/backlight/ktz8866-backlight";
 const HBM_PATH: &str = "/sys/class/backlight/ktz8866-backlight/hbm";
 const MAX_HBM_PATH: &str = "/sys/class/backlight/ktz8866-backlight/max_hbm";
 const BAT_TEMP_PATH: &str = "/sys/class/power_supply/qcom-battmgr-bat/temp";
 const CONF_PATH: &str = "/var/lib/tb520fu/autobright.json";
+const HBM_BUDGET_PATH: &str = "/var/lib/tb520fu/hbm-budget.json";
 
 /// KTZ8866 full-scale LED current ratios (`0x9d` = 20.4 mA ~650 nit, `0xcd` = 25.2 mA ~803 nit,
 /// `0xed` = 28.4 mA ~905 nit) from Lenovo Android DT `hbm-levels = <0x9d 0xcd 0xed>`.
@@ -25,24 +29,30 @@ const HBM_REENTER_FLOOR_S: f64 = 30.0;
 const HBM_KEEPALIVE_S: f64 = 60.0;
 const HBM_MANUAL_MAX_S: f64 = 300.0;
 
-/// Interpolated over `log10(lux + 1)`, ported 1:1 from Y700 `autobright`.
-const CURVE: [(f64, f64); 9] = [
-    (0.0, 0.06),
-    (3.0, 0.10),
-    (10.0, 0.16),
-    (40.0, 0.26),
-    (100.0, 0.36),
-    (300.0, 0.50),
-    (800.0, 0.65),
-    (2000.0, 0.82),
-    (5000.0, 1.00),
+/// Calibrated 1:1 against TB520FU factory ZUI 18.5 `mBrightnessLevelsLux` -> `mBrightnessLevelsNits`
+/// divided by KTZ8866's linear `650 nit` (`0x9d` = 20.4 mA) full-scale range, interpolated over
+/// `log10(lux + 1)`. Eliminates the ~2.3x indoor over-brightness (`~230 nits` vs `~98 nits` at
+/// `100 lux`, `+1.15 W` LED waste) caused by the earlier non-linear Y700 curve.
+const CURVE: [(f64, f64); 10] = [
+    (0.0, 0.015),
+    (5.0, 0.025),
+    (15.0, 0.046),
+    (40.0, 0.108),
+    (100.0, 0.150),
+    (180.0, 0.185),
+    (400.0, 0.231),
+    (1000.0, 0.323),
+    (2000.0, 0.523),
+    (5000.0, 1.000),
 ];
 const BAND: f64 = 0.25;
 const BRIGHTEN_S: f64 = 1.5;
 const DARKEN_S: f64 = 4.0;
 const TAU_S: f64 = 1.5;
-const MIN_FRAC: f64 = 0.02;
+const MIN_FRAC: f64 = 0.012;
 const MIN_STEP: f64 = 0.015;
+const INITIAL_SETTLE_STEP: f64 = 0.05;
+const ALS_CLAIM_ZERO_SETTLE_S: f64 = 4.0;
 const RAMP_STEPS: usize = 8;
 const RAMP_S: f64 = 0.10;
 
@@ -70,14 +80,18 @@ impl AutoBrightConf {
     }
 
     pub fn save(&self) {
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = Path::new(CONF_PATH);
         if let Some(parent) = p.parent() {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let tmp = PathBuf::from(format!("{CONF_PATH}.tmp"));
+            let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = PathBuf::from(format!("{CONF_PATH}.tmp.{}.{seq}", std::process::id()));
             if fs::write(&tmp, s).is_ok() {
-                let _ = fs::rename(&tmp, p);
+                if fs::rename(&tmp, p).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
             }
         }
     }
@@ -128,16 +142,28 @@ fn sysfs_write_brightness(raw: i64) {
 struct EdrOverride {
     user_raw: i64,
     last_req: Instant,
+    owner_id: u64,
 }
 
 static EDR: Mutex<Option<EdrOverride>> = Mutex::new(None);
+static EDR_WAKE: OnceLock<Arc<Notify>> = OnceLock::new();
+
+pub fn register_edr_wake(wake: Arc<Notify>) {
+    let _ = EDR_WAKE.set(wake);
+}
+
+fn notify_edr_wake() {
+    if let Some(w) = EDR_WAKE.get() {
+        w.notify_one();
+    }
+}
 
 /// Restore the user's brightness if niri stops refreshing its request (crash, hang).
 const EDR_WATCHDOG: Duration = Duration::from_millis(2500);
 
 /// The user's brightness (not the EDR backlight level while EDR is active).
 pub fn read_brightness() -> Option<i64> {
-    if let Some(o) = EDR.lock().unwrap().as_ref() {
+    if let Some(o) = lock_unpoison(&EDR).as_ref() {
         return Some(o.user_raw);
     }
     sysfs_read_brightness()
@@ -147,7 +173,7 @@ pub fn read_brightness() -> Option<i64> {
 pub fn write_brightness(val: i64) {
     let max = read_max_brightness();
     let clamped = val.clamp(1, max);
-    let mut edr = EDR.lock().unwrap();
+    let mut edr = lock_unpoison(&EDR);
     if let Some(o) = edr.as_mut() {
         o.user_raw = clamped;
         if sysfs_read_brightness().unwrap_or(0) < clamped {
@@ -164,7 +190,24 @@ pub fn read_backlight_raw() -> Option<i64> {
 }
 
 pub fn edr_active() -> bool {
-    EDR.lock().unwrap().is_some()
+    lock_unpoison(&EDR).is_some()
+}
+
+/// True whenever panel EDR or any HBM request/output is active and requires periodic watchdog/keepalive ticks.
+pub fn edr_or_hbm_active() -> bool {
+    if lock_unpoison(&EDR).is_some() {
+        return true;
+    }
+    if let Some(pol) = lock_unpoison(&HBM_POLICY).as_ref() {
+        if pol.applied_level > 0
+            || pol.manual_level > 0
+            || pol.edr_level > 0
+            || pol.als_level > 0
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]
@@ -192,17 +235,105 @@ fn sysfs_write_hbm(level: u8) {
     let _ = fs::write(HBM_PATH, format!("{level}\n"));
 }
 
-fn read_battery_temp_c() -> f64 {
-    fs::read_to_string(BAT_TEMP_PATH)
+fn read_skin_max_temp_c() -> Option<f64> {
+    let Ok(entries) = fs::read_dir("/sys/class/thermal") else {
+        return None;
+    };
+    let mut hottest: Option<f64> = None;
+    for e in entries.flatten() {
+        let p = e.path();
+        let Ok(ty) = fs::read_to_string(p.join("type")) else {
+            continue;
+        };
+        let t = ty.trim();
+        if !matches!(t, "quiet-therm" | "back-chg-therm" | "top-chg-therm" | "skin-msm-therm") {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(p.join("temp")) {
+            if let Ok(mc) = raw.trim().parse::<i64>() {
+                let c = (mc as f64) * 0.001;
+                if (0.0..120.0).contains(&c) {
+                    hottest = Some(hottest.map_or(c, |cur| cur.max(c)));
+                }
+            }
+        }
+    }
+    hottest
+}
+
+/// Fail-closed thermal reading for HBM safety: takes `max(battery_temp, hottest_skin_temp)`.
+/// If ALL temperature sensors fail to read/parse, returns `99.0°C` so HBM is capped to `0`
+/// instead of silently allowing 905-nit LED overdrive during an ADSP/sensor fault.
+pub(crate) fn read_hbm_guard_temp_c() -> f64 {
+    let bat = fs::read_to_string(BAT_TEMP_PATH)
         .ok()
         .and_then(|s| s.trim().parse::<i64>().ok())
         .map(|t10| (t10 as f64) * 0.1)
-        .unwrap_or(30.0)
+        .filter(|&c| (-20.0..120.0).contains(&c));
+    let skin = read_skin_max_temp_c();
+    match (bat, skin) {
+        (Some(b), Some(s)) => b.max(s),
+        (Some(b), None) => b,
+        (None, Some(s)) => s,
+        (None, None) => 99.0,
+    }
 }
 
-fn mono_secs() -> f64 {
-    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    T0.get_or_init(Instant::now).elapsed().as_secs_f64()
+/// Wall-clock-advancing `CLOCK_BOOTTIME` seconds (includes S3 suspend time so HBM cooldown is
+/// accurately credited across sleep, and persisted budget survives daemon restarts).
+fn boottime_secs() -> f64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts);
+    }
+    (ts.tv_sec as f64) + (ts.tv_nsec as f64) * 1e-9
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedHbmBudget {
+    saved_boottime_s: f64,
+    exhausted_latched: bool,
+    history: Vec<(f64, f64)>,
+}
+
+fn load_hbm_policy(now_s: f64) -> HbmPolicy {
+    let mut pol = HbmPolicy::new(now_s);
+    if let Ok(txt) = fs::read_to_string(HBM_BUDGET_PATH) {
+        if let Ok(saved) = serde_json::from_str::<PersistedHbmBudget>(&txt) {
+            // Only restore entries from the same boot (saved_boottime_s <= now_s + 1s).
+            if saved.saved_boottime_s <= now_s + 1.0 {
+                pol.history = saved.history.into_iter().collect();
+                pol.exhausted_latched = saved.exhausted_latched;
+                pol.prune_and_account(now_s);
+            }
+        }
+    }
+    pol
+}
+
+fn save_hbm_policy(pol: &HbmPolicy, now_s: f64) {
+    static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let p = Path::new(HBM_BUDGET_PATH);
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let payload = PersistedHbmBudget {
+        saved_boottime_s: now_s,
+        exhausted_latched: pol.exhausted_latched,
+        history: pol.history.iter().copied().collect(),
+    };
+    if let Ok(s) = serde_json::to_string(&payload) {
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = PathBuf::from(format!("{HBM_BUDGET_PATH}.tmp.{}.{seq}", std::process::id()));
+        if fs::write(&tmp, s).is_ok() {
+            if fs::rename(&tmp, p).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
 }
 
 /// Rolling duty-cycle & thermal safety policy for KTZ8866 High Brightness Mode (`0x15` 20.4/25.2/28.4 mA):
@@ -367,41 +498,74 @@ impl HbmPolicy {
 }
 
 static HBM_POLICY: Mutex<Option<HbmPolicy>> = Mutex::new(None);
+static HBM_LAST_SAVE_S: Mutex<f64> = Mutex::new(0.0);
 
 fn drive_hbm_locked(pol: &mut HbmPolicy, now_s: f64) -> (u8, bool) {
+    let prev_level = pol.applied_level;
     let max_hbm = read_max_hbm();
     let panel_on = is_panel_on();
-    let temp_c = read_battery_temp_c();
+    let temp_c = read_hbm_guard_temp_c();
     if let Some(lv) = pol.eval(panel_on, max_hbm, temp_c, now_s) {
         sysfs_write_hbm(lv);
     } else if !panel_on && pol.applied_level == 0 && sysfs_read_hbm() != 0 {
         sysfs_write_hbm(0);
     }
+    let level_changed = pol.applied_level != prev_level;
+    let mut last_save = lock_unpoison(&HBM_LAST_SAVE_S);
+    if level_changed || (pol.applied_level > 0 && now_s - *last_save >= 30.0) {
+        save_hbm_policy(pol, now_s);
+        *last_save = now_s;
+    }
     (pol.applied_level, pol.throttled)
 }
 
 pub fn set_manual_hbm(level: u8) {
-    let now_s = mono_secs();
-    let mut guard = HBM_POLICY.lock().unwrap();
-    let pol = guard.get_or_insert_with(|| HbmPolicy::new(now_s));
-    pol.set_manual(level, now_s);
-    let _ = drive_hbm_locked(pol, now_s);
+    let now_s = boottime_secs();
+    {
+        let mut guard = lock_unpoison(&HBM_POLICY);
+        let pol = guard.get_or_insert_with(|| load_hbm_policy(now_s));
+        pol.set_manual(level, now_s);
+        let _ = drive_hbm_locked(pol, now_s);
+    }
+    notify_edr_wake();
 }
 
 pub fn notify_als_for_hbm(autobright_on: bool, ema_lux: Option<f64>) {
-    let now_s = mono_secs();
-    let mut guard = HBM_POLICY.lock().unwrap();
-    let pol = guard.get_or_insert_with(|| HbmPolicy::new(now_s));
-    pol.update_als(autobright_on, ema_lux);
-    let _ = drive_hbm_locked(pol, now_s);
+    let now_s = boottime_secs();
+    let active = {
+        let mut guard = lock_unpoison(&HBM_POLICY);
+        let pol = guard.get_or_insert_with(|| load_hbm_policy(now_s));
+        pol.update_als(autobright_on, ema_lux);
+        let (lv, _) = drive_hbm_locked(pol, now_s);
+        lv > 0 || pol.als_level > 0
+    };
+    if active {
+        notify_edr_wake();
+    }
+}
+
+/// Clear all HBM requests (`manual`, `als`, `edr`), persist burn-in budget, and force sysfs `hbm=0`.
+/// Called on daemon shutdown so LED overdrive never stays latched unmanaged.
+pub fn clear_all_hbm() {
+    let now_s = boottime_secs();
+    let mut guard = lock_unpoison(&HBM_POLICY);
+    if let Some(pol) = guard.as_mut() {
+        pol.prune_and_account(now_s);
+        pol.manual_level = 0;
+        pol.manual_until = None;
+        pol.edr_level = 0;
+        pol.als_level = 0;
+        pol.applied_level = 0;
+        pol.throttled = false;
+        save_hbm_policy(pol, now_s);
+    }
+    sysfs_write_hbm(0);
 }
 
 pub fn hbm_status() -> (u8, u8, f64, bool) {
     let max_hbm = read_max_hbm();
     let actual = sysfs_read_hbm().min(max_hbm);
-    let throttled = HBM_POLICY
-        .lock()
-        .unwrap()
+    let throttled = lock_unpoison(&HBM_POLICY)
         .as_ref()
         .map(|p| p.throttled)
         .unwrap_or(false);
@@ -410,19 +574,23 @@ pub fn hbm_status() -> (u8, u8, f64, bool) {
 
 /// Starts or updates panel EDR with the given backlight level (never below the user's) and
 /// optional HBM boost (`0..=2`, applied only when `target == max_brightness` and policy allows).
-pub fn edr_set(raw: i64, want_hbm: u8) {
+pub fn edr_set_for_owner(owner_id: u64, raw: i64, want_hbm: u8) {
     let max = read_max_brightness();
     let target = {
-        let mut edr = EDR.lock().unwrap();
+        let mut edr = lock_unpoison(&EDR);
         let o = edr.get_or_insert_with(|| {
             let user_raw = sysfs_read_brightness().unwrap_or(max / 2).clamp(1, max);
-            eprintln!("tb520fu-daemon: panel EDR start (user brightness {user_raw})");
+            eprintln!("tb520fu-tuned: panel EDR start (user brightness {user_raw})");
             EdrOverride {
                 user_raw,
                 last_req: Instant::now(),
+                owner_id,
             }
         });
         o.last_req = Instant::now();
+        if owner_id != 0 {
+            o.owner_id = owner_id;
+        }
         let t = raw.clamp(1, max).max(o.user_raw);
         if sysfs_read_brightness() != Some(t) {
             sysfs_write_brightness(t);
@@ -431,48 +599,97 @@ pub fn edr_set(raw: i64, want_hbm: u8) {
     };
 
     let eff_edr_hbm = if target >= max { want_hbm.min(2) } else { 0 };
-    let now_s = mono_secs();
-    let mut guard = HBM_POLICY.lock().unwrap();
-    let pol = guard.get_or_insert_with(|| HbmPolicy::new(now_s));
-    pol.set_edr(eff_edr_hbm);
-    let _ = drive_hbm_locked(pol, now_s);
+    let now_s = boottime_secs();
+    {
+        let mut guard = lock_unpoison(&HBM_POLICY);
+        let pol = guard.get_or_insert_with(|| load_hbm_policy(now_s));
+        pol.set_edr(eff_edr_hbm);
+        let _ = drive_hbm_locked(pol, now_s);
+    }
+    notify_edr_wake();
 }
 
-/// Ends panel EDR, drops EDR HBM boost, and puts the user's brightness back.
-pub fn edr_end() {
+pub fn edr_set(raw: i64, want_hbm: u8) {
+    edr_set_for_owner(0, raw, want_hbm);
+}
+
+/// Ends panel EDR (optionally restricted to a matching `owner_id` so a stale disconnected client
+/// cannot clobber a newer reconnected Niri EDR session). Holds the `EDR` lock across brightness
+/// restoration to eliminate `edr_end()`/`edr_set()` TOCTOU races.
+pub fn edr_end_for_owner(owner_id: Option<u64>) {
     let restored = {
-        let mut edr = EDR.lock().unwrap();
-        edr.take().map(|o| o.user_raw)
+        let mut edr = lock_unpoison(&EDR);
+        let matches_owner = match (owner_id, edr.as_ref()) {
+            (None, Some(_)) => true,
+            (Some(want), Some(o)) => o.owner_id == want,
+            (_, None) => false,
+        };
+        if !matches_owner {
+            return;
+        }
+        let user_raw = edr.take().map(|o| o.user_raw);
+        if let Some(u) = user_raw {
+            sysfs_write_brightness(u);
+        }
+        user_raw
     };
     {
-        let now_s = mono_secs();
-        let mut guard = HBM_POLICY.lock().unwrap();
-        let pol = guard.get_or_insert_with(|| HbmPolicy::new(now_s));
+        let now_s = boottime_secs();
+        let mut guard = lock_unpoison(&HBM_POLICY);
+        let pol = guard.get_or_insert_with(|| load_hbm_policy(now_s));
         if pol.edr_level != 0 {
             pol.set_edr(0);
             let _ = drive_hbm_locked(pol, now_s);
         }
     }
     if let Some(user_raw) = restored {
-        sysfs_write_brightness(user_raw);
-        eprintln!("tb520fu-daemon: panel EDR end (brightness {user_raw})");
+        eprintln!("tb520fu-tuned: panel EDR end (brightness {user_raw})");
     }
 }
 
+pub fn edr_end() {
+    edr_end_for_owner(None);
+}
+
 pub fn edr_watchdog_tick() {
-    let expired = EDR
-        .lock()
-        .unwrap()
+    let expired = lock_unpoison(&EDR)
         .as_ref()
         .is_some_and(|o| o.last_req.elapsed() > EDR_WATCHDOG);
     if expired {
-        eprintln!("tb520fu-daemon: panel EDR watchdog expired");
+        eprintln!("tb520fu-tuned: panel EDR watchdog expired");
         edr_end();
     }
-    let now_s = mono_secs();
-    let mut guard = HBM_POLICY.lock().unwrap();
-    let pol = guard.get_or_insert_with(|| HbmPolicy::new(now_s));
+    let now_s = boottime_secs();
+    let mut guard = lock_unpoison(&HBM_POLICY);
+    let pol = guard.get_or_insert_with(|| load_hbm_policy(now_s));
+    // Skip sysfs/ADSP I/O when panel is off and HBM is already idle at 0.
+    if !is_panel_on() && pol.applied_level == 0 && pol.manual_level == 0 && pol.edr_level == 0 {
+        pol.prune_and_account(now_s);
+        return;
+    }
     let _ = drive_hbm_locked(pol, now_s);
+}
+
+/// Event-driven EDR/HBM watchdog running on `tb520fu-tuned`'s unified Tokio runtime.
+/// Parks at 0.0 Hz whenever neither EDR nor HBM is active, and ticks at 250 ms only while active.
+pub async fn run_edr_watchdog_task(shutdown: Arc<AtomicBool>, wake: Arc<Notify>) {
+    register_edr_wake(wake.clone());
+    while !shutdown.load(Ordering::Relaxed) {
+        if !edr_or_hbm_active() {
+            wake.notified().await;
+            continue;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            _ = wake.notified() => {}
+        }
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        edr_watchdog_tick();
+    }
+    edr_end();
+    clear_all_hbm();
 }
 
 pub struct AutoBrightCore {
@@ -520,6 +737,24 @@ impl AutoBrightCore {
         if self.enabled {
             self.evaluate(cur_raw, now);
         }
+    }
+
+    /// Filters uninitialized `0.0` lux reported by `iio-sensor-proxy` immediately after
+    /// `ClaimLight` before Qualcomm ADSP SSC delivers the first hardware ALS sample.
+    /// Once a positive reading arrives (or `ALS_CLAIM_ZERO_SETTLE_S` elapses in a genuinely
+    /// pitch-dark room), readings flow into [`Self::on_reading`] normally.
+    pub fn on_claimed_reading(
+        &mut self,
+        lux: f64,
+        cur_raw: Option<i64>,
+        now: f64,
+        claim_age_s: f64,
+    ) -> bool {
+        if self.ema.is_none() && lux <= 0.01 && claim_age_s < ALS_CLAIM_ZERO_SETTLE_S {
+            return false;
+        }
+        self.on_reading(lux, cur_raw, now);
+        true
     }
 
     pub fn on_screen(&mut self, on: bool, cur_raw: Option<i64>, now: f64) -> bool {
@@ -583,11 +818,17 @@ impl AutoBrightCore {
     }
 
     fn start_ramp(&mut self, lux: f64, cur_raw: Option<i64>, now: f64) {
+        let is_initial = self.ref_lux.is_none();
         self.ref_lux = Some(lux);
         self.out_since = None;
         let cur = cur_raw.unwrap_or(self.max / 2) as f64 / self.max as f64;
         let tgt = self.target_frac(lux);
-        if (tgt - cur).abs() < MIN_STEP {
+        let min_delta = if is_initial {
+            INITIAL_SETTLE_STEP
+        } else {
+            MIN_STEP
+        };
+        if (tgt - cur).abs() < min_delta {
             return;
         }
         self.ramp = (1..=RAMP_STEPS)
@@ -647,91 +888,229 @@ impl SharedAutoBright {
     }
 }
 
-pub fn spawn_autobright_task(state: Arc<Mutex<SharedAutoBright>>) {
-    std::thread::Builder::new()
-        .name("tb520fu-als".into())
-        .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            rt.block_on(async move {
-                let conn = zbus::Connection::system().await.ok();
-                let mut claimed_on_bus = false;
+/// Ambient light sensor auto-brightness task running on `tb520fu-tuned`'s unified Tokio runtime.
+/// Auto-reconnects to system D-Bus with backoff, sleeps 10s (woken immediately by `wake`) when
+/// screen is off or auto-brightness is disabled, and releases ALS cleanly on shutdown.
+pub async fn run_autobright_task(
+    state: Arc<Mutex<SharedAutoBright>>,
+    shutdown: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+) {
+    let mut conn: Option<zbus::Connection> = None;
+    let mut reconnect_backoff_s: u64 = 2;
+    let mut next_reconnect_at = Instant::now();
+    let mut claimed_on_bus = false;
+    let mut claimed_owner: Option<String> = None;
+    let mut claimed_at: Option<Instant> = None;
+    let mut owner_check_ticks: u8 = 0;
 
-                loop {
-                    let (want_claim, sleep_ms) = {
-                        let mut st = state.lock().unwrap();
-                        let now = st.now();
-                        let panel_on = is_panel_on();
-                        let cur_b = read_brightness();
-                        st.core.on_screen(panel_on, cur_b, now);
-                        if let Some(next_b) = st.core.step_timer(cur_b, now) {
-                            write_brightness(next_b);
+    while !shutdown.load(Ordering::Relaxed) {
+        let (want_claim, panel_woke, sleep_ms) = {
+            let mut st = lock_unpoison(&state);
+            let now = st.now();
+            let panel_on = is_panel_on();
+            let cur_b = read_brightness();
+            let screen_changed = st.core.on_screen(panel_on, cur_b, now);
+            let woke = screen_changed && panel_on;
+            if let Some(next_b) = st.core.step_timer(cur_b, now) {
+                write_brightness(next_b);
+            }
+            let want = st.core.enabled && panel_on;
+            let ms = if !st.core.ramp.is_empty() {
+                95
+            } else if want && st.core.ema.is_none() {
+                250
+            } else if want {
+                750
+            } else {
+                // Panel off or autobright disabled: low-power 10s check, woken immediately on resume/IPC
+                10_000
+            };
+            (want, woke, ms)
+        };
+
+        if panel_woke {
+            claimed_at = Some(Instant::now());
+        }
+
+        if conn.is_none() && (want_claim || claimed_on_bus) && Instant::now() >= next_reconnect_at {
+            match zbus::Connection::system().await {
+                Ok(c) => {
+                    conn = Some(c);
+                    reconnect_backoff_s = 2;
+                }
+                Err(e) => {
+                    eprintln!("tb520fu-tuned[als]: system D-Bus connect failed ({e}), retrying in {reconnect_backoff_s}s");
+                    next_reconnect_at = Instant::now() + Duration::from_secs(reconnect_backoff_s);
+                    reconnect_backoff_s = (reconnect_backoff_s * 2).min(30);
+                }
+            }
+        }
+
+        let mut bus_broken = false;
+        if let Some(c) = &conn {
+            // Check SensorProxy owner periodically (~every 10 ticks = 7.5s) instead of every 750ms
+            // to halve idle D-Bus wakeups while still recovering rapidly from iio-sensor-proxy restarts.
+            if claimed_on_bus && owner_check_ticks == 0 {
+                match c
+                    .call_method(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        Some("org.freedesktop.DBus"),
+                        "GetNameOwner",
+                        &("net.hadess.SensorProxy",),
+                    )
+                    .await
+                {
+                    Ok(r) => {
+                        let cur_owner = r.body().deserialize::<String>().ok();
+                        if cur_owner.is_none() || cur_owner != claimed_owner {
+                            claimed_on_bus = false;
+                            claimed_owner = None;
+                            claimed_at = None;
+                            let mut st = lock_unpoison(&state);
+                            st.claimed = false;
+                            st.core.ema = None;
+                            st.core.ref_lux = None;
                         }
-                        let want = st.core.enabled && panel_on;
-                        let ms = if !st.core.ramp.is_empty() {
-                            95
-                        } else if want {
-                            750
+                    }
+                    Err(zbus::Error::InputOutput(_)) => {
+                        bus_broken = true;
+                    }
+                    Err(_) => {
+                        claimed_on_bus = false;
+                        claimed_owner = None;
+                        claimed_at = None;
+                        let mut st = lock_unpoison(&state);
+                        st.claimed = false;
+                        st.core.ema = None;
+                        st.core.ref_lux = None;
+                    }
+                }
+            }
+            if claimed_on_bus {
+                owner_check_ticks = (owner_check_ticks + 1) % 10;
+            } else {
+                owner_check_ticks = 0;
+            }
+
+            if !bus_broken && want_claim != claimed_on_bus {
+                let method = if want_claim {
+                    "ClaimLight"
+                } else {
+                    "ReleaseLight"
+                };
+                match c
+                    .call_method(
+                        Some("net.hadess.SensorProxy"),
+                        "/net/hadess/SensorProxy",
+                        Some("net.hadess.SensorProxy"),
+                        method,
+                        &(),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        claimed_on_bus = want_claim;
+                        if want_claim {
+                            claimed_at = Some(Instant::now());
+                            claimed_owner = c
+                                .call_method(
+                                    Some("org.freedesktop.DBus"),
+                                    "/org/freedesktop/DBus",
+                                    Some("org.freedesktop.DBus"),
+                                    "GetNameOwner",
+                                    &("net.hadess.SensorProxy",),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|r| r.body().deserialize::<String>().ok());
                         } else {
-                            2000
-                        };
-                        (want, ms)
-                    };
-
-                    if let Some(c) = &conn {
-                        if want_claim != claimed_on_bus {
-                            let method = if want_claim { "ClaimLight" } else { "ReleaseLight" };
-                            let ok = c
-                                .call_method(
-                                    Some("net.hadess.SensorProxy"),
-                                    "/net/hadess/SensorProxy",
-                                    Some("net.hadess.SensorProxy"),
-                                    method,
-                                    &(),
-                                )
-                                .await
-                                .is_ok();
-                            if ok {
-                                claimed_on_bus = want_claim;
-                                state.lock().unwrap().claimed = claimed_on_bus;
-                            }
+                            claimed_at = None;
+                            claimed_owner = None;
                         }
+                        lock_unpoison(&state).claimed = claimed_on_bus;
+                    }
+                    Err(zbus::Error::InputOutput(_)) => {
+                        bus_broken = true;
+                    }
+                    Err(_) => {}
+                }
+            }
 
-                        if claimed_on_bus {
-                            if let Ok(reply) = c
-                                .call_method(
-                                    Some("net.hadess.SensorProxy"),
-                                    "/net/hadess/SensorProxy",
-                                    Some("org.freedesktop.DBus.Properties"),
-                                    "Get",
-                                    &("net.hadess.SensorProxy", "LightLevel"),
-                                )
-                                .await
-                            {
-                                if let Ok(val) = reply.body().deserialize::<zbus::zvariant::OwnedValue>() {
-                                    if let Ok(lux) = f64::try_from(val) {
-                                        let (ab_en, ema_lux) = {
-                                            let mut st = state.lock().unwrap();
-                                            st.last_lux = lux;
-                                            let now = st.now();
-                                            let cur_b = read_brightness();
-                                            st.core.on_reading(lux, cur_b, now);
-                                            (st.core.enabled, st.core.ema)
-                                        };
-                                        notify_als_for_hbm(ab_en, ema_lux);
+            if !bus_broken && claimed_on_bus {
+                match c
+                    .call_method(
+                        Some("net.hadess.SensorProxy"),
+                        "/net/hadess/SensorProxy",
+                        Some("org.freedesktop.DBus.Properties"),
+                        "Get",
+                        &("net.hadess.SensorProxy", "LightLevel"),
+                    )
+                    .await
+                {
+                    Ok(reply) => {
+                        if let Ok(val) = reply.body().deserialize::<zbus::zvariant::OwnedValue>() {
+                            if let Ok(lux) = f64::try_from(val) {
+                                let claim_age_s = claimed_at
+                                    .map(|t| t.elapsed().as_secs_f64())
+                                    .unwrap_or(ALS_CLAIM_ZERO_SETTLE_S);
+                                let mut accepted = None;
+                                {
+                                    let mut st = lock_unpoison(&state);
+                                    let now = st.now();
+                                    let cur_b = read_brightness();
+                                    if st.core.on_claimed_reading(lux, cur_b, now, claim_age_s) {
+                                        st.last_lux = lux;
+                                        accepted = Some((st.core.enabled, st.core.ema));
                                     }
+                                }
+                                if let Some((ab_en, ema_lux)) = accepted {
+                                    notify_als_for_hbm(ab_en, ema_lux);
                                 }
                             }
                         }
                     }
-
-                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    Err(zbus::Error::InputOutput(_)) => {
+                        bus_broken = true;
+                    }
+                    Err(_) => {}
                 }
-            });
-        })
-        .ok();
+            }
+        }
+
+        if bus_broken {
+            conn = None;
+            claimed_on_bus = false;
+            claimed_owner = None;
+            claimed_at = None;
+            let mut st = lock_unpoison(&state);
+            st.claimed = false;
+            st.core.ema = None;
+            st.core.ref_lux = None;
+            next_reconnect_at = Instant::now() + Duration::from_secs(reconnect_backoff_s);
+            reconnect_backoff_s = (reconnect_backoff_s * 2).min(30);
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+            _ = wake.notified() => {}
+        }
+    }
+
+    if claimed_on_bus {
+        if let Some(c) = &conn {
+            let _ = c
+                .call_method(
+                    Some("net.hadess.SensorProxy"),
+                    "/net/hadess/SensorProxy",
+                    Some("net.hadess.SensorProxy"),
+                    "ReleaseLight",
+                    &(),
+                )
+                .await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -740,8 +1119,9 @@ mod tests {
 
     #[test]
     fn curve_hysteresis_and_owner_learning_work() {
-        assert!((curve(0.0) - 0.06).abs() < 1e-6);
-        assert!((curve(300.0) - 0.50).abs() < 0.02);
+        assert!((curve(0.0) - 0.015).abs() < 1e-6);
+        assert!((curve(100.0) - 0.150).abs() < 1e-6);
+        assert!((curve(400.0) - 0.231).abs() < 1e-6);
         assert!((curve(5000.0) - 1.0).abs() < 1e-6);
 
         let conf = AutoBrightConf {
@@ -749,11 +1129,11 @@ mod tests {
             factor: 1.0,
         };
         let mut core = AutoBrightCore::new(&conf, 2000, true, 0.0);
-        // Initial reading at 300 lux when screen is at 200 (10%) -> starts 8-step ramp immediately!
-        core.on_reading(300.0, Some(200), 0.0);
+        // Initial reading at 400 lux when screen is at 120 (6%) -> starts 8-step ramp immediately!
+        core.on_reading(400.0, Some(120), 0.0);
         assert_eq!(core.ramp.len(), 8);
 
-        let mut last = 200;
+        let mut last = 120;
         let mut t = 0.0;
         while !core.ramp.is_empty() {
             t += 0.11;
@@ -761,16 +1141,19 @@ mod tests {
                 last = v;
             }
         }
-        assert!((last - 1000).abs() <= 20, "300 lux at factor 1.0 -> ~50% (1000/2000), got {last}");
+        assert!(
+            (last - 462).abs() <= 15,
+            "400 lux at factor 1.0 -> ~23.1% (462/2000), got {last}"
+        );
 
         // Small +15% lux wobble inside +-25% band -> no ramp
-        core.on_reading(340.0, Some(last), t + 2.0);
+        core.on_reading(450.0, Some(last), t + 2.0);
         assert!(core.ramp.is_empty());
 
-        // Owner drags slider to 1400 (70%) at ~340 lux -> learns factor > 1.3
-        let learned = core.learn_owner_choice(1400);
+        // Owner drags slider to 700 (35%) at ~450 lux -> learns factor > 1.35
+        let learned = core.learn_owner_choice(700);
         assert!(learned.is_some());
-        assert!(core.factor > 1.25 && core.factor < 1.50);
+        assert!(core.factor > 1.30 && core.factor < 1.65);
     }
 
     #[test]
@@ -810,5 +1193,31 @@ mod tests {
         assert_eq!(pol.eval(true, 2, 42.0, 1836.0), Some(1));
         assert_eq!(pol.eval(true, 2, 44.0, 1837.0), Some(0));
         assert!(pol.throttled);
+    }
+
+    #[test]
+    fn cold_start_ignores_uninitialized_zero_lux_and_preserves_saved_brightness() {
+        let conf = AutoBrightConf {
+            enabled: true,
+            factor: 1.0,
+        };
+        let mut core = AutoBrightCore::new(&conf, 2047, true, 0.0);
+        // Uninitialized 0.0 lux from iio-sensor-proxy during first 2.5s after ClaimLight:
+        assert!(!core.on_claimed_reading(0.0, Some(295), 0.1, 0.1));
+        assert!(!core.on_claimed_reading(0.0, Some(295), 1.5, 1.5));
+        assert!(core.ema.is_none());
+        assert!(core.ramp.is_empty());
+
+        // First real ADSP sample (82 lux) arrives at 2.1s -> accepted directly without 0.0 poisoning,
+        // and since saved brightness 295 (14.4%) is already within 5% of target (~14.1%), zero ramp!
+        assert!(core.on_claimed_reading(82.0, Some(295), 2.1, 2.1));
+        assert_eq!(core.ema, Some(82.0));
+        assert!(core.ramp.is_empty());
+
+        // Genuine pitch-dark room (0.0 lux sustained >= 4.0s) still ramps down cleanly:
+        let mut dark_core = AutoBrightCore::new(&conf, 2047, true, 0.0);
+        assert!(!dark_core.on_claimed_reading(0.0, Some(295), 1.0, 1.0));
+        assert!(dark_core.on_claimed_reading(0.0, Some(295), 4.1, 4.1));
+        assert_eq!(dark_core.ramp.len(), RAMP_STEPS);
     }
 }

@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use zbus::zvariant::Value;
 
+use crate::config::{self, UnifiedConfig};
+
 pub const ACCENT_IDS: [&str; 6] = ["blue", "indigo", "teal", "amber", "rose", "emerald"];
 pub const ACCENT_LABELS: [&str; 6] = [
     "经典钴蓝",
@@ -50,6 +52,10 @@ fn default_presets() -> Vec<u8> {
     vec![33, 50, 67, 100]
 }
 
+fn default_launch_mode() -> String {
+    "new-col".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShellPrefsDto {
     #[serde(default)]
@@ -85,43 +91,68 @@ pub struct ShellPrefsDto {
     #[serde(default)]
     pub reading_mode: bool,
     #[serde(default = "default_true")]
-    pub high_refresh_144: bool,
+    #[serde(alias = "high_refresh_144")]
+    pub high_refresh: bool,
     #[serde(default)]
     pub pen_corners: bool,
     #[serde(default)]
     pub pen_orb: bool,
     #[serde(default = "default_presets")]
     pub win_width_presets: Vec<u8>,
+    #[serde(default = "default_true")]
+    pub aspect_locked_presets: bool,
+    #[serde(default)]
+    pub keep_awake: bool,
+    #[serde(default = "default_true")]
+    pub keep_awake_persist: bool,
+    #[serde(default = "default_true")]
+    pub dsi_hdr: bool,
+    #[serde(default)]
+    pub cc_tiles: Vec<String>,
+    #[serde(default)]
+    pub favorites: Vec<String>,
+    #[serde(default = "default_launch_mode")]
+    pub launch_mode: String,
 }
 
 impl Default for ShellPrefsDto {
     fn default() -> Self {
-        Self {
-            skin: "glass-dark".into(),
-            accent: default_accent(),
-            wallpaper: default_wallpaper(),
-            auto_rotate: true,
-            dnd: false,
-            dnd_fullscreen: true,
-            dnd_schedule_enabled: false,
-            dnd_start: default_dnd_start(),
-            dnd_end: default_dnd_end(),
-            lock_notif_mode: default_lock_notif_mode(),
-            banner_timeout_ms: default_banner_timeout_ms(),
-            seen_notif_apps: default_seen_notif_apps(),
-            muted_notif_apps: Vec::new(),
-            standby_companion: true,
-            night_light: false,
-            reading_mode: false,
-            high_refresh_144: true,
-            pen_corners: false,
-            pen_orb: false,
-            win_width_presets: default_presets(),
-        }
+        Self::from_unified(&UnifiedConfig::default())
     }
 }
 
 impl ShellPrefsDto {
+    pub fn from_unified(c: &UnifiedConfig) -> Self {
+        Self {
+            skin: c.appearance.skin.clone(),
+            accent: c.appearance.accent.clone(),
+            wallpaper: c.appearance.wallpaper.clone(),
+            auto_rotate: c.display.auto_rotate,
+            dnd: c.notifications.dnd,
+            dnd_fullscreen: c.notifications.dnd_fullscreen,
+            dnd_schedule_enabled: c.notifications.dnd_schedule_enabled,
+            dnd_start: c.notifications.dnd_start.clone(),
+            dnd_end: c.notifications.dnd_end.clone(),
+            lock_notif_mode: c.notifications.lock_notif_mode.clone(),
+            banner_timeout_ms: c.notifications.banner_timeout_ms,
+            seen_notif_apps: c.notifications.seen_apps.clone(),
+            muted_notif_apps: c.notifications.muted_apps.clone(),
+            standby_companion: c.power.standby_companion,
+            night_light: c.display.night_light,
+            reading_mode: c.display.reading_mode,
+            high_refresh: c.display.high_refresh,
+            pen_corners: c.input.pen_corners,
+            pen_orb: c.input.pen_orb,
+            win_width_presets: c.window.width_presets.clone(),
+            aspect_locked_presets: c.window.aspect_locked_presets,
+            keep_awake: c.power.keep_awake,
+            keep_awake_persist: c.power.keep_awake_persist,
+            dsi_hdr: c.display.hdr,
+            cc_tiles: c.control_center.tiles.clone(),
+            favorites: c.control_center.favorites.clone(),
+            launch_mode: c.window.launch_mode.clone(),
+        }
+    }
     pub fn is_light_skin(&self) -> bool {
         matches!(self.skin.as_str(), "glass-light" | "solid-light")
     }
@@ -151,22 +182,199 @@ impl ShellPrefsDto {
     }
 }
 
-pub async fn get_shell_prefs(conn: &zbus::Connection) -> Option<ShellPrefsDto> {
-    let reply = conn
-        .call_method(
-            Some("fyi.tb520fu.Shell"),
-            "/Shell",
-            Some("fyi.tb520fu.Shell"),
-            "GetPrefs",
-            &(),
-        )
-        .await
-        .ok()?;
-    let json_str: String = reply.body().deserialize().ok()?;
-    serde_json::from_str(&json_str).ok()
+pub async fn get_shell_prefs(_conn: &zbus::Connection) -> Option<ShellPrefsDto> {
+    Some(ShellPrefsDto::from_unified(&config::load_or_migrate()))
+}
+
+pub fn parse_bool_pref(s: &str) -> Option<bool> {
+    match s.trim() {
+        "true" | "1" | "\"true\"" => Some(true),
+        "false" | "0" | "\"false\"" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_b(s: &str) -> Option<bool> {
+    parse_bool_pref(s)
+}
+
+fn parse_s(s: &str) -> String {
+    serde_json::from_str::<String>(s).unwrap_or_else(|_| s.trim_matches('"').to_string())
+}
+
+pub fn parse_width_presets_input(raw: &str) -> Option<Vec<u8>> {
+    let trimmed = raw.trim();
+    let nums: Vec<u16> = if let Ok(v) = serde_json::from_str::<Vec<u16>>(trimmed) {
+        v
+    } else if let Ok(s) = serde_json::from_str::<String>(trimmed) {
+        s.split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .map(|t| t.trim_end_matches('%').parse::<u16>())
+            .collect::<Result<Vec<u16>, _>>()
+            .ok()?
+    } else {
+        trimmed
+            .trim_matches(|c| c == '[' || c == ']')
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .map(|t| t.trim_end_matches('%').parse::<u16>())
+            .collect::<Result<Vec<u16>, _>>()
+            .ok()?
+    };
+    let mut cleaned: Vec<u8> = nums.into_iter().map(|n| n.clamp(20, 100) as u8).collect();
+    cleaned.sort_unstable();
+    cleaned.dedup();
+    if !(2..=5).contains(&cleaned.len()) {
+        return None;
+    }
+    Some(cleaned)
+}
+
+pub fn parse_hm_minutes(hm: &str) -> Option<u16> {
+    let (h_s, m_s) = hm.trim().split_once(':')?;
+    let h: u16 = h_s.parse().ok()?;
+    let m: u16 = m_s.parse().ok()?;
+    if h >= 24 || m >= 60 {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
+pub fn is_hm_in_window(now_mins: u16, start_hm: &str, end_hm: &str) -> bool {
+    let Some(s) = parse_hm_minutes(start_hm) else {
+        return false;
+    };
+    let Some(e) = parse_hm_minutes(end_hm) else {
+        return false;
+    };
+    if s == e {
+        return false;
+    }
+    if s < e {
+        now_mins >= s && now_mins < e
+    } else {
+        // Overnight span (e.g., 23:00 -> 07:30)
+        now_mins >= s || now_mins < e
+    }
+}
+
+/// Single source of truth for shell-pref key/value validation + `UnifiedConfig` update.
+/// Shared by the shell (`ShellPrefs::apply_set_pref`) and settings (`set_shell_pref`).
+/// Returns `false` (no mutation) on unknown key or invalid value. Strict rules mirror
+/// the shell's original validator (reject, don't silently normalize, bad input).
+pub fn apply_pref_kv(c: &mut UnifiedConfig, key: &str, value_json: &str) -> bool {
+    let t = value_json.trim();
+    match key.trim() {
+        "skin" => {
+            let s = parse_s(t);
+            if !matches!(s.trim(), "glass-light" | "glass-dark" | "solid-light" | "solid-dark") {
+                return false;
+            }
+            c.appearance.skin = s.trim().to_string();
+        }
+        "accent" => {
+            let s = parse_s(t);
+            if !ACCENT_IDS.contains(&s.trim()) {
+                return false;
+            }
+            c.appearance.accent = s.trim().to_string();
+        }
+        "wallpaper" => {
+            let s = parse_s(t);
+            let clean = s.trim();
+            if clean.is_empty() || clean.len() > 512 {
+                return false;
+            }
+            c.appearance.wallpaper = clean.to_string();
+        }
+        "auto_rotate" => { let Some(b) = parse_b(t) else { return false; }; c.display.auto_rotate = b; }
+        "night_light" => { let Some(b) = parse_b(t) else { return false; }; c.display.night_light = b; }
+        "reading_mode" => { let Some(b) = parse_b(t) else { return false; }; c.display.reading_mode = b; }
+        "high_refresh" | "high_refresh_144" => { let Some(b) = parse_b(t) else { return false; }; c.display.high_refresh = b; }
+        "dsi_hdr" | "hdr" => { let Some(b) = parse_b(t) else { return false; }; c.display.hdr = b; }
+        "standby_companion" => { let Some(b) = parse_b(t) else { return false; }; c.power.standby_companion = b; }
+        "keep_awake" => { let Some(b) = parse_b(t) else { return false; }; c.power.keep_awake = b; }
+        "keep_awake_persist" => { let Some(b) = parse_b(t) else { return false; }; c.power.keep_awake_persist = b; }
+        "dnd" => { let Some(b) = parse_b(t) else { return false; }; c.notifications.dnd = b; }
+        "dnd_fullscreen" => { let Some(b) = parse_b(t) else { return false; }; c.notifications.dnd_fullscreen = b; }
+        "dnd_schedule_enabled" => { let Some(b) = parse_b(t) else { return false; }; c.notifications.dnd_schedule_enabled = b; }
+        "pen_corners" => { let Some(b) = parse_b(t) else { return false; }; c.input.pen_corners = b; }
+        "pen_orb" => { let Some(b) = parse_b(t) else { return false; }; c.input.pen_orb = b; }
+        "aspect_locked_presets" => { let Some(b) = parse_b(t) else { return false; }; c.window.aspect_locked_presets = b; }
+        "launch_mode" => {
+            let s = parse_s(t);
+            if !matches!(s.trim(), "new-col" | "stack" | "new-ws") {
+                return false;
+            }
+            c.window.launch_mode = s.trim().to_string();
+        }
+        "win_width_presets" | "width_presets" => {
+            let Some(p) = parse_width_presets_input(t) else { return false; };
+            c.window.width_presets = p;
+        }
+        "cc_tiles" => {
+            let Ok(v) = serde_json::from_str::<Vec<String>>(t) else { return false; };
+            c.control_center.tiles = config::normalize_cc_tiles(&v);
+        }
+        "favorites" => {
+            let Ok(v) = serde_json::from_str::<Vec<String>>(t) else { return false; };
+            c.control_center.favorites = v;
+        }
+        "dnd_start" => {
+            let s = parse_s(t);
+            if parse_hm_minutes(&s).is_none() {
+                return false;
+            }
+            c.notifications.dnd_start = s.trim().to_string();
+        }
+        "dnd_end" => {
+            let s = parse_s(t);
+            if parse_hm_minutes(&s).is_none() {
+                return false;
+            }
+            c.notifications.dnd_end = s.trim().to_string();
+        }
+        "lock_notif_mode" => {
+            let s = parse_s(t);
+            if !matches!(s.trim(), "full" | "redact" | "hide") {
+                return false;
+            }
+            c.notifications.lock_notif_mode = s.trim().to_string();
+        }
+        "banner_timeout_ms" => {
+            let Ok(ms) = t.trim_matches('"').parse::<u32>() else { return false; };
+            c.notifications.banner_timeout_ms = ms.clamp(1500, 15000);
+        }
+        "muted_notif_apps" => {
+            let Ok(v) = serde_json::from_str::<Vec<String>>(t) else { return false; };
+            c.notifications.muted_apps = v;
+        }
+        "seen_notif_apps" => {
+            let Ok(v) = serde_json::from_str::<Vec<String>>(t) else { return false; };
+            c.notifications.seen_apps = v;
+        }
+        _ => return false,
+    }
+    true
 }
 
 pub async fn set_shell_pref(conn: &zbus::Connection, key: &str, value_json: &str) -> bool {
+    if key.trim() == "skin" {
+        let s = parse_s(value_json.trim());
+        if matches!(
+            s.trim(),
+            "glass-light" | "glass-dark" | "solid-light" | "solid-dark"
+        ) {
+            config::sync_desktop_color_scheme(s.trim());
+        }
+    }
+    let mut handled = true;
+    let res = config::mutate(|c| {
+        handled = apply_pref_kv(c, key, value_json);
+    });
+    if handled && res.is_ok() {
+        return true;
+    }
     let Ok(reply) = conn
         .call_method(
             Some("fyi.tb520fu.Shell"),

@@ -7,6 +7,14 @@
 #     src-dir      make-hwlayer.sh output (hwlayer.tar.zst, secrets.tar.zst, bluez-debs.tar,
 #                  debian.pwhash); niri config, shell and user units come from ../../desktop
 # Re-runnable: every step either checks first or overwrites with the same content.
+#
+# !!! DEPRECATED (2026-11-21) — DO NOT RUN !!!
+# Builds the SUPERSEDED Quickshell/squeekboard/wvkbd desktop + libcamera 0.7.
+# Current system uses the Rust stack (desktop-rust/: tb520fu-shell/osk/settings)
+# + libcamera 0.8 in /opt/libcamera-tb520fu. Recovery is via btrfs backup restore,
+# NOT from-scratch deploy. Kept for historical reference.
+echo 'deploy-daily.sh is DEPRECATED (Quickshell era). Restore from a btrfs backup instead.' >&2
+exit 1
 set -eu
 T=$(realpath "$1"); SRC=$(realpath "$2")
 DESKDIR=$(realpath "$(dirname "$0")/../../desktop")   # shell, niri config, user units (in the repo)

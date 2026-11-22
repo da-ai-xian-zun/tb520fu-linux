@@ -13,7 +13,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use tokio::sync::{mpsc, oneshot};
 
 use tb520fu_sys::audio::{self, AudioState};
-use tb520fu_sys::bluetooth::{self, BtState, PairingPrompt};
+use tb520fu_sys::bluetooth::{self, BtPenTracker, BtState, PairingPrompt};
 use tb520fu_sys::daemon::{self, BatterySnapshot, DaemonStatus, FormattedSuspendRow};
 use tb520fu_sys::default_apps::{self, AppRole, DefaultAppsSnapshot};
 use tb520fu_sys::niri_cfg::{self, NiriDisplaySnapshot, NiriManagedPrefs};
@@ -247,7 +247,7 @@ fn apply_shell_prefs_to_ui(ui: &MainWindow, prefs: &ShellPrefsDto) {
 
     ui.set_night_light(prefs.night_light);
     ui.set_reading_mode(prefs.reading_mode);
-    ui.set_high_refresh(prefs.high_refresh_144);
+    ui.set_high_refresh(prefs.high_refresh);
     ui.set_auto_rotate(prefs.auto_rotate);
     ui.set_pen_corners(prefs.pen_corners);
     ui.set_pen_orb(prefs.pen_orb);
@@ -259,6 +259,9 @@ fn apply_shell_prefs_to_ui(ui: &MainWindow, prefs: &ShellPrefsDto) {
     };
     ui.set_presets_idx(p_idx as i32);
     ui.set_presets_label(PRESET_LABELS[p_idx].into());
+    ui.set_aspect_locked_presets(prefs.aspect_locked_presets);
+    ui.set_keep_awake(prefs.keep_awake);
+    ui.set_keep_awake_persist(prefs.keep_awake_persist);
 
     // Notifications & Focus
     ui.set_dnd(prefs.dnd);
@@ -327,6 +330,13 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &FullSnapshot) {
         ui.set_hbm_idx(d.hbm.min(2) as i32);
     }
     ui.set_dsi_hdr(snap.niri_prefs.dsi_hdr);
+    ui.set_aspect_locked_presets(snap.niri_prefs.aspect_locked_presets);
+    let center_idx = match snap.niri_prefs.center_focused_column.as_str() {
+        "on-overflow" => 1,
+        "always" => 2,
+        _ => 0,
+    };
+    ui.set_center_col_idx(center_idx);
 
     // Display scale & external monitor
     let cur_scale = snap.niri_out.dsi_scale;
@@ -349,7 +359,7 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &FullSnapshot) {
         format!(
             "{:.2}× · {}",
             cur_scale,
-            if prefs.high_refresh_144 { "120Hz" } else { "60Hz" }
+            if prefs.high_refresh { "120Hz" } else { "60Hz" }
         )
         .replace(".00", "")
         .into(),
@@ -594,6 +604,41 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &FullSnapshot) {
         .position(|p| *p == snap.power_profile)
         .unwrap_or(1) as i32;
     ui.set_profile_idx(prof_idx);
+    let (prof_detail, prof_throttled) = if let Some(d) = &snap.daemon {
+        let temp_suffix = if d.skin_temp_c > 5.0 {
+            format!(" · 机身 {:.1}°C", d.skin_temp_c)
+        } else {
+            String::new()
+        };
+        if d.thermal_throttled {
+            (
+                format!("机身偏热{temp_suffix}，已温和限制峰值功耗 · 后台任务不限核"),
+                true,
+            )
+        } else {
+            let eas_tag = if d.eas_enabled {
+                "EAS 异构选核"
+            } else {
+                "schedutil 自适应"
+            };
+            let desc = match prof_idx {
+                0 => format!("已限制甜点频率上限 (2.25 GHz){temp_suffix} · 延长离电续航"),
+                2 => {
+                    if snap.bat.bypass_active {
+                        format!("旁路直供工作站态 · 全核 3.30 GHz 零损耗释放{temp_suffix}")
+                    } else {
+                        format!("提高交互响应下限 · 全核 3.30 GHz 满血释放{temp_suffix}")
+                    }
+                }
+                _ => format!("{eas_tag} · 后台编译全核满速{temp_suffix}"),
+            };
+            (desc, false)
+        }
+    } else {
+        (String::new(), false)
+    };
+    ui.set_profile_detail(prof_detail.into());
+    ui.set_profile_throttled(prof_throttled);
     let lock_idx = LOCK_SECS_CHOICES
         .iter()
         .position(|&s| s == snap.idle.lock_secs)
@@ -721,9 +766,30 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &FullSnapshot) {
     ui.set_boot_switch_ready(snap.boot_switch_ready);
 }
 
+struct SnapshotCaches {
+    wifi_dev: Option<zbus::zvariant::OwnedObjectPath>,
+    bt_tracker: BtPenTracker,
+    audio: Option<AudioState>,
+    default_apps: Option<DefaultAppsSnapshot>,
+}
+
+impl SnapshotCaches {
+    fn new() -> Self {
+        Self {
+            wifi_dev: None,
+            bt_tracker: BtPenTracker::new(),
+            audio: None,
+            default_apps: None,
+        }
+    }
+}
+
 async fn collect_full_snapshot(
     sys_bus: Option<&zbus::Connection>,
     ses_bus: Option<&zbus::Connection>,
+    caches: &mut SnapshotCaches,
+    refresh_audio_nodes: bool,
+    refresh_default_apps: bool,
 ) -> FullSnapshot {
     let daemon_st = daemon::get_status().ok();
     let charge_lim = daemon_st.as_ref().map(|d| d.charge_limit).unwrap_or(90);
@@ -738,11 +804,11 @@ async fn collect_full_snapshot(
         None => None,
     };
     let wifi = match sys_bus {
-        Some(c) => wifi::get_wifi_state(c).await,
+        Some(c) => wifi::get_wifi_state_cached(c, &mut caches.wifi_dev, true).await,
         None => WifiState::default(),
     };
     let bt = match sys_bus {
-        Some(c) => bluetooth::get_bt_state(c, pen_docked_lvl).await,
+        Some(c) => bluetooth::get_bt_state_tracked(c, pen_docked_lvl, &mut caches.bt_tracker).await,
         None => BtState::default(),
     };
     let power_profile = match sys_bus {
@@ -754,13 +820,41 @@ async fn collect_full_snapshot(
         None => SystemSummary::default(),
     };
 
-    let audio = audio::get_audio_state();
+    let audio = if refresh_audio_nodes || caches.audio.is_none() {
+        let full = audio::get_audio_state();
+        caches.audio = Some(full.clone());
+        full
+    } else {
+        let levels = audio::read_default_levels_async().await;
+        let cached = caches.audio.as_mut().unwrap();
+        if let Some(v) = levels.out_vol_pct {
+            cached.out_vol_pct = v;
+        }
+        if let Some(m) = levels.out_muted {
+            cached.out_muted = m;
+        }
+        if let Some(v) = levels.mic_vol_pct {
+            cached.mic_vol_pct = v;
+        }
+        if let Some(m) = levels.mic_muted {
+            cached.mic_muted = m;
+        }
+        cached.clone()
+    };
+
+    let default_apps = if refresh_default_apps || caches.default_apps.is_none() {
+        let fresh = default_apps::query_default_apps();
+        caches.default_apps = Some(fresh.clone());
+        fresh
+    } else {
+        caches.default_apps.clone().unwrap()
+    };
+
     let idle = power_idle::load_idle_config();
     let suspend_logs = daemon::read_suspend_logs(5);
     let niri_prefs = niri_cfg::load_managed_prefs();
     let niri_out = niri_cfg::query_niri_outputs();
     let osk_ime = osk_ime::load_osk_ime_state();
-    let default_apps = default_apps::query_default_apps();
     let boot_switch_ready =
         std::path::Path::new("/usr/local/sbin/reboot-to-android").exists() || daemon_st.is_some();
 
@@ -860,7 +954,17 @@ fn spawn_backend_worker(
                     }
                 }
 
-                let snap0 = collect_full_snapshot(sys_bus.as_ref(), ses_bus.as_ref()).await;
+                let mut caches = SnapshotCaches::new();
+                let mut active_page = initial_page.clone();
+
+                let snap0 = collect_full_snapshot(
+                    sys_bus.as_ref(),
+                    ses_bus.as_ref(),
+                    &mut caches,
+                    true,
+                    true,
+                )
+                .await;
                 {
                     let w = ui_weak.clone();
                     let s = snap0.clone();
@@ -871,7 +975,19 @@ fn spawn_backend_worker(
                     });
                 }
 
-                let mut niri_state = snap0.niri_prefs;
+                let (cfg_tx, mut cfg_rx) = mpsc::unbounded_channel::<tb520fu_sys::config::UnifiedConfig>();
+                if let Some(mut watcher) = tb520fu_sys::config::ConfigWatcher::new(true) {
+                    let _ = std::thread::Builder::new()
+                        .name("settings-cfg-watch".into())
+                        .spawn(move || loop {
+                            if let Some(cfg) = watcher.read_next_change() {
+                                if cfg_tx.send(cfg).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                }
+
                 let mut idle_state = snap0.idle;
                 let mut def_apps_state = snap0.default_apps;
                 let mut tick = tokio::time::interval(Duration::from_millis(2500));
@@ -879,8 +995,33 @@ fn spawn_backend_worker(
 
                 loop {
                     tokio::select! {
+                        Some(cfg) = cfg_rx.recv() => {
+                            idle_state = cfg.to_idle_config();
+                            let snap = collect_full_snapshot(
+                                sys_bus.as_ref(),
+                                ses_bus.as_ref(),
+                                &mut caches,
+                                active_page == "sound",
+                                false,
+                            )
+                            .await;
+                            def_apps_state = snap.default_apps.clone();
+                            let w = ui_weak.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = w.upgrade() {
+                                    apply_snapshot_to_ui(&ui, &snap);
+                                }
+                            });
+                        }
                         _ = tick.tick() => {
-                            let snap = collect_full_snapshot(sys_bus.as_ref(), ses_bus.as_ref()).await;
+                            let snap = collect_full_snapshot(
+                                sys_bus.as_ref(),
+                                ses_bus.as_ref(),
+                                &mut caches,
+                                active_page == "sound",
+                                false,
+                            )
+                            .await;
                             def_apps_state = snap.default_apps.clone();
                             let w = ui_weak.clone();
                             let _ = slint::invoke_from_event_loop(move || {
@@ -890,7 +1031,7 @@ fn spawn_backend_worker(
                             });
                         }
                         Some(prompt) = prompt_rx.recv() => {
-                            *pair_reply_slot.lock().unwrap() = Some(prompt.responder);
+                            *pair_reply_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(prompt.responder);
                             let w = ui_weak.clone();
                             let dev_name = prompt.device_name;
                             let code = prompt.passkey;
@@ -906,32 +1047,27 @@ fn spawn_backend_worker(
                         maybe_cmd = cmd_rx.recv() => {
                             let Some(cmd) = maybe_cmd else { break; };
                             let mut need_refresh = true;
+                            let mut refresh_audio_nodes = active_page == "sound";
+                            let mut refresh_default_apps = false;
                             match cmd {
                                 BgCmd::PageChanged(p) => {
+                                    active_page = p.clone();
                                     if p == "bt" && !agent_registered {
                                         if let Some(b) = &sys_bus {
                                             agent_registered = bluetooth::register_pairing_agent(b, prompt_tx.clone()).await;
                                         }
                                     } else if p != "bt" && agent_registered {
                                         if let Some(b) = &sys_bus {
-                                            bluetooth::set_bt_discovery(b, false).await;
+                                            let _ = bluetooth::set_bt_discovery(b, false).await;
                                             bluetooth::unregister_pairing_agent(b).await;
                                         }
                                         agent_registered = false;
                                     }
-                                    need_refresh = p == "wifi" || p == "bt" || p == "sys" || p == "notif";
+                                    refresh_audio_nodes = p == "sound";
+                                    refresh_default_apps = p == "sys";
+                                    need_refresh = p == "wifi" || p == "bt" || p == "sys" || p == "notif" || p == "sound";
                                 }
                                 BgCmd::SetShellPref { key, val_json, toast } => {
-                                    if key == "skin" || key == "accent" {
-                                        if let Ok(s) = serde_json::from_str::<String>(&val_json) {
-                                            let _ = osk_ime::set_osk_field_and_reload(
-                                                ses_bus.as_ref(),
-                                                &key,
-                                                serde_json::Value::String(s),
-                                            )
-                                            .await;
-                                        }
-                                    }
                                     if let Some(sb) = &ses_bus {
                                         if shell_prefs::set_shell_pref(sb, &key, &val_json).await {
                                             if let Some(msg) = toast {
@@ -971,6 +1107,7 @@ fn spawn_backend_worker(
                                 }
                                 BgCmd::SetAutobright(on) => {
                                     let _ = daemon::set_autobright(on);
+                                    let _ = tb520fu_sys::config::mutate(|c| c.hardware.autobright = on);
                                 }
                                 BgCmd::SetHbm(lv) => {
                                     let _ = daemon::set_hbm(lv);
@@ -981,6 +1118,7 @@ fn spawn_backend_worker(
                                     });
                                 }
                                 BgCmd::UpdateNiri(mutator) => {
+                                    let mut niri_state = niri_cfg::load_managed_prefs();
                                     let out_snap = niri_cfg::query_niri_outputs();
                                     if let Some(ext) = &out_snap.external {
                                         niri_state.ext_name = Some(ext.name.clone());
@@ -989,8 +1127,28 @@ fn spawn_backend_worker(
                                         }
                                     }
                                     mutator(&mut niri_state);
+                                    // Validate & apply KDL first so invalid configs never persist and
+                                    // `tb520fu-shell`'s ConfigWatcher sees the synced fragment idempotently.
                                     match niri_cfg::save_and_apply_niri_prefs(&niri_state) {
-                                        Ok(()) => show_toast(&ui_weak, "设置已更新"),
+                                        Ok(()) => {
+                                            let _ = tb520fu_sys::config::mutate(|c| {
+                                                c.display.scale = niri_state.dsi_scale;
+                                                c.display.hdr = niri_state.dsi_hdr;
+                                                c.display.hdr_peak_nits = niri_state.dsi_hdr_peak;
+                                                c.display.ext_name = niri_state.ext_name.clone().unwrap_or_default();
+                                                c.display.ext_enabled = niri_state.ext_enabled;
+                                                c.display.ext_mode = niri_state.ext_mode.clone().unwrap_or_default();
+                                                c.display.ext_position = niri_state.ext_pos.clone();
+                                                c.input.tp_tap = niri_state.tp_tap;
+                                                c.input.tp_natural_scroll = niri_state.tp_natural_scroll;
+                                                c.input.tp_speed_pct = niri_state.tp_speed_pct;
+                                                c.input.kb_caps_ctrl = niri_state.kb_caps_ctrl;
+                                                c.window.width_presets = niri_state.width_presets.clone();
+                                                c.window.aspect_locked_presets = niri_state.aspect_locked_presets;
+                                                c.window.center_focused_column = niri_state.center_focused_column.clone();
+                                            });
+                                            show_toast(&ui_weak, "设置已更新");
+                                        }
                                         Err(e) => show_toast(&ui_weak, e),
                                     }
                                 }
@@ -1023,7 +1181,7 @@ fn spawn_backend_worker(
                                         let did = choice.desktop_id.clone();
                                         match default_apps::set_default_app(role, &did) {
                                             Ok(()) => {
-                                                def_apps_state = default_apps::query_default_apps();
+                                                refresh_default_apps = true;
                                                 show_toast(&ui_weak, format!("默认打开方式已设为 {name}"));
                                             }
                                             Err(e) => show_toast(&ui_weak, e),
@@ -1048,7 +1206,13 @@ fn spawn_backend_worker(
                                     need_refresh = false;
                                 }
                                 BgCmd::WifiToggle(on) => {
-                                    wifi::set_wifi_enabled(on);
+                                    let ok = match &sys_bus {
+                                        Some(b) => wifi::set_wifi_enabled_dbus(b, on).await,
+                                        None => false,
+                                    };
+                                    if !ok {
+                                        wifi::set_wifi_enabled(on);
+                                    }
                                     tokio::time::sleep(Duration::from_millis(350)).await;
                                 }
                                 BgCmd::AirplaneToggle(on) => {
@@ -1065,7 +1229,14 @@ fn spawn_backend_worker(
                                     let _ = slint::invoke_from_event_loop(move || {
                                         if let Some(ui) = w.upgrade() { ui.set_wifi_scanning(true); }
                                     });
-                                    wifi::trigger_wifi_scan();
+                                    let scanned = if let Some(b) = &sys_bus {
+                                        wifi::trigger_wifi_scan_dbus(b).await
+                                    } else {
+                                        false
+                                    };
+                                    if !scanned {
+                                        let _ = tokio::task::spawn_blocking(wifi::trigger_wifi_scan).await;
+                                    }
                                     tokio::time::sleep(Duration::from_millis(1600)).await;
                                     let w2 = ui_weak.clone();
                                     let _ = slint::invoke_from_event_loop(move || {
@@ -1075,7 +1246,19 @@ fn spawn_backend_worker(
                                 }
                                 BgCmd::WifiConnect { ssid, pw } => {
                                     show_toast(&ui_weak, format!("正在连接 {ssid}…"));
-                                    wifi::connect_wifi(&ssid, pw.as_deref());
+                                    let connected = if let Some(b) = &sys_bus {
+                                        wifi::connect_wifi_dbus(b, &ssid, pw.as_deref()).await
+                                    } else {
+                                        false
+                                    };
+                                    if !connected {
+                                        let s = ssid.clone();
+                                        let p = pw.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            wifi::connect_wifi(&s, p.as_deref());
+                                        })
+                                        .await;
+                                    }
                                     tokio::time::sleep(Duration::from_millis(1800)).await;
                                 }
                                 BgCmd::WifiForget(ssid) => {
@@ -1086,18 +1269,18 @@ fn spawn_backend_worker(
                                 }
                                 BgCmd::BtToggle(on) => {
                                     if let Some(b) = &sys_bus {
-                                        bluetooth::set_bt_enabled(b, on).await;
+                                        let _ = bluetooth::set_bt_enabled(b, on).await;
                                     }
                                     tokio::time::sleep(Duration::from_millis(300)).await;
                                 }
                                 BgCmd::BtScan(start) => {
                                     if let Some(b) = &sys_bus {
-                                        bluetooth::set_bt_discovery(b, start).await;
+                                        let _ = bluetooth::set_bt_discovery(b, start).await;
                                     }
                                 }
                                 BgCmd::BtConnectToggle { path, connected } => {
                                     if let Some(b) = &sys_bus {
-                                        bluetooth::toggle_bt_connection(b, &path, connected).await;
+                                        let _ = bluetooth::toggle_bt_connection(b, &path, connected).await;
                                     }
                                 }
                                 BgCmd::BtForget(path) => {
@@ -1131,15 +1314,31 @@ fn spawn_backend_worker(
                                 BgCmd::AudioMicMute(m) => audio::set_mic_mute(m),
                                 BgCmd::AudioSelectNode(id) => {
                                     audio::set_default_node(id);
+                                    refresh_audio_nodes = true;
                                     show_toast(&ui_weak, "音频设备已切换");
                                 }
                                 BgCmd::SetBypass(on) => {
                                     let _ = daemon::set_bypass_charge(on);
+                                    let _ = tb520fu_sys::config::mutate(|c| {
+                                        c.hardware.charge_limit = if on { 90 } else { 100 };
+                                    });
                                     show_toast(&ui_weak, if on { "90% 旁路供电保护已开启" } else { "90% 旁路供电保护已关闭" });
                                 }
                                 BgCmd::SetPowerProfile(p) => {
-                                    if let Some(b) = &sys_bus {
-                                        let _ = power_idle::set_power_profile(b, &p).await;
+                                    let ok = match &sys_bus {
+                                        Some(b) => power_idle::set_power_profile(b, &p).await,
+                                        None => daemon::set_power_profile(&p).is_ok(),
+                                    };
+                                    let _ = tb520fu_sys::config::mutate(|c| {
+                                        c.power.profile = p.clone();
+                                    });
+                                    if ok {
+                                        let label = match p.as_str() {
+                                            "power-saver" => "已切换至省电模式",
+                                            "performance" => "已切换至性能模式",
+                                            _ => "已切换至均衡模式",
+                                        };
+                                        show_toast(&ui_weak, label);
                                     }
                                 }
                                 BgCmd::SetIdleLock(secs) => {
@@ -1189,7 +1388,14 @@ fn spawn_backend_worker(
                             }
 
                             if need_refresh {
-                                let snap = collect_full_snapshot(sys_bus.as_ref(), ses_bus.as_ref()).await;
+                                let snap = collect_full_snapshot(
+                                    sys_bus.as_ref(),
+                                    ses_bus.as_ref(),
+                                    &mut caches,
+                                    refresh_audio_nodes,
+                                    refresh_default_apps,
+                                )
+                                .await;
                                 def_apps_state = snap.default_apps.clone();
                                 let w = ui_weak.clone();
                                 let _ = slint::invoke_from_event_loop(move || {
@@ -1204,7 +1410,7 @@ fn spawn_backend_worker(
 
                 if agent_registered {
                     if let Some(b) = &sys_bus {
-                        bluetooth::set_bt_discovery(b, false).await;
+                        let _ = bluetooth::set_bt_discovery(b, false).await;
                         bluetooth::unregister_pairing_agent(b).await;
                     }
                 }
@@ -1549,7 +1755,7 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let slot = pair_reply_slot.clone();
         ui.on_bt_confirm_pair(move |ok| {
-            if let Some(sender) = slot.lock().unwrap().take() {
+            if let Some(sender) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = sender.send(ok);
             }
         });
@@ -1713,7 +1919,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let tx = cmd_tx.clone();
         ui.on_toggle_high_refresh(move |v| {
             let _ = tx.send(BgCmd::SetShellPref {
-                key: "high_refresh_144".into(),
+                key: "high_refresh".into(),
                 val_json: v.to_string(),
                 toast: Some(if v {
                     "已切换至 120Hz 高刷新率".into()
@@ -1742,6 +1948,27 @@ fn main() -> Result<(), slint::PlatformError> {
                 val_json: js.into(),
                 toast: Some("窗口顶条宽度预设已更新".into()),
             });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_toggle_aspect_locked(move |v| {
+            let _ = tx.send(BgCmd::UpdateNiri(Box::new(move |p| {
+                p.aspect_locked_presets = v;
+            })));
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_change_center_col(move |i| {
+            let mode = match i {
+                1 => "on-overflow",
+                2 => "always",
+                _ => "never",
+            };
+            let _ = tx.send(BgCmd::UpdateNiri(Box::new(move |p| {
+                p.center_focused_column = mode.into();
+            })));
         });
     }
     {
@@ -1920,6 +2147,34 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_change_profile(move |i| {
             let p = PROFILE_IDS.get(i as usize).copied().unwrap_or("balanced");
             let _ = tx.send(BgCmd::SetPowerProfile(p.into()));
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_toggle_keep_awake(move |v| {
+            let _ = tx.send(BgCmd::SetShellPref {
+                key: "keep_awake".into(),
+                val_json: v.to_string(),
+                toast: Some(if v {
+                    "已开启屏幕常亮".into()
+                } else {
+                    "已关闭屏幕常亮".into()
+                }),
+            });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_toggle_keep_awake_persist(move |v| {
+            let _ = tx.send(BgCmd::SetShellPref {
+                key: "keep_awake_persist".into(),
+                val_json: v.to_string(),
+                toast: Some(if v {
+                    "屏幕常亮已设为持久记忆".into()
+                } else {
+                    "屏幕常亮已设为锁屏或重启后自动关闭".into()
+                }),
+            });
         });
     }
     {

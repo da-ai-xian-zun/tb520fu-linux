@@ -45,7 +45,9 @@ struct PressTrack {
 pub struct AppMenuColumn {
     pub apps: Vec<DesktopApp>,
     pub query: String,
+    pub ime_preedit: String,
     pub search_focused: bool,
+    pub search_caret_rect: Option<(i32, i32, i32, i32)>,
     pub category: AppCategory,
     pub scroll_y: f32,
     max_scroll: f32,
@@ -63,7 +65,9 @@ impl AppMenuColumn {
         Self {
             apps,
             query: String::new(),
+            ime_preedit: String::new(),
             search_focused: false,
+            search_caret_rect: None,
             category: AppCategory::All,
             scroll_y: 0.0,
             max_scroll: 0.0,
@@ -172,14 +176,26 @@ impl AppMenuColumn {
             },
             1.95,
         );
-        let q_empty = self.query.is_empty();
+        let q_empty = self.query.is_empty() && self.ime_preedit.is_empty();
+        let q_combined = if self.ime_preedit.is_empty() {
+            self.query.clone()
+        } else {
+            format!("{}{}", self.query, self.ime_preedit)
+        };
         let q_disp = if q_empty {
             "搜索应用".to_string()
         } else if self.search_focused {
-            format!("{}|", self.query)
+            format!("{q_combined}|")
         } else {
-            self.query.clone()
+            q_combined.clone()
         };
+        if self.search_focused {
+            let (tw, _) = text.measure(&q_combined, 13.8, FontWeight::Medium, canvas.scale);
+            let cx = (sr.x + 37.0 + tw).min(sr.x + sr.w - 34.0).round() as i32;
+            self.search_caret_rect = Some((cx, (sr.y + 8.0).round() as i32, 2, 24));
+        } else {
+            self.search_caret_rect = None;
+        }
         text.draw_in_rect(
             canvas,
             &q_disp,

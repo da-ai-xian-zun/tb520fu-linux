@@ -1,0 +1,26 @@
+[Unit]
+Description=TB520FU Hardware Safety Supervisor (Power Key, Lid, Qi Stylus Coil, 90% Battery Bypass, S3)
+After=systemd-udevd.service dbus.service systemd-logind.service systemd-backlight@backlight:ktz8866-backlight.service
+Wants=dbus.service
+Conflicts=tb520fu-power-key.service tb520fu-pen-charge.service tb520fu-daemon.service
+
+[Service]
+Type=notify
+WatchdogSec=30s
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/bin/tb520fu-safetyd
+Restart=always
+RestartSec=1
+OOMScoreAdjust=-900
+# Note: Do NOT enable ProtectHome=yes — systemd also makes /run/user inaccessible,
+# which blocks Niri IPC (/run/user/<uid>/niri.*.sock) used by fix_dark_boot()
+# and power-key / lid blanking!
+InaccessiblePaths=/root
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

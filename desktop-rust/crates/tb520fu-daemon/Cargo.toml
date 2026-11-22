@@ -4,6 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "tb520fu_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tb520fu-safetyd"
+path = "src/bin/safetyd.rs"
+
+[[bin]]
+name = "tb520fu-tuned"
+path = "src/bin/tuned.rs"
+
+[[bin]]
+name = "tb520fu-daemon"
+path = "src/bin/ctl.rs"
+
 [dependencies]
 libc.workspace = true
 tokio.workspace = true

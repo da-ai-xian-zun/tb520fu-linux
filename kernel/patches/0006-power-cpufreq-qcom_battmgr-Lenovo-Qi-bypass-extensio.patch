@@ -1,0 +1,772 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TB520FU Port <tb520fu@local>
+Date: Sun, 22 Nov 2026 07:15:50 -0500
+Subject: [PATCH 06/11] power/cpufreq: qcom_battmgr Lenovo Qi/bypass extensions
+ and EPSS X4 boost
+
+qcom_battmgr current sign, USB adapter type, Lenovo 0x60 raw attrs, pen
+battery reporting, suspend notify disable, and qcom-cpufreq-hw EPSS boost.
+---
+ drivers/cpufreq/qcom-cpufreq-hw.c   |  62 ++++-
+ drivers/power/supply/qcom_battmgr.c | 417 +++++++++++++++++++++++++++-
+ 2 files changed, 459 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/cpufreq/qcom-cpufreq-hw.c b/drivers/cpufreq/qcom-cpufreq-hw.c
+index 874ff3fb9..dd3f3ab80 100644
+--- a/drivers/cpufreq/qcom-cpufreq-hw.c
++++ b/drivers/cpufreq/qcom-cpufreq-hw.c
+@@ -43,6 +43,7 @@ struct qcom_cpufreq_soc_data {
+ 	u32 reg_perf_state;
+ 	u32 lut_max_entries;
+ 	u8 lut_row_size;
++	bool turbo_ind_support;
+ };
+ 
+ struct qcom_cpufreq_data {
+@@ -59,6 +60,7 @@ struct qcom_cpufreq_data {
+ 	struct delayed_work throttle_work;
+ 	struct cpufreq_policy *policy;
+ 	struct clk_hw cpu_clk;
++	unsigned long last_non_boost_freq;
+ 
+ 	bool per_core_dcvs;
+ };
+@@ -204,8 +206,9 @@ static unsigned int qcom_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
+ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
+ 				    struct cpufreq_policy *policy)
+ {
+-	u32 data, src, lval, i, core_count, prev_freq = 0, freq;
++	u32 data, src, lval, i, core_count, max_cc = 0, prev_freq = 0, freq;
+ 	u32 volt;
++	bool has_boost = false;
+ 	struct cpufreq_frequency_table	*table;
+ 	struct dev_pm_opp *opp;
+ 	unsigned long rate;
+@@ -244,6 +247,8 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
+ 		src = FIELD_GET(LUT_SRC, data);
+ 		lval = FIELD_GET(LUT_L_VAL, data);
+ 		core_count = FIELD_GET(LUT_CORE_COUNT, data);
++		if (i == 0)
++			max_cc = core_count;
+ 
+ 		data = readl_relaxed(drv_data->base + soc_data->reg_volt_lut +
+ 				      i * soc_data->lut_row_size);
+@@ -254,18 +259,24 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
+ 		else
+ 			freq = cpu_hw_rate / 1000;
+ 
+-		if (freq != prev_freq && core_count != LUT_TURBO_IND) {
++		if (soc_data->turbo_ind_support && core_count == LUT_TURBO_IND) {
++			table[i].frequency = CPUFREQ_ENTRY_INVALID;
++		} else if (freq != prev_freq) {
+ 			if (!qcom_cpufreq_update_opp(cpu_dev, freq, volt)) {
+ 				table[i].frequency = freq;
++				if (!soc_data->turbo_ind_support &&
++				    core_count < max_cc) {
++					table[i].flags = CPUFREQ_BOOST_FREQ;
++					has_boost = true;
++				} else {
++					drv_data->last_non_boost_freq = freq;
++				}
+ 				dev_dbg(cpu_dev, "index=%d freq=%d, core_count %d\n", i,
+-				freq, core_count);
++					freq, core_count);
+ 			} else {
+ 				dev_warn(cpu_dev, "failed to update OPP for freq=%d\n", freq);
+ 				table[i].frequency = CPUFREQ_ENTRY_INVALID;
+ 			}
+-
+-		} else if (core_count == LUT_TURBO_IND) {
+-			table[i].frequency = CPUFREQ_ENTRY_INVALID;
+ 		}
+ 
+ 		/*
+@@ -283,6 +294,7 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
+ 				if (!qcom_cpufreq_update_opp(cpu_dev, prev_freq, volt)) {
+ 					prev->frequency = prev_freq;
+ 					prev->flags = CPUFREQ_BOOST_FREQ;
++					has_boost = true;
+ 				} else {
+ 					dev_warn(cpu_dev, "failed to update OPP for freq=%d\n",
+ 						 freq);
+@@ -297,6 +309,8 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
+ 
+ 	table[i].frequency = CPUFREQ_TABLE_END;
+ 	policy->freq_table = table;
++	if (has_boost && cpufreq_boost_enabled())
++		policy->boost_enabled = true;
+ 	dev_pm_opp_set_sharing_cpus(cpu_dev, policy->cpus);
+ 
+ 	return 0;
+@@ -351,9 +365,6 @@ static void qcom_lmh_dcvs_notify(struct qcom_cpufreq_data *data)
+ 
+ 	throttled_freq = freq_hz / HZ_PER_KHZ;
+ 
+-	/* Update HW pressure (the boost frequencies are accepted) */
+-	arch_update_hw_pressure(policy->related_cpus, throttled_freq);
+-
+ 	/*
+ 	 * In the unlikely case policy is unregistered do not enable
+ 	 * polling or h/w interrupt
+@@ -365,12 +376,25 @@ static void qcom_lmh_dcvs_notify(struct qcom_cpufreq_data *data)
+ 	/*
+ 	 * If h/w throttled frequency is higher than what cpufreq has requested
+ 	 * for, then stop polling and switch back to interrupt mechanism.
++	 * On EPSS domains with Shared Rail Boost (SRB), waking sibling cores
++	 * on the shared rail clamps the domain to last_non_boost_freq; avoid
++	 * reporting that core-count boost ceiling as thermal pressure.
+ 	 */
+-	if (throttled_freq >= qcom_cpufreq_get_freq(cpufreq_cpu_get_raw(cpu)))
++	if (throttled_freq >= qcom_cpufreq_get_freq(cpufreq_cpu_get_raw(cpu))) {
++		arch_update_hw_pressure(policy->related_cpus,
++					policy->cpuinfo.max_freq);
+ 		enable_irq(data->throttle_irq);
+-	else
++	} else {
++		unsigned long hw_pressure_freq = throttled_freq;
++
++		if (data->last_non_boost_freq &&
++		    throttled_freq >= data->last_non_boost_freq)
++			hw_pressure_freq = policy->cpuinfo.max_freq;
++
++		arch_update_hw_pressure(policy->related_cpus, hw_pressure_freq);
+ 		mod_delayed_work(system_highpri_wq, &data->throttle_work,
+ 				 msecs_to_jiffies(10));
++	}
+ 
+ out:
+ 	mutex_unlock(&data->throttle_lock);
+@@ -408,6 +432,7 @@ static const struct qcom_cpufreq_soc_data qcom_soc_data = {
+ 	.reg_perf_state = 0x920,
+ 	.lut_row_size = 32,
+ 	.lut_max_entries = LUT_MAX_ENTRIES,
++	.turbo_ind_support = true,
+ };
+ 
+ static const struct qcom_cpufreq_soc_data epss_soc_data = {
+@@ -420,6 +445,7 @@ static const struct qcom_cpufreq_soc_data epss_soc_data = {
+ 	.reg_perf_state = 0x320,
+ 	.lut_row_size = 4,
+ 	.lut_max_entries = LUT_MAX_ENTRIES,
++	.turbo_ind_support = false,
+ };
+ 
+ static const struct qcom_cpufreq_soc_data shikra_epss_soc_data = {
+@@ -432,6 +458,7 @@ static const struct qcom_cpufreq_soc_data shikra_epss_soc_data = {
+ 	.reg_perf_state = 0x320,
+ 	.lut_row_size = 4,
+ 	.lut_max_entries = 12,
++	.turbo_ind_support = false,
+ };
+ 
+ static const struct of_device_id qcom_cpufreq_hw_match[] = {
+@@ -605,6 +632,16 @@ static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
+ 		enable_irq(data->throttle_irq);
+ }
+ 
++static int qcom_cpufreq_hw_set_boost(struct cpufreq_policy *policy, int state)
++{
++	/*
++	 * cpufreq_frequency_table_cpuinfo() only raises policy->cpuinfo.max_freq
++	 * unless cleared first; reset it so disabling boost lowers max_freq too.
++	 */
++	policy->cpuinfo.max_freq = 0;
++	return cpufreq_boost_set_sw(policy, state);
++}
++
+ static struct cpufreq_driver cpufreq_qcom_hw_driver = {
+ 	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK |
+ 			  CPUFREQ_HAVE_GOVERNOR_PER_POLICY |
+@@ -620,7 +657,8 @@ static struct cpufreq_driver cpufreq_qcom_hw_driver = {
+ 	.fast_switch    = qcom_cpufreq_hw_fast_switch,
+ 	.name		= "qcom-cpufreq-hw",
+ 	.ready		= qcom_cpufreq_ready,
+-	.set_boost	= cpufreq_boost_set_sw,
++	.set_boost	= qcom_cpufreq_hw_set_boost,
++	.boost_enabled	= true,
+ };
+ 
+ static unsigned long qcom_cpufreq_hw_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index 7716eb9e1..e86a11102 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -9,7 +9,9 @@
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/nvmem-consumer.h>
++#include <linux/of.h>
+ #include <linux/of_device.h>
++#include <linux/pm.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
+ #include <linux/soc/qcom/pdr.h>
+@@ -24,17 +26,20 @@ enum qcom_battmgr_variant {
+ 	QCOM_BATTMGR_SC8280XP,
+ 	QCOM_BATTMGR_SM8350,
+ 	QCOM_BATTMGR_SM8550,
++	QCOM_BATTMGR_SM8650,
+ 	QCOM_BATTMGR_X1E80100,
+ };
+ 
+ #define BATTMGR_BAT_STATUS		0x1
+ 
+ #define BATTMGR_REQUEST_NOTIFICATION	0x4
++#define BATTMGR_DISABLE_NOTIFICATION	0x5
+ 
+ #define BATTMGR_NOTIFICATION		0x7
+ #define NOTIF_BAT_PROPERTY		0x30
+ #define NOTIF_USB_PROPERTY		0x32
+ #define NOTIF_WLS_PROPERTY		0x34
++#define NOTIF_LENOVO_QI			0x65
+ #define NOTIF_BAT_STATUS		0x80
+ #define NOTIF_BAT_INFO			0x81
+ #define NOTIF_BAT_CHARGING_STATE	0x83
+@@ -90,6 +95,17 @@ enum qcom_battmgr_variant {
+ 
+ #define BATTMGR_WLS_PROPERTY_GET	0x34
+ #define BATTMGR_WLS_PROPERTY_SET	0x35
++/*
++ * Lenovo TB520FU: stylus wireless charger ("Lenovo Qi") properties, taken
++ * from the vendor qti_battery_charger module. Same request layout as the
++ * other property opcodes.
++ */
++#define BATTMGR_LENOVO_QI_PROPERTY_GET	0x60
++#define BATTMGR_LENOVO_QI_PROPERTY_SET	0x61
++#define LENOVO_QI_PROP_SUSPEND		0x1a
++#define LENOVO_QI_PROP_STATE		43
++#define LENOVO_QI_PROP_LEVEL		44
++#define LENOVO_PEN_POLL_MS		60000
+ #define WLS_ONLINE			0
+ #define WLS_VOLT_NOW			1
+ #define WLS_VOLT_MAX			2
+@@ -313,11 +329,14 @@ struct qcom_battmgr {
+ 	struct pmic_glink_client *client;
+ 
+ 	enum qcom_battmgr_variant variant;
++	bool invert_current_now;
++	bool has_lenovo_qi;
+ 
+ 	struct power_supply *ac_psy;
+ 	struct power_supply *bat_psy;
+ 	struct power_supply *usb_psy;
+ 	struct power_supply *wls_psy;
++	struct power_supply *pen_psy;
+ 
+ 	enum qcom_battmgr_unit unit;
+ 
+@@ -334,6 +353,14 @@ struct qcom_battmgr {
+ 
+ 	struct work_struct enable_work;
+ 
++	u32 lenovo_qi_prop;
++	u32 lenovo_qi_val;
++
++	struct delayed_work pen_work;
++	int pen_level;
++	u32 pen_state;
++	bool pen_attached;
++
+ 	/*
+ 	 * @lock is used to prevent concurrent power supply requests to the
+ 	 * firmware, as it then stops responding.
+@@ -975,7 +1002,13 @@ static const u8 sm8350_usb_prop_map[] = {
+ 	[POWER_SUPPLY_PROP_CURRENT_NOW] = USB_CURR_NOW,
+ 	[POWER_SUPPLY_PROP_CURRENT_MAX] = USB_CURR_MAX,
+ 	[POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT] = USB_INPUT_CURR_LIMIT,
+-	[POWER_SUPPLY_PROP_USB_TYPE] = USB_TYPE,
++	/*
++	 * USB_ADAP_TYPE (7) carries the negotiated adapter type (PD/PPS/...),
++	 * while USB_TYPE (6) stays at the BC1.2 classification (e.g. SDP) even
++	 * with a PD contract active. The vendor qti_battery_charger driver
++	 * reports USB_ADAP_TYPE as POWER_SUPPLY_PROP_USB_TYPE; do the same.
++	 */
++	[POWER_SUPPLY_PROP_USB_TYPE] = USB_ADAP_TYPE,
+ };
+ 
+ static int qcom_battmgr_usb_sm8350_update(struct qcom_battmgr *battmgr,
+@@ -1217,6 +1250,10 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+ 	case NOTIF_WLS_PROPERTY:
+ 		power_supply_changed(battmgr->wls_psy);
+ 		break;
++	case NOTIF_LENOVO_QI:
++		if (battmgr->pen_psy)
++			mod_delayed_work(system_wq, &battmgr->pen_work, 0);
++		break;
+ 	default:
+ 		dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
+ 		break;
+@@ -1271,6 +1308,7 @@ static void qcom_battmgr_sc8280xp_callback(struct qcom_battmgr *battmgr,
+ 
+ 	switch (opcode) {
+ 	case BATTMGR_REQUEST_NOTIFICATION:
++	case BATTMGR_DISABLE_NOTIFICATION:
+ 		battmgr->error = 0;
+ 		break;
+ 	case BATTMGR_BAT_INFO:
+@@ -1433,7 +1471,10 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 			battmgr->info.voltage_max = le32_to_cpu(resp->intval.value);
+ 			break;
+ 		case BATT_CURR_NOW:
+-			battmgr->status.current_now = le32_to_cpu(resp->intval.value);
++			if (battmgr->invert_current_now)
++				battmgr->status.current_now = -le32_to_cpu(resp->intval.value);
++			else
++				battmgr->status.current_now = le32_to_cpu(resp->intval.value);
+ 			break;
+ 		case BATT_TEMP:
+ 			val = le32_to_cpu(resp->intval.value);
+@@ -1513,7 +1554,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 		case USB_INPUT_CURR_LIMIT:
+ 			battmgr->usb.current_limit = le32_to_cpu(resp->intval.value);
+ 			break;
+-		case USB_TYPE:
++		case USB_ADAP_TYPE:
+ 			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
+ 			break;
+ 		default:
+@@ -1556,7 +1597,26 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 			break;
+ 		}
+ 		break;
++	case BATTMGR_LENOVO_QI_PROPERTY_GET:
++		dev_dbg(battmgr->dev, "lenovo qi get: payload %zu: %*ph\n",
++			payload_len, (int)min_t(size_t, payload_len, 16),
++			&resp->intval);
++		if (payload_len < 2 * sizeof(__le32)) {
++			battmgr->error = -ENODATA;
++			break;
++		}
++		battmgr->lenovo_qi_val = le32_to_cpu(resp->intval.value);
++		battmgr->error = payload_len >= sizeof(resp->intval) ?
++				 le32_to_cpu(resp->intval.result) : 0;
++		break;
++	case BATTMGR_LENOVO_QI_PROPERTY_SET:
++		dev_dbg(battmgr->dev, "lenovo qi set: payload %zu: %*ph\n",
++			payload_len, (int)min_t(size_t, payload_len, 16),
++			&resp->intval);
++		battmgr->error = 0;
++		break;
+ 	case BATTMGR_REQUEST_NOTIFICATION:
++	case BATTMGR_DISABLE_NOTIFICATION:
+ 	case BATTMGR_CHG_CTRL_LIMIT_EN:
+ 		battmgr->error = 0;
+ 		break;
+@@ -1569,6 +1629,235 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+ 	complete(&battmgr->ack);
+ }
+ 
++static ssize_t lenovo_qi_prop_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", battmgr->lenovo_qi_prop);
++}
++
++static ssize_t lenovo_qi_prop_store(struct device *dev,
++				    struct device_attribute *attr,
++				    const char *buf, size_t count)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	u32 prop;
++	int ret;
++
++	ret = kstrtou32(buf, 0, &prop);
++	if (ret)
++		return ret;
++
++	battmgr->lenovo_qi_prop = prop;
++	return count;
++}
++static DEVICE_ATTR_RW(lenovo_qi_prop);
++
++static ssize_t lenovo_qi_value_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	u32 val;
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr,
++					    BATTMGR_LENOVO_QI_PROPERTY_GET,
++					    battmgr->lenovo_qi_prop, 0);
++	val = battmgr->lenovo_qi_val;
++	mutex_unlock(&battmgr->lock);
++	if (ret)
++		return ret < 0 ? ret : -EIO;
++
++	return sysfs_emit(buf, "%u\n", val);
++}
++
++static ssize_t lenovo_qi_value_store(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	u32 val;
++	int ret;
++
++	ret = kstrtou32(buf, 0, &val);
++	if (ret)
++		return ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr,
++					    BATTMGR_LENOVO_QI_PROPERTY_SET,
++					    battmgr->lenovo_qi_prop, val);
++	mutex_unlock(&battmgr->lock);
++	if (ret)
++		return ret < 0 ? ret : -EIO;
++
++	return count;
++}
++static DEVICE_ATTR_RW(lenovo_qi_value);
++
++static ssize_t pen_attached_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", battmgr->pen_attached);
++}
++
++static ssize_t pen_attached_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	bool attached;
++	int ret;
++
++	ret = kstrtobool(buf, &attached);
++	if (ret)
++		return ret;
++
++	if (attached != battmgr->pen_attached) {
++		battmgr->pen_attached = attached;
++		if (battmgr->pen_psy)
++			power_supply_changed(battmgr->pen_psy);
++	}
++
++	return count;
++}
++static DEVICE_ATTR_RW(pen_attached);
++
++static struct attribute *lenovo_qi_attrs[] = {
++	&dev_attr_lenovo_qi_prop.attr,
++	&dev_attr_lenovo_qi_value.attr,
++	&dev_attr_pen_attached.attr,
++	NULL
++};
++
++static const struct attribute_group lenovo_qi_group = {
++	.attrs = lenovo_qi_attrs,
++};
++
++/*
++ * Lenovo TB520FU stylus battery. The charger firmware keeps the last known
++ * state (property 43: 0 idle, 1 charging, 2 full) and level (property 44)
++ * even while the pen is away, so presence comes from the hall sensor via
++ * the pen_attached attribute, written by the tb520fu-pen-charge service.
++ */
++static int qcom_battmgr_lenovo_qi_read(struct qcom_battmgr *battmgr, u32 prop,
++				       u32 *val)
++{
++	int ret;
++
++	if (!battmgr->service_up)
++		return -EAGAIN;
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_request_property(battmgr,
++					    BATTMGR_LENOVO_QI_PROPERTY_GET,
++					    prop, 0);
++	*val = battmgr->lenovo_qi_val;
++	mutex_unlock(&battmgr->lock);
++
++	return ret;
++}
++
++static void qcom_battmgr_pen_work(struct work_struct *work)
++{
++	struct qcom_battmgr *battmgr =
++		container_of(work, struct qcom_battmgr, pen_work.work);
++	u32 old_state = battmgr->pen_state;
++	int old_level = battmgr->pen_level;
++	u32 val;
++
++	if (battmgr->service_up) {
++		if (!qcom_battmgr_lenovo_qi_read(battmgr, LENOVO_QI_PROP_STATE,
++						 &val))
++			battmgr->pen_state = val;
++		if (!qcom_battmgr_lenovo_qi_read(battmgr, LENOVO_QI_PROP_LEVEL,
++						 &val) && val <= 100)
++			battmgr->pen_level = val;
++		/*
++		 * Only notify userspace when the firmware values actually
++		 * changed; the 60 s poll otherwise emits a uevent every minute
++		 * even with the pen sitting full on the desk.
++		 */
++		if (battmgr->pen_psy &&
++		    (battmgr->pen_state != old_state ||
++		     battmgr->pen_level != old_level))
++			power_supply_changed(battmgr->pen_psy);
++	}
++
++	schedule_delayed_work(&battmgr->pen_work,
++			      msecs_to_jiffies(LENOVO_PEN_POLL_MS));
++}
++
++static int qcom_battmgr_pen_get_property(struct power_supply *psy,
++					 enum power_supply_property psp,
++					 union power_supply_propval *val)
++{
++	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		if (battmgr->pen_level < 0)
++			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
++		else if (!battmgr->pen_attached)
++			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
++		else if (battmgr->pen_state == 1)
++			val->intval = POWER_SUPPLY_STATUS_CHARGING;
++		else if (battmgr->pen_state == 2)
++			val->intval = POWER_SUPPLY_STATUS_FULL;
++		else
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		return 0;
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = battmgr->pen_attached && battmgr->pen_level >= 0;
++		return 0;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		val->intval = max(battmgr->pen_level, 0);
++		return 0;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		return 0;
++	case POWER_SUPPLY_PROP_SCOPE:
++		val->intval = POWER_SUPPLY_SCOPE_DEVICE;
++		return 0;
++	case POWER_SUPPLY_PROP_MODEL_NAME:
++		val->strval = "Lenovo Stylus";
++		return 0;
++	case POWER_SUPPLY_PROP_MANUFACTURER:
++		val->strval = "Lenovo";
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const enum power_supply_property lenovo_pen_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_SCOPE,
++	POWER_SUPPLY_PROP_MODEL_NAME,
++	POWER_SUPPLY_PROP_MANUFACTURER,
++};
++
++static const struct power_supply_desc lenovo_pen_psy_desc = {
++	.name = "lenovo-pen",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = lenovo_pen_props,
++	.num_properties = ARRAY_SIZE(lenovo_pen_props),
++	.get_property = qcom_battmgr_pen_get_property,
++};
++
+ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+ {
+ 	const struct pmic_glink_hdr *hdr = data;
+@@ -1584,21 +1873,98 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+ 		qcom_battmgr_sm8350_callback(battmgr, data, len);
+ }
+ 
+-static void qcom_battmgr_enable_worker(struct work_struct *work)
++static int qcom_battmgr_set_notification(struct qcom_battmgr *battmgr, u32 opcode)
+ {
+-	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, enable_work);
+ 	struct qcom_battmgr_enable_request req = {
+ 		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
+ 		.hdr.type = cpu_to_le32(PMIC_GLINK_NOTIFY),
+-		.hdr.opcode = cpu_to_le32(BATTMGR_REQUEST_NOTIFICATION),
++		.hdr.opcode = cpu_to_le32(opcode),
+ 	};
++
++	return qcom_battmgr_request(battmgr, &req, sizeof(req));
++}
++
++static void qcom_battmgr_enable_worker(struct work_struct *work)
++{
++	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, enable_work);
+ 	int ret;
+ 
+-	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
++	if (!battmgr->service_up)
++		return;
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_set_notification(battmgr, BATTMGR_REQUEST_NOTIFICATION);
++	mutex_unlock(&battmgr->lock);
+ 	if (ret)
+ 		dev_err(battmgr->dev, "failed to request power notifications\n");
+ }
+ 
++static int qcom_battmgr_suspend(struct device *dev)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	int ret;
++
++	cancel_work_sync(&battmgr->enable_work);
++	cancel_delayed_work_sync(&battmgr->pen_work);
++
++	if (!battmgr->service_up)
++		return 0;
++
++	mutex_lock(&battmgr->lock);
++	if (battmgr->has_lenovo_qi) {
++		ret = qcom_battmgr_request_property(battmgr,
++						    BATTMGR_LENOVO_QI_PROPERTY_SET,
++						    LENOVO_QI_PROP_SUSPEND, 0);
++		if (ret)
++			dev_warn(dev, "failed to suspend lenovo qi: %d\n", ret);
++	}
++
++	ret = qcom_battmgr_set_notification(battmgr, BATTMGR_DISABLE_NOTIFICATION);
++	if (ret)
++		dev_warn(dev, "failed to disable power notifications: %d\n", ret);
++	mutex_unlock(&battmgr->lock);
++
++	return 0;
++}
++
++static int qcom_battmgr_resume(struct device *dev)
++{
++	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
++	int ret;
++
++	if (!battmgr->service_up)
++		return 0;
++
++	mutex_lock(&battmgr->lock);
++	ret = qcom_battmgr_set_notification(battmgr, BATTMGR_REQUEST_NOTIFICATION);
++	if (ret)
++		dev_warn(dev, "failed to re-enable power notifications: %d\n", ret);
++
++	if (battmgr->has_lenovo_qi) {
++		ret = qcom_battmgr_request_property(battmgr,
++						    BATTMGR_LENOVO_QI_PROPERTY_SET,
++						    LENOVO_QI_PROP_SUSPEND, 1);
++		if (ret)
++			dev_warn(dev, "failed to resume lenovo qi: %d\n", ret);
++	}
++	mutex_unlock(&battmgr->lock);
++
++	if (battmgr->bat_psy)
++		power_supply_changed(battmgr->bat_psy);
++	if (battmgr->usb_psy)
++		power_supply_changed(battmgr->usb_psy);
++	if (battmgr->pen_psy) {
++		power_supply_changed(battmgr->pen_psy);
++		schedule_delayed_work(&battmgr->pen_work,
++				      msecs_to_jiffies(2000));
++	}
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(qcom_battmgr_pm_ops,
++				qcom_battmgr_suspend, qcom_battmgr_resume);
++
+ static void qcom_battmgr_pdr_notify(void *priv, int state)
+ {
+ 	struct qcom_battmgr *battmgr = priv;
+@@ -1616,6 +1982,7 @@ static const struct of_device_id qcom_battmgr_of_variants[] = {
+ 	{ .compatible = "qcom,kaanapali-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
+ 	{ .compatible = "qcom,sc8180x-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
+ 	{ .compatible = "qcom,sc8280xp-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
++	{ .compatible = "qcom,sm8650-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8650 },
+ 	{ .compatible = "qcom,sm8550-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
+ 	{ .compatible = "qcom,x1e80100-pmic-glink", .data = (void *)QCOM_BATTMGR_X1E80100 },
+ 	/* Unmatched devices falls back to QCOM_BATTMGR_SM8350 */
+@@ -1640,6 +2007,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 		return -ENOMEM;
+ 
+ 	battmgr->dev = dev;
++	dev_set_drvdata(dev, battmgr);
+ 
+ 	psy_cfg.drv_data = battmgr;
+ 	psy_cfg.fwnode = dev_fwnode(&adev->dev);
+@@ -1657,6 +2025,10 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 		battmgr->variant = (unsigned long)match->data;
+ 	else
+ 		battmgr->variant = QCOM_BATTMGR_SM8350;
++	battmgr->invert_current_now =
++		battmgr->variant == QCOM_BATTMGR_SM8650 &&
++		(of_machine_is_compatible("lenovo,tb321fu") ||
++		 of_machine_is_compatible("lenovo,tb520fu"));
+ 
+ 	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
+ 	if (ret < 0)
+@@ -1690,7 +2062,8 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
+ 					     "failed to register wireless charing power supply\n");
+ 	} else {
+-		if (battmgr->variant == QCOM_BATTMGR_SM8550)
++		if (battmgr->variant == QCOM_BATTMGR_SM8550 ||
++		    battmgr->variant == QCOM_BATTMGR_SM8650)
+ 			psy_desc = &sm8550_bat_psy_desc;
+ 		else
+ 			psy_desc = &sm8350_bat_psy_desc;
+@@ -1725,6 +2098,31 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 
+ 	pmic_glink_client_register(battmgr->client);
+ 
++	ret = devm_delayed_work_autocancel(dev, &battmgr->pen_work,
++					   qcom_battmgr_pen_work);
++	if (ret)
++		return ret;
++
++	battmgr->has_lenovo_qi = of_machine_is_compatible("lenovo,tb520fu");
++	if (battmgr->has_lenovo_qi) {
++		ret = devm_device_add_group(dev, &lenovo_qi_group);
++		if (ret)
++			dev_warn(dev, "failed to add lenovo qi attributes: %d\n", ret);
++
++		battmgr->pen_level = -1;
++		battmgr->pen_psy = devm_power_supply_register(dev,
++							      &lenovo_pen_psy_desc,
++							      &psy_cfg);
++		if (IS_ERR(battmgr->pen_psy)) {
++			dev_warn(dev, "failed to register pen power supply: %ld\n",
++				 PTR_ERR(battmgr->pen_psy));
++			battmgr->pen_psy = NULL;
++		} else {
++			schedule_delayed_work(&battmgr->pen_work,
++					      msecs_to_jiffies(2000));
++		}
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1738,6 +2136,9 @@ static struct auxiliary_driver qcom_battmgr_driver = {
+ 	.name = "pmic_glink_power_supply",
+ 	.probe = qcom_battmgr_probe,
+ 	.id_table = qcom_battmgr_id_table,
++	.driver = {
++		.pm = pm_sleep_ptr(&qcom_battmgr_pm_ops),
++	},
+ };
+ 
+ module_auxiliary_driver(qcom_battmgr_driver);

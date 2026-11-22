@@ -61,6 +61,8 @@ struct panel_info {
 	struct gpio_desc *reset_gpio;
 	struct backlight_device *backlight;
 	struct regulator *vddio;
+	struct regulator *vdd;
+	struct regulator *vci;
 	struct regulator *enp;
 	struct regulator *enn;
 	struct drm_dsc_config dsc;
@@ -1576,6 +1578,21 @@ static const struct drm_display_mode lapis_nt36532_modes[] = {
 		.vsync_end = 1840 + 2076 + 2,
 		.vtotal = 1840 + 2076 + 2 + 182,
 	},
+	{
+		/*
+		 * Lenovo TB520FU (Lapis) 2944x1840 @ 30Hz dynamic-FPS porch mode
+		 * (keeps 120Hz link clock, extends VFP from 26 to 6176; vtotal=8200).
+		 */
+		.clock = 831972,
+		.hdisplay = 2944,
+		.hsync_start = 2944 + 278,
+		.hsync_end = 2944 + 278 + 32,
+		.htotal = 2944 + 278 + 32 + 128,
+		.vdisplay = 1840,
+		.vsync_start = 1840 + 6176,
+		.vsync_end = 1840 + 6176 + 2,
+		.vtotal = 1840 + 6176 + 2 + 182,
+	},
 };
 
 static const struct drm_display_mode j606f_boe_modes[] = {
@@ -1906,6 +1923,10 @@ static void nt36523_power_off(struct panel_info *pinfo)
 	usleep_range(5000, 5100);
 	regulator_disable(pinfo->enp);
 	usleep_range(5000, 5100);
+	if (pinfo->vci)
+		regulator_disable(pinfo->vci);
+	if (pinfo->vdd)
+		regulator_disable(pinfo->vdd);
 	regulator_disable(pinfo->vddio);
 }
 
@@ -1916,10 +1937,24 @@ static int nt36523_power_on(struct panel_info *pinfo)
 	ret = regulator_enable(pinfo->vddio);
 	if (ret)
 		return ret;
+	if (pinfo->vdd || pinfo->vci)
+		usleep_range(2000, 2100);
+
+	if (pinfo->vdd) {
+		ret = regulator_enable(pinfo->vdd);
+		if (ret)
+			goto disable_vddio;
+	}
+
+	if (pinfo->vci) {
+		ret = regulator_enable(pinfo->vci);
+		if (ret)
+			goto disable_vdd;
+	}
 
 	ret = regulator_enable(pinfo->enp);
 	if (ret)
-		goto disable_vddio;
+		goto disable_vci;
 	usleep_range(5000, 5100);
 
 	ret = regulator_enable(pinfo->enn);
@@ -1931,6 +1966,12 @@ static int nt36523_power_on(struct panel_info *pinfo)
 
 disable_enp:
 	regulator_disable(pinfo->enp);
+disable_vci:
+	if (pinfo->vci)
+		regulator_disable(pinfo->vci);
+disable_vdd:
+	if (pinfo->vdd)
+		regulator_disable(pinfo->vdd);
 disable_vddio:
 	regulator_disable(pinfo->vddio);
 	return ret;
@@ -2210,6 +2251,21 @@ static int nt36523_probe(struct mipi_dsi_device *dsi)
 	pinfo->vddio = devm_regulator_get(dev, "vddio");
 	if (IS_ERR(pinfo->vddio))
 		return dev_err_probe(dev, PTR_ERR(pinfo->vddio), "failed to get vddio regulator\n");
+
+	pinfo->vdd = devm_regulator_get_optional(dev, "vdd");
+	if (IS_ERR(pinfo->vdd)) {
+		if (PTR_ERR(pinfo->vdd) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(pinfo->vdd), "failed to get vdd regulator\n");
+		pinfo->vdd = NULL;
+	}
+
+	pinfo->vci = devm_regulator_get_optional(dev, "vci");
+	if (IS_ERR(pinfo->vci)) {
+		if (PTR_ERR(pinfo->vci) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(pinfo->vci), "failed to get vci regulator\n");
+		pinfo->vci = NULL;
+	}
+
 	pinfo->enp = devm_regulator_get(dev, "enp");
 	if (IS_ERR(pinfo->enp))
 		return dev_err_probe(dev, PTR_ERR(pinfo->enp), "failed to get enp regulator\n");

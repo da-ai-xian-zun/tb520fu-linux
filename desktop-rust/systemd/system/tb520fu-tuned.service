@@ -1,0 +1,25 @@
+[Unit]
+Description=TB520FU Policy, SM8650 Scheduler, PowerProfiles & Sensor Daemon (EAS/EPSS, ALS, EDR/HBM, 120/60/30Hz)
+After=tb520fu-safetyd.service systemd-udevd.service dbus.service systemd-logind.service systemd-backlight@backlight:ktz8866-backlight.service iio-sensor-proxy.service
+Wants=tb520fu-safetyd.service dbus.service iio-sensor-proxy.service
+Conflicts=power-profiles-daemon.service tb520fu-daemon.service
+
+[Service]
+Type=notify
+WatchdogSec=30s
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/local/bin/tb520fu-tuned
+Restart=always
+RestartSec=1
+OOMScoreAdjust=-500
+# Note: Do NOT enable ProtectHome=yes — systemd also makes /run/user inaccessible,
+# which blocks Niri IPC (/run/user/<uid>/niri.*.sock) used by dynamic refresh switching!
+InaccessiblePaths=/root
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

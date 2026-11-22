@@ -78,25 +78,64 @@ impl Default for OskPrefs {
 
 impl OskPrefs {
     pub fn config_path() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        PathBuf::from(home).join(".config/tb520fu/osk.json")
+        tb520fu_sys::config::config_path()
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::config_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let cfg = tb520fu_sys::config::load_or_migrate();
+        let mode = match cfg.osk.mode.to_ascii_lowercase().as_str() {
+            "split" => KbMode::Split,
+            "float" => KbMode::Float,
+            _ => KbMode::Dock,
+        };
+        Self {
+            skin: Skin::from_name(&cfg.appearance.skin),
+            accent: AccentColor::from_name(&cfg.appearance.accent),
+            auto_popup: cfg.osk.auto_popup,
+            mode,
+            hadj: cfg.osk.height_scale,
+            vol: cfg.osk.sound_volume,
+            haptic_level: cfg.osk.haptic_level,
+            sound: cfg.osk.sound,
+            sound_on: cfg.osk.sound_on,
+            bubble: cfg.osk.bubble,
+            flick: cfg.osk.flick,
+            cursor_swipe: cfg.osk.cursor_swipe,
+            tap_glow: cfg.osk.tap_glow,
+            sym_lock: cfg.osk.sym_lock,
+            float_x: cfg.osk.float_x,
+            float_y: cfg.osk.float_y,
+            pinned: cfg.osk.pinned,
+            recent_emoji: cfg.osk.recent_emoji,
+        }
     }
 
     pub fn save(&self) {
-        let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
-        }
+        let mode_str = match self.mode {
+            KbMode::Dock => "dock",
+            KbMode::Split => "split",
+            KbMode::Float => "float",
+        };
+        let _ = tb520fu_sys::config::mutate(|c| {
+            c.appearance.skin = self.skin.as_str().into();
+            c.appearance.accent = self.accent.as_str().into();
+            c.osk.auto_popup = self.auto_popup;
+            c.osk.mode = mode_str.into();
+            c.osk.height_scale = self.hadj;
+            c.osk.sound_volume = self.vol;
+            c.osk.haptic_level = self.haptic_level;
+            c.osk.sound = self.sound.clone();
+            c.osk.sound_on = self.sound_on;
+            c.osk.bubble = self.bubble;
+            c.osk.flick = self.flick;
+            c.osk.cursor_swipe = self.cursor_swipe;
+            c.osk.tap_glow = self.tap_glow;
+            c.osk.sym_lock = self.sym_lock;
+            c.osk.float_x = self.float_x;
+            c.osk.float_y = self.float_y;
+            c.osk.pinned = self.pinned.clone();
+            c.osk.recent_emoji = self.recent_emoji.clone();
+        });
     }
 }
 
@@ -2279,11 +2318,79 @@ impl OskState {
             }
         }
     }
+
+    /// Compute the `zwlr_layer_shell_v1` configuration for hosting this OSK as an Overlay surface.
+    pub fn layer_cfg(&self) -> tb520fu_ui::wayland::LayerConfig {
+        use tb520fu_ui::wayland::{KbFocus, LayerConfig, LayerKind};
+        if self.prefs.mode == KbMode::Float {
+            LayerConfig {
+                layer: LayerKind::Overlay,
+                anchor_top: true,
+                anchor_bottom: false,
+                anchor_left: true,
+                anchor_right: false,
+                width: self.metrics.surf_w,
+                height: self.metrics.surf_h,
+                exclusive_zone: -1,
+                margin_top: self.prefs.float_y,
+                margin_right: 0,
+                margin_bottom: 0,
+                margin_left: self.prefs.float_x,
+                kb_focus: KbFocus::None,
+            }
+        } else {
+            let excl = if self.shown && self.prefs.mode == KbMode::Dock {
+                self.metrics.kb_h.round() as i32
+            } else {
+                0
+            };
+            LayerConfig {
+                layer: LayerKind::Overlay,
+                anchor_top: false,
+                anchor_bottom: true,
+                anchor_left: true,
+                anchor_right: true,
+                width: 0,
+                height: self.metrics.surf_h,
+                exclusive_zone: excl,
+                margin_top: 0,
+                margin_right: 0,
+                margin_bottom: 0,
+                margin_left: 0,
+                kb_focus: KbFocus::None,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hide_emits_reconfigure_and_clears_dock_exclusive_zone_immediately() {
+        let mut st = OskState::new(1472, 920);
+        st.prefs.mode = KbMode::Dock;
+        st.rebuild_geometry();
+        assert_eq!(st.layer_cfg().exclusive_zone, 0);
+
+        st.show(true);
+        assert!(st.shown);
+        assert!(st
+            .outbox
+            .iter()
+            .any(|a| matches!(a, OutgoingAction::ReconfigureSurface)));
+        assert!(st.layer_cfg().exclusive_zone > 300);
+        st.outbox.clear();
+
+        st.hide(true);
+        assert!(!st.shown);
+        assert!(st
+            .outbox
+            .iter()
+            .any(|a| matches!(a, OutgoingAction::ReconfigureSurface)));
+        assert_eq!(st.layer_cfg().exclusive_zone, 0);
+    }
 
     #[test]
     fn split_osk_swallows_key_gutter_and_passes_center_gap() {

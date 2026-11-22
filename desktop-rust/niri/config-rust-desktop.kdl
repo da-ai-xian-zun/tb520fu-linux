@@ -101,11 +101,10 @@ layout {
 // behind transparent overlay layers like `tb520fu-tools`). Niri automatically enables xray blur
 // strictly inside non-empty `ext-background-effect-v1` subregions with zero `layer-rule`.
 
-// Start fcitx5 IM daemon; tb520fu-shell and tb520fu-osk run via systemd user units
-// (with fallback spawn-sh-at-startup in case niri is launched outside systemd-user).
+// Start fcitx5 IM daemon; tb520fu-shell (which hosts the unified 3-in-1 OSK + caret-following
+// Pinyin candidate bar) runs via systemd user unit (with fallback spawn-sh-at-startup).
 spawn-at-startup "fcitx5" "-d" "--replace"
 spawn-sh-at-startup "printenv MANAGERPID >/dev/null 2>&1 && test -f /etc/systemd/user/tb520fu-shell.service || exec /usr/local/bin/tb520fu-shell"
-spawn-sh-at-startup "printenv MANAGERPID >/dev/null 2>&1 && test -f /etc/systemd/user/tb520fu-osk.service || exec /usr/local/bin/tb520fu-osk"
 
 hotkey-overlay {
     skip-at-startup

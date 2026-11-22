@@ -12,15 +12,28 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-SRC="$HERE/u-boot"
-PORT="$HERE/uboot-port"
-OUT="$HERE/out"
-BASE="${1:-$OUT/boot_uboot_linux_full4.img}"
+SRC="${TB520FU_UBOOT_SRC:-$HERE/u-boot}"
+if [ -d "$HERE/uboot-port" ]; then
+	PORT="$HERE/uboot-port"
+else
+	PORT="$HERE/uboot"
+fi
+OUT="${TB520FU_OUT:-$HERE/out}"
+BASE="${1:-$OUT/boot_uboot_linux_tb1.img}"
 IMG="${2:-$OUT/boot_uboot_linux_bootflag.img}"
 GKI=${TB520FU_GKI:-$HOME/tb520fu-gki-r13}   # AOSP GKI checkout: mkbootimg, avbtool
 MKBOOTIMG="$GKI/tools/mkbootimg/mkbootimg.py"
 AVBTOOL="$GKI/prebuilts/kernel-build-tools/linux-x86/bin/avbtool"
-KEY="${TB520FU_AVB_KEY:-$HERE/../../../设备/pixel8/keys/testkey_rsa4096.pem}"   # AOSP external/avb/test/data/testkey_rsa4096.pem
+KEY="${TB520FU_AVB_KEY:-}"
+if [ -z "$KEY" ]; then
+	for conf in "${W:-/nonexistent}/device.local.conf" "$HERE/device.local.conf"; do
+		[ -r "$conf" ] || continue
+		KEY="$(sed -n 's/^AVB_KEY=//p' "$conf" | tr -d ' \r')"
+		[ -n "$KEY" ] && break
+	done
+fi
+KEY="${KEY:-$GKI/external/avb/test/data/testkey_rsa4096.pem}"
+[ -r "$KEY" ] || { echo "ERROR: AVB signing key not found: $KEY (set TB520FU_AVB_KEY or AVB_KEY in device.local.conf)" >&2; exit 1; }
 # 下面几项必须和 build_uboot.sh 一致；末尾会拿基准镜像的 AVB 信息逐项比对。
 BOOT_SIZE=100663296
 RI=1762300800

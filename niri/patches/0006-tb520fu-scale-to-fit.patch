@@ -1,0 +1,663 @@
+diff -ruN orig/niri-config/src/lib.rs work/niri-config/src/lib.rs
+--- a/niri-config/src/lib.rs	2026-11-18 00:30:32.000000000 -0500
++++ b/niri-config/src/lib.rs	2026-11-18 09:25:13.883822781 -0500
+@@ -1878,6 +1878,7 @@
+                     opacity: None,
+                     geometry_corner_radius: None,
+                     clip_to_geometry: None,
++                    scale_to_fit: None,
+                     baba_is_float: None,
+                     block_out_from: None,
+                     variable_refresh_rate: None,
+diff -ruN orig/niri-config/src/window_rule.rs work/niri-config/src/window_rule.rs
+--- a/niri-config/src/window_rule.rs	2026-11-18 00:30:32.000000000 -0500
++++ b/niri-config/src/window_rule.rs	2026-11-18 09:25:11.908810818 -0500
+@@ -62,6 +62,8 @@
+     #[knuffel(child, unwrap(argument))]
+     pub clip_to_geometry: Option<bool>,
+     #[knuffel(child, unwrap(argument))]
++    pub scale_to_fit: Option<bool>,
++    #[knuffel(child, unwrap(argument))]
+     pub baba_is_float: Option<bool>,
+     #[knuffel(child, unwrap(argument))]
+     pub block_out_from: Option<BlockOutFrom>,
+diff -ruN orig/src/input/mod.rs work/src/input/mod.rs
+--- a/src/input/mod.rs	2026-11-18 01:49:44.000000000 -0500
++++ b/src/input/mod.rs	2026-11-18 09:30:38.967020116 -0500
+@@ -4318,6 +4318,11 @@
+         let serial = SERIAL_COUNTER.next_serial();
+ 
+         let under = self.niri.contents_under(pos);
++        let window_scale = under
++            .window
++            .as_ref()
++            .map(|(w, _)| self.niri.content_scale_for_window(w))
++            .unwrap_or(1.0);
+         self.niri
+             .touch_gate
+             .on_touch_down(slot, pos, under.layer.is_some());
+@@ -4458,6 +4463,14 @@
+             self.niri.focus_layer_surface_if_on_demand(under.layer);
+         };
+ 
++        if (window_scale - 1.0).abs() >= 1e-5 {
++            self.niri
++                .scaled_touch_slots
++                .insert(slot, (pos, window_scale));
++        } else {
++            self.niri.scaled_touch_slots.remove(&slot);
++        }
++
+         handle.down(
+             self,
+             under.surface,
+@@ -4479,6 +4492,7 @@
+         let slot = evt.slot();
+ 
+         self.niri.touch_gate.on_touch_up(slot);
++        self.niri.scaled_touch_slots.remove(&slot);
+         self.touch_pinch_up(slot);
+ 
+         if let Some(capture) = self.niri.screenshot_ui.pointer_up(Some(slot)) {
+@@ -4524,12 +4538,17 @@
+         }
+ 
+         let under = self.niri.contents_under(pos);
++        let motion_loc = if handle.is_grabbed() {
++            pos
++        } else {
++            self.niri.scale_touch_motion_pos(slot, pos)
++        };
+         handle.motion(
+             self,
+             under.surface,
+             &TouchMotionEvent {
+                 slot,
+-                location: pos,
++                location: motion_loc,
+                 time: evt.time_msec(),
+             },
+         );
+@@ -4553,6 +4572,7 @@
+     }
+     fn on_touch_cancel<I: InputBackend>(&mut self, _evt: I::TouchCancelEvent) {
+         self.niri.touch_gate.on_touch_cancel();
++        self.niri.scaled_touch_slots.clear();
+         self.touch_pinch_cancel();
+         let Some(handle) = self.niri.seat.get_touch() else {
+             return;
+diff -ruN orig/src/input/touch_window_grab.rs work/src/input/touch_window_grab.rs
+--- a/src/input/touch_window_grab.rs	2026-11-18 01:50:38.000000000 -0500
++++ b/src/input/touch_window_grab.rs	2026-11-18 09:29:15.477512270 -0500
+@@ -231,10 +231,15 @@
+         event: &TouchMotionEvent,
+     ) {
+         if event.slot != self.start_data.slot {
+-            handle.motion(data, None, event);
++            let mut client_ev = event.clone();
++            client_ev.location = data.niri.scale_touch_motion_pos(event.slot, event.location);
++            handle.motion(data, None, &client_ev);
+             return;
+         }
+ 
++        let mut client_ev = event.clone();
++        client_ev.location = data.niri.scale_touch_motion_pos(event.slot, event.location);
++
+         let total_delta = event.location - self.start_data.location;
+         let step_delta = event.location - self.last_location;
+         self.last_location = event.location;
+@@ -247,7 +252,7 @@
+                     start_pos_within_output,
+                     ..
+                 } => {
+-                    handle.motion(data, None, event);
++                    handle.motion(data, None, &client_ev);
+                     if !window.alive() {
+                         handle.unset_grab(self, data);
+                         return;
+@@ -279,7 +284,7 @@
+                     return;
+                 }
+                 WindowGrabTarget::FloatingEdge { window, edges, .. } => {
+-                    handle.motion(data, None, event);
++                    handle.motion(data, None, &client_ev);
+                     if !window.alive() {
+                         handle.unset_grab(self, data);
+                         return;
+@@ -312,7 +317,7 @@
+                     };
+                     if !self.swallow_down && perp >= 24.0 && perp > along * 2.4 {
+                         // Strong perpendicular scroll inside window halo: yield to client!
+-                        handle.motion(data, focus, event);
++                        handle.motion(data, focus, &client_ev);
+                         self.phase = ActivePhase::Aborted;
+                         handle.unset_grab(self, data);
+                         return;
+@@ -327,7 +332,7 @@
+                         if !self.swallow_down {
+                             handle.cancel(data);
+                         } else {
+-                            handle.motion(data, None, event);
++                            handle.motion(data, None, &client_ev);
+                         }
+                         self.phase = ActivePhase::ResizingSeam;
+                         if data
+@@ -340,16 +345,16 @@
+                         return;
+                     }
+                     if self.swallow_down {
+-                        handle.motion(data, None, event);
++                        handle.motion(data, None, &client_ev);
+                     } else {
+-                        handle.motion(data, focus, event);
++                        handle.motion(data, focus, &client_ev);
+                     }
+                     return;
+                 }
+             }
+         }
+ 
+-        handle.motion(data, None, event);
++        handle.motion(data, None, &client_ev);
+ 
+         match (&self.target, self.phase) {
+             (WindowGrabTarget::TopPill { window, .. }, ActivePhase::Moving) => {
+diff -ruN orig/src/layout/mod.rs work/src/layout/mod.rs
+--- a/src/layout/mod.rs	2026-11-18 01:49:19.000000000 -0500
++++ b/src/layout/mod.rs	2026-11-18 09:25:30.966908073 -0500
+@@ -151,6 +151,11 @@
+     /// I.e. if the element has CSD shadows, its buffer location will have negative coordinates.
+     fn buf_loc(&self) -> Point<i32, Logical>;
+ 
++    /// Visual scale factor applied to the element's raw surface geometry (`1.0` when unscaled).
++    fn content_scale(&self) -> f64 {
++        1.0
++    }
++
+     /// Checks whether a point is in the element's input region.
+     ///
+     /// The point is relative to the element's visual geometry.
+diff -ruN orig/src/layout/tile.rs work/src/layout/tile.rs
+--- a/src/layout/tile.rs	2026-11-18 01:49:19.000000000 -0500
++++ b/src/layout/tile.rs	2026-11-18 09:28:43.997244954 -0500
+@@ -4,6 +4,7 @@
+ use niri_config::utils::MergeWith as _;
+ use niri_config::{Color, CornerRadius, GradientInterpolation};
+ use niri_ipc::WindowLayout;
++use smithay::backend::renderer::element::utils::RescaleRenderElement;
+ use smithay::backend::renderer::element::{Element, Kind};
+ use smithay::backend::renderer::gles::GlesRenderer;
+ use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
+@@ -19,6 +20,7 @@
+ use crate::layout::SizingMode;
+ use crate::niri_render_elements;
+ use crate::render_helpers::background_effect::BackgroundEffectElement;
++use crate::render_helpers::blend::BlendSurfaceRenderElement;
+ use crate::render_helpers::border::BorderRenderElement;
+ use crate::render_helpers::clipped_surface::{ClippedSurfaceRenderElement, RoundedCornerDamage};
+ use crate::render_helpers::damage::ExtraDamage;
+@@ -130,6 +132,8 @@
+         Border = BorderRenderElement,
+         Shadow = ShadowRenderElement,
+         ClippedSurface = ClippedSurfaceRenderElement<R>,
++        RescaledWayland = RescaleRenderElement<BlendSurfaceRenderElement<R>>,
++        RescaledClipped = RescaleRenderElement<ClippedSurfaceRenderElement<R>>,
+         Offscreen = OffscreenRenderElement,
+         ExtraDamage = ExtraDamage,
+         BackgroundEffect = BackgroundEffectElement,
+@@ -1213,8 +1217,24 @@
+         // If we're not resizing, render the window itself.
+         let has_border_shader = BorderRenderElement::has_shader(ctx.renderer);
+         if !pushed_resize {
++            let content_scale = self.window.content_scale();
++            let is_rescaled = (content_scale - 1.0).abs() >= 1e-5;
++            let origin_phys = window_render_loc.to_physical_precise_round(scale);
+             let geo = Rectangle::new(window_render_loc, window_size);
+             let radius = radius.fit_to(window_size.w as f32, window_size.h as f32);
++            let unscaled_size = if is_rescaled {
++                Size::from((window_size.w / content_scale, window_size.h / content_scale))
++            } else {
++                window_size
++            };
++            let unscaled_geo = Rectangle::new(window_render_loc, unscaled_size);
++            let unscaled_radius = if is_rescaled {
++                radius
++                    .scaled_by((1.0 / content_scale) as f32)
++                    .fit_to(unscaled_size.w as f32, unscaled_size.h as f32)
++            } else {
++                radius
++            };
+ 
+             let clip_shader = ClippedSurfaceRenderElement::shader(ctx.renderer).cloned();
+             let clip = |elem| match elem {
+@@ -1225,25 +1245,38 @@
+                             if ClippedSurfaceRenderElement::will_clip(
+                                 elem.inner(),
+                                 scale,
+-                                geo,
+-                                radius,
++                                unscaled_geo,
++                                unscaled_radius,
+                             ) {
+                                 let content = elem.content();
+-                                return ClippedSurfaceRenderElement::new(
++                                let clipped = ClippedSurfaceRenderElement::new(
+                                     elem.into_inner(),
+                                     scale,
+-                                    geo,
++                                    unscaled_geo,
+                                     shader.clone(),
+-                                    radius,
++                                    unscaled_radius,
+                                     content,
+-                                )
+-                                .into();
++                                );
++                                if is_rescaled {
++                                    return RescaleRenderElement::from_element(
++                                        clipped,
++                                        origin_phys,
++                                        content_scale,
++                                    )
++                                    .into();
++                                } else {
++                                    return clipped.into();
++                                }
+                             }
+                         }
+                     }
+ 
+                     // Otherwise, render it normally.
+-                    LayoutElementRenderElement::Wayland(elem).into()
++                    if is_rescaled {
++                        RescaleRenderElement::from_element(elem, origin_phys, content_scale).into()
++                    } else {
++                        LayoutElementRenderElement::Wayland(elem).into()
++                    }
+                 }
+                 LayoutElementRenderElement::SolidColor(elem) => {
+                     // In this branch we're rendering a blocked-out window with a solid
+diff -ruN orig/src/niri.rs work/src/niri.rs
+--- a/src/niri.rs	2026-11-18 04:56:10.000000000 -0500
++++ b/src/niri.rs	2026-11-18 09:30:34.695975669 -0500
+@@ -383,6 +383,8 @@
+     pub last_seam_tap: Option<(Duration, Point<f64, Logical>)>,
+     pub touch_pinch: crate::input::touch_pinch::TouchPinch,
+     pub touch_gate: crate::input::touch_gate::TouchGateWriter,
++    pub scaled_touch_slots:
++        HashMap<smithay::backend::input::TouchSlot, (Point<f64, Logical>, f64)>,
+     pub overview_scroll_swipe_gesture: ScrollSwipeGesture,
+     pub vertical_wheel_tracker: ScrollTracker,
+     pub horizontal_wheel_tracker: ScrollTracker,
+@@ -2860,6 +2862,7 @@
+             last_seam_tap: None,
+             touch_pinch: Default::default(),
+             touch_gate: Default::default(),
++            scaled_touch_slots: HashMap::new(),
+             overview_scroll_swipe_gesture: ScrollSwipeGesture::new(),
+             vertical_wheel_tracker: ScrollTracker::new(120),
+             horizontal_wheel_tracker: ScrollTracker::new(120),
+@@ -3659,13 +3662,18 @@
+             let window = &mapped.window;
+             let surface_and_pos = if let HitType::Input { win_pos } = hit {
+                 let win_pos_within_output = win_pos;
++                let s = mapped.compute_content_scale();
++                let local_in_unscaled = (pos_within_output - win_pos_within_output).downscale(s);
+                 window
+-                    .surface_under(
+-                        pos_within_output - win_pos_within_output,
+-                        WindowSurfaceType::ALL,
+-                    )
+-                    .map(|(s, pos_within_window)| {
+-                        (s, pos_within_window.to_f64() + win_pos_within_output)
++                    .surface_under(local_in_unscaled, WindowSurfaceType::ALL)
++                    .map(|(surf, pos_within_window)| {
++                        let surf_origin_unscaled = pos_within_window.to_f64();
++                        let effective_origin = if (s - 1.0).abs() < 1e-5 {
++                            surf_origin_unscaled + win_pos_within_output
++                        } else {
++                            pos_within_output - (local_in_unscaled - surf_origin_unscaled)
++                        };
++                        (surf, effective_origin)
+                     })
+             } else {
+                 None
+@@ -4275,6 +4283,42 @@
+         };
+ 
+         self.layout.refresh(layout_is_active);
++
++        let mut dirty_scaled = Vec::new();
++        self.layout.with_windows_mut(|mapped, _output| {
++            if mapped.take_scaled_dirty() {
++                dirty_scaled.push(mapped.window.clone());
++            }
++        });
++        if !dirty_scaled.is_empty() {
++            for win in dirty_scaled {
++                self.layout.update_window(&win, None);
++            }
++            self.layout.refresh(layout_is_active);
++            self.queue_redraw_all();
++        }
++    }
++
++    pub fn scale_touch_motion_pos(
++        &self,
++        slot: smithay::backend::input::TouchSlot,
++        pos: Point<f64, Logical>,
++    ) -> Point<f64, Logical> {
++        if let Some(&(down_pos, s)) = self.scaled_touch_slots.get(&slot) {
++            down_pos + (pos - down_pos).downscale(s)
++        } else {
++            pos
++        }
++    }
++
++    pub fn content_scale_for_window(&self, window: &Window) -> f64 {
++        let mut s = 1.0;
++        self.layout.with_windows(|mapped, _, _, _| {
++            if &mapped.window == window {
++                s = mapped.compute_content_scale();
++            }
++        });
++        s
+     }
+ 
+     pub fn refresh_idle_inhibit(&mut self) {
+diff -ruN orig/src/window/mapped.rs work/src/window/mapped.rs
+--- a/src/window/mapped.rs	2026-11-18 00:30:34.000000000 -0500
++++ b/src/window/mapped.rs	2026-11-18 09:27:06.867412852 -0500
+@@ -193,6 +193,15 @@
+ 
+     /// Most recent monotonic time when the window had the focus.
+     focus_timestamp: Option<Duration>,
++
++    /// Target size requested by layout when `scale_to_fit` is enabled.
++    scaled_target_size: Option<Size<i32, Logical>>,
++
++    /// Target sizing mode when `scale_to_fit` is enabled.
++    scaled_sizing_mode: SizingMode,
++
++    /// Set when `scaled_target_size` or `scaled_sizing_mode` changed synchronously.
++    scaled_dirty: bool,
+ }
+ 
+ niri_render_elements! {
+@@ -308,9 +317,18 @@
+             is_pending_maximized: false,
+             uncommitted_maximized: Vec::new(),
+             focus_timestamp: None,
++            scaled_target_size: None,
++            scaled_sizing_mode: SizingMode::Normal,
++            scaled_dirty: false,
+         };
+ 
+-        rv.is_maximized = rv.sizing_mode().is_maximized();
++        let initial_mode = rv.sizing_mode();
++        let initial_pending = rv.toplevel().with_pending_state(|state| state.size);
++        rv.scaled_target_size = initial_pending;
++        rv.scaled_sizing_mode = initial_mode;
++        rv.scaled_dirty = rv.is_scale_to_fit();
++
++        rv.is_maximized = initial_mode.is_maximized();
+         rv.is_pending_maximized = rv.pending_sizing_mode().is_maximized();
+ 
+         rv
+@@ -611,6 +629,35 @@
+     pub fn is_urgent(&self) -> bool {
+         self.is_urgent
+     }
++
++    pub fn is_scale_to_fit(&self) -> bool {
++        self.rules.scale_to_fit == Some(true)
++    }
++
++    pub fn take_scaled_dirty(&mut self) -> bool {
++        std::mem::replace(&mut self.scaled_dirty, false)
++    }
++
++    pub fn compute_content_scale(&self) -> f64 {
++        if !self.is_scale_to_fit() {
++            return 1.0;
++        }
++        let raw = self.window.geometry().size;
++        if raw.w <= 0 || raw.h <= 0 {
++            return 1.0;
++        }
++        let Some(req) = self.scaled_target_size else {
++            return 1.0;
++        };
++        let rw = if req.w > 0 { req.w as f64 } else { raw.w as f64 };
++        let rh = if req.h > 0 { req.h as f64 } else { raw.h as f64 };
++        let s = f64::min(rw / raw.w as f64, rh / raw.h as f64).max(0.05);
++        if (s - 1.0).abs() < 1e-5 {
++            1.0
++        } else {
++            s
++        }
++    }
+ }
+ 
+ impl Drop for Mapped {
+@@ -631,15 +678,39 @@
+     }
+ 
+     fn size(&self) -> Size<i32, Logical> {
+-        self.window.geometry().size
++        let raw = self.window.geometry().size;
++        let s = self.compute_content_scale();
++        if (s - 1.0).abs() < 1e-5 {
++            raw
++        } else {
++            Size::from((
++                (raw.w as f64 * s).round().max(1.0) as i32,
++                (raw.h as f64 * s).round().max(1.0) as i32,
++            ))
++        }
+     }
+ 
+     fn buf_loc(&self) -> Point<i32, Logical> {
+-        Point::from((0, 0)) - self.window.geometry().loc
++        let loc = Point::from((0, 0)) - self.window.geometry().loc;
++        let s = self.compute_content_scale();
++        if (s - 1.0).abs() < 1e-5 {
++            loc
++        } else {
++            Point::from((
++                (loc.x as f64 * s).round() as i32,
++                (loc.y as f64 * s).round() as i32,
++            ))
++        }
++    }
++
++    fn content_scale(&self) -> f64 {
++        self.compute_content_scale()
+     }
+ 
+     fn is_in_input_region(&self, point: Point<f64, Logical>) -> bool {
+-        let surface_local = point + self.window.geometry().loc.to_f64();
++        let s = self.compute_content_scale();
++        let unscaled = point.downscale(s);
++        let surface_local = unscaled + self.window.geometry().loc.to_f64();
+         self.window.is_in_input_region(&surface_local)
+     }
+ 
+@@ -653,13 +724,19 @@
+     ) {
+         if ctx.target.should_block_out(self.rules.block_out_from) {
+             let mut buffer = self.block_out_buffer.borrow_mut();
+-            buffer.resize(self.window.geometry().size.to_f64());
++            buffer.resize(self.size().to_f64());
+             let elem =
+                 SolidColorRenderElement::from_buffer(&buffer, location, alpha, Kind::Unspecified);
+             push(elem.into());
+         } else {
+-            let buf_pos = location - self.window.geometry().loc.to_f64();
++            let s = self.compute_content_scale();
++            let buf_pos = location - self.window.geometry().loc.to_f64().upscale(s);
+             let surface = self.toplevel().wl_surface();
++            let kind = if (s - 1.0).abs() < 1e-5 {
++                Kind::ScanoutCandidate
++            } else {
++                Kind::Unspecified
++            };
+             let mut push = |elem: BlendSurfaceRenderElement<R>| push(elem.into());
+             push_elements_from_surface_tree(
+                 ctx.renderer,
+@@ -667,7 +744,7 @@
+                 buf_pos.to_physical_precise_round(scale),
+                 scale,
+                 alpha,
+-                Kind::ScanoutCandidate,
++                kind,
+                 &mut push,
+             )
+         }
+@@ -774,6 +851,19 @@
+         animate: bool,
+         transaction: Option<Transaction>,
+     ) {
++        if self.is_scale_to_fit() {
++            let prev_size = self.size();
++            let prev_mode = self.scaled_sizing_mode;
++            self.scaled_target_size = Some(size);
++            self.scaled_sizing_mode = mode;
++            if self.size() != prev_size || mode != prev_mode {
++                self.scaled_dirty = true;
++            }
++            self.request_size_once = None;
++            let _ = (animate, transaction);
++            return;
++        }
++
+         // Going into real fullscreen resets windowed fullscreen.
+         if mode == SizingMode::Fullscreen {
+             self.is_pending_windowed_fullscreen = false;
+@@ -826,6 +916,11 @@
+     }
+ 
+     fn request_size_once(&mut self, size: Size<i32, Logical>, animate: bool) {
++        if self.is_scale_to_fit() {
++            self.request_size(size, SizingMode::Normal, animate, None);
++            return;
++        }
++
+         // Assume that when calling this function, the window is going floating, so it can no
+         // longer participate in any transactions with other windows.
+         self.transaction_for_next_configure = None;
+@@ -898,6 +993,10 @@
+     }
+ 
+     fn min_size(&self) -> Size<i32, Logical> {
++        if self.is_scale_to_fit() {
++            return self.rules.apply_min_size(Size::from((0, 0)));
++        }
++
+         let min_size = with_states(self.toplevel().wl_surface(), |state| {
+             let mut guard = state.cached_state.get::<SurfaceCachedState>();
+             guard.current().min_size
+@@ -907,6 +1006,10 @@
+     }
+ 
+     fn max_size(&self) -> Size<i32, Logical> {
++        if self.is_scale_to_fit() {
++            return self.rules.apply_max_size(Size::from((0, 0)));
++        }
++
+         let max_size = with_states(self.toplevel().wl_surface(), |state| {
+             let mut guard = state.cached_state.get::<SurfaceCachedState>();
+             guard.current().max_size
+@@ -1168,6 +1271,13 @@
+     }
+ 
+     fn sizing_mode(&self) -> SizingMode {
++        if self.is_scale_to_fit() && self.scaled_target_size.is_some() {
++            if self.is_windowed_fullscreen {
++                return SizingMode::Normal;
++            }
++            return self.scaled_sizing_mode;
++        }
++
+         if self.is_windowed_fullscreen {
+             return if self.is_maximized {
+                 SizingMode::Maximized
+@@ -1195,6 +1305,13 @@
+     }
+ 
+     fn pending_sizing_mode(&self) -> SizingMode {
++        if self.is_scale_to_fit() && self.scaled_target_size.is_some() {
++            if self.is_pending_windowed_fullscreen {
++                return SizingMode::Normal;
++            }
++            return self.scaled_sizing_mode;
++        }
++
+         if self.is_pending_windowed_fullscreen {
+             return if self.is_pending_maximized {
+                 SizingMode::Maximized
+@@ -1219,10 +1336,17 @@
+     }
+ 
+     fn requested_size(&self) -> Option<Size<i32, Logical>> {
++        if self.is_scale_to_fit() && self.scaled_target_size.is_some() {
++            return self.scaled_target_size;
++        }
+         self.toplevel().with_pending_state(|state| state.size)
+     }
+ 
+     fn expected_size(&self) -> Option<Size<i32, Logical>> {
++        if self.is_scale_to_fit() && self.scaled_target_size.is_some() {
++            return (!self.sizing_mode().is_fullscreen()).then(|| self.size());
++        }
++
+         // We can only use current size if it's not maximized or fullscreen.
+         let current_size = (self.sizing_mode().is_normal()).then(|| self.window.geometry().size);
+ 
+diff -ruN orig/src/window/mod.rs work/src/window/mod.rs
+--- a/src/window/mod.rs	2026-11-18 00:30:34.000000000 -0500
++++ b/src/window/mod.rs	2026-11-18 09:25:28.216351628 -0500
+@@ -105,6 +105,9 @@
+     /// Whether to clip this window to its geometry, including the corner radius.
+     pub clip_to_geometry: Option<bool>,
+ 
++    /// Whether to proportionally scale a fixed-buffer window to fit its requested size.
++    pub scale_to_fit: Option<bool>,
++
+     /// Whether to bob this window up and down.
+     pub baba_is_float: Option<bool>,
+ 
+@@ -287,6 +290,9 @@
+                 if let Some(x) = rule.clip_to_geometry {
+                     resolved.clip_to_geometry = Some(x);
+                 }
++                if let Some(x) = rule.scale_to_fit {
++                    resolved.scale_to_fit = Some(x);
++                }
+                 if let Some(x) = rule.baba_is_float {
+                     resolved.baba_is_float = Some(x);
+                 }
+@@ -312,6 +318,12 @@
+ 
+             resolved.open_on_output = open_on_output.map(|x| x.to_owned());
+             resolved.open_on_workspace = open_on_workspace.map(|x| x.to_owned());
++
++            // TB520FU: Waydroid single-window mode keeps native 2944x1840 (1472x920 logical)
++            // buffer for ZUI environment fidelity; scale proportionally to tile size by default.
++            if resolved.scale_to_fit.is_none() && role.app_id.as_deref() == Some("Waydroid") {
++                resolved.scale_to_fit = Some(true);
++            }
+         });
+ 
+         resolved
+@@ -371,6 +383,10 @@
+             return true;
+         }
+ 
++        if self.scale_to_fit == Some(true) {
++            return false;
++        }
++
+         let (min_size, max_size) = with_states(toplevel.wl_surface(), |state| {
+             let mut guard = state.cached_state.get::<SurfaceCachedState>();
+             let current = guard.current();

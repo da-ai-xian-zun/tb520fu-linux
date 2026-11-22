@@ -9,6 +9,10 @@ export component PowerPage inherits VerticalLayout {
     in property <bool> bypass-enabled: true;
     in property <bool> bypass-active: true;
     in property <int> profile-idx: 1;
+    in property <string> profile-detail: "";
+    in property <bool> profile-throttled: false;
+    in property <bool> keep-awake: false;
+    in property <bool> keep-awake-persist: true;
     in property <string> lock-label: "5 分钟";
     in property <string> suspend-label: "不自动休眠";
     in property <[SuspendRow]> suspend-logs: [];
@@ -16,6 +20,8 @@ export component PowerPage inherits VerticalLayout {
 
     callback toggle-bypass(bool);
     callback change-profile(int);
+    callback toggle-keep-awake(bool);
+    callback toggle-keep-awake-persist(bool);
     callback open-lock-picker();
     callback open-suspend-picker();
 
@@ -90,10 +96,12 @@ export component PowerPage inherits VerticalLayout {
                 changed(i) => { root.change-profile(i); }
             }
             Text {
-                text: root.profile-idx == 0 ? "降低峰值功耗，延长离电续航"
-                    : (root.profile-idx == 2 ? "释放峰值算力，适合编译与重负载任务" : "日常流畅高刷，按负载自动调节");
+                text: root.profile-detail != "" ? root.profile-detail
+                    : (root.profile-idx == 0 ? "限制甜点频率上限，延长离电续航"
+                        : (root.profile-idx == 2 ? "提高交互响应下限，全核满血释放" : "EAS 异构选核，后台编译全核满速"));
                 font-size: 12.5px;
-                color: Theme.sub;
+                color: root.profile-throttled ? Theme.warn : Theme.sub;
+                wrap: word-wrap;
             }
         }
     }
@@ -102,6 +110,22 @@ export component PowerPage inherits VerticalLayout {
     Card {
         pulse: root.pulse-tag == "idle";
         VerticalLayout {
+            SwitchRow {
+                has-icon: true;
+                icon: Icons.sun;
+                title: "屏幕常亮";
+                subtitle: "亮屏期间阻止自动锁屏与休眠";
+                checked: root.keep-awake;
+                toggled(v) => { root.toggle-keep-awake(v); }
+            }
+            Divider {}
+            SwitchRow {
+                title: "常亮状态持久记忆";
+                subtitle: "锁屏或重启后仍保留屏幕常亮开关状态";
+                checked: root.keep-awake-persist;
+                toggled(v) => { root.toggle-keep-awake-persist(v); }
+            }
+            Divider {}
             SelectRow {
                 has-icon: true;
                 icon: Icons.lock;

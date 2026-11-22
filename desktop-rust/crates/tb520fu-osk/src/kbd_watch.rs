@@ -11,9 +11,9 @@
 //! keyboard is detached or folded back into tablet mode we must re-prime the mode
 //! (see `FcitxCmd::PrimeOnScreenMode` in `fcitx.rs`).
 //!
-//! Polling (500 ms) is deliberate: it is hot-plug resilient with zero udev dependency
-//! and the latency is imperceptible for mode priming. `debian` is in the `input`
-//! group, so opening the lid device read-only needs no privileges.
+//! Polling (500 ms) is deliberate: it is hot-plug resilient and the latency is
+//! imperceptible for mode priming. `99-tb520fu-haptics.rules` grants `uaccess`
+//! exclusively to the lid/tablet-mode switch device (no `input` group required).
 
 use std::os::fd::AsRawFd;
 use std::path::Path;

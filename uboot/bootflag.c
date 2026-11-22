@@ -23,21 +23,31 @@
 
 #define BOOTFLAG_PMIC		"pmic@0"	/* PMK8550, SPMI SID 0 */
 #define SDAM2_MEM_FIRST		0x7140
-#define SDAM2_MEM_LAST		0x71bf
+#define SDAM2_MEM_LAST_RO	0x717f		/* audited read-only diagnostic range */
 #define SDAM2_RESET_REASON	0x7148		/* owned by ABL: bits [7:1] = mode */
+#define SDAM2_BOOTFLAG_REG	0x7150		/* sole writable one-shot bootflag byte */
 #define RESET_REASON_RECOVERY	0x01
 #define RESET_REASON_BOOTLOADER	0x02
 #define BOOTFLAG_TEST_VALUE	0x5a		/* never a real request */
 
-static int bootflag_open(const char *arg, struct udevice **devp, uint *regp)
+static int bootflag_open(const char *arg, bool writable,
+			 struct udevice **devp, uint *regp)
 {
 	uint reg = hextoul(arg, NULL);
 	int ret;
 
-	if (reg < SDAM2_MEM_FIRST || reg > SDAM2_MEM_LAST ||
-	    reg == SDAM2_RESET_REASON) {
-		printf("bootflag: %#x is not a usable SDAM2 byte\n", reg);
-		return -EINVAL;
+	if (writable) {
+		if (reg != SDAM2_BOOTFLAG_REG) {
+			printf("bootflag: refusing write to %#x (only %#x is writable)\n",
+			       reg, SDAM2_BOOTFLAG_REG);
+			return -EINVAL;
+		}
+	} else {
+		if (reg < SDAM2_MEM_FIRST || reg > SDAM2_MEM_LAST_RO) {
+			printf("bootflag: %#x is outside readable SDAM2 range (%#x..%#x)\n",
+			       reg, SDAM2_MEM_FIRST, SDAM2_MEM_LAST_RO);
+			return -EINVAL;
+		}
 	}
 
 	ret = pmic_get(BOOTFLAG_PMIC, devp);
@@ -123,7 +133,9 @@ static int do_bootflag(struct cmd_tbl *cmdtp, int flag, int argc, char *const ar
 		return do_reboot_mode(cmdtp, argv[2]);
 	}
 
-	if (bootflag_open(argv[2], &dev, &reg))
+	bool writable = strcmp(argv[1], "get") != 0;
+
+	if (bootflag_open(argv[2], writable, &dev, &reg))
 		return CMD_RET_FAILURE;
 
 	val = pmic_reg_read(dev, reg);

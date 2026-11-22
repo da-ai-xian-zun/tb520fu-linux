@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TB520FU Port <tb520fu@local>
+Date: Sun, 22 Nov 2026 07:15:49 -0500
+Subject: [PATCH 03/11] drm/msm & devfreq: opt-in proportional simple_ondemand
+ GPU DVFS
+
+Add explicit bool proportional opt-in to struct devfreq_simple_ondemand_data
+and parameterize Adreno GPU boost cap and idle-wakeup threshold.
+---
+ drivers/devfreq/governor_simpleondemand.c | 27 +++++++++++++
+ drivers/gpu/drm/msm/msm_gpu_devfreq.c     | 49 +++++++++++++++++------
+ include/linux/devfreq.h                   |  4 ++
+ 3 files changed, 67 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/devfreq/governor_simpleondemand.c b/drivers/devfreq/governor_simpleondemand.c
+index ac9c5e9e5..9bf4b013b 100644
+--- a/drivers/devfreq/governor_simpleondemand.c
++++ b/drivers/devfreq/governor_simpleondemand.c
+@@ -66,6 +66,33 @@ static int devfreq_simple_ondemand_func(struct devfreq *df,
+ 		return 0;
+ 	}
+ 
++	/*
++	 * Multi-OPP proportional mode (explicit opt-in via data->proportional,
++	 * e.g. Adreno GPU with upthreshold=90, downdifferential=25 -> target=65%):
++	 * scale smoothly both up and down around the target utilization with a
++	 * [-8%, +7%] deadband instead of jumping straight to DEVFREQ_MAX_FREQ on
++	 * moderate workloads such as 60fps video composition.
++	 */
++	if (data && data->proportional && dfso_upthreshold > dfso_downdifferential) {
++		unsigned int target = dfso_upthreshold - dfso_downdifferential;
++		unsigned int lo = target > 8 ? target - 8 : 1;
++		unsigned int hi = min(target + 7, dfso_upthreshold);
++
++		if (stat->busy_time * 100 >= stat->total_time * lo &&
++		    stat->busy_time * 100 <= stat->total_time * hi) {
++			*freq = stat->current_frequency;
++			return 0;
++		}
++
++		a = stat->busy_time;
++		a *= stat->current_frequency;
++		b = div_u64(a, stat->total_time);
++		b *= 100;
++		b = div_u64(b, target);
++		*freq = (unsigned long)b;
++		return 0;
++	}
++
+ 	/* Keep the current frequency */
+ 	if (stat->busy_time * 100 >
+ 	    stat->total_time * (dfso_upthreshold - dfso_downdifferential)) {
+diff --git a/drivers/gpu/drm/msm/msm_gpu_devfreq.c b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+index 2e1d5c343..228578b81 100644
+--- a/drivers/gpu/drm/msm/msm_gpu_devfreq.c
++++ b/drivers/gpu/drm/msm/msm_gpu_devfreq.c
+@@ -10,8 +10,24 @@
+ #include <linux/devfreq.h>
+ #include <linux/devfreq_cooling.h>
+ #include <linux/math64.h>
++#include <linux/moduleparam.h>
+ #include <linux/units.h>
+ 
++static bool msm_devfreq_proportional = true;
++module_param_named(devfreq_proportional, msm_devfreq_proportional, bool, 0444);
++MODULE_PARM_DESC(devfreq_proportional,
++		 "Enable proportional GPU simple_ondemand scaling (default Y)");
++
++static unsigned long msm_devfreq_boost_cap_khz = 578000UL;
++module_param_named(devfreq_boost_cap_khz, msm_devfreq_boost_cap_khz, ulong, 0644);
++MODULE_PARM_DESC(devfreq_boost_cap_khz,
++		 "Cap transient GPU devfreq boost in kHz (0 uncapped; default 578000)");
++
++static unsigned int msm_devfreq_wakeup_idle_ms = 50;
++module_param_named(devfreq_wakeup_idle_ms, msm_devfreq_wakeup_idle_ms, uint, 0644);
++MODULE_PARM_DESC(devfreq_wakeup_idle_ms,
++		 "Minimum idle duration in ms before wakeup boost fires (default 50)");
++
+ /*
+  * Power Management:
+  */
+@@ -121,7 +137,7 @@ static int msm_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
+ 
+ static struct devfreq_dev_profile msm_devfreq_profile = {
+ 	.timer = DEVFREQ_TIMER_DELAYED,
+-	.polling_ms = 50,
++	.polling_ms = 20,
+ 	.target = msm_devfreq_target,
+ 	.get_dev_status = msm_devfreq_get_dev_status,
+ 	.get_cur_freq = msm_devfreq_get_cur_freq,
+@@ -147,13 +163,13 @@ void msm_devfreq_init(struct msm_gpu *gpu)
+ 		return;
+ 
+ 	/*
+-	 * Setup default values for simple_ondemand governor tuning.  We
+-	 * want to throttle up at 50% load for the double-buffer case,
+-	 * where due to stalling waiting for vblank we could get stuck
+-	 * at (for ex) 30fps at 50% utilization.
++	 * Proportional target-load tuning (target = 90 - 25 = 65%):
++	 * step smoothly through low-voltage OPPs on desktop/video composition
++	 * and jump to DEVFREQ_MAX_FREQ only when genuinely saturated (> 90%).
+ 	 */
+-	priv->gpu_devfreq_config.upthreshold = 50;
+-	priv->gpu_devfreq_config.downdifferential = 10;
++	priv->gpu_devfreq_config.upthreshold = 90;
++	priv->gpu_devfreq_config.downdifferential = 25;
++	priv->gpu_devfreq_config.proportional = msm_devfreq_proportional;
+ 
+ 	mutex_init(&df->lock);
+ 	df->suspended = true;
+@@ -270,19 +286,27 @@ static void msm_devfreq_boost_work(struct kthread_work *work)
+ void msm_devfreq_boost(struct msm_gpu *gpu, unsigned factor)
+ {
+ 	struct msm_gpu_devfreq *df = &gpu->devfreq;
++	unsigned long boost_cap_khz = READ_ONCE(msm_devfreq_boost_cap_khz);
+ 	uint64_t freq;
+ 
+ 	if (!has_devfreq(gpu))
+ 		return;
+ 
+ 	freq = get_freq(gpu);
+-	freq *= factor;
++	if (factor > 1)
++		freq = div_u64(freq * 4, 3);
++	else
++		freq *= factor;
+ 
+ 	/*
+ 	 * A nice little trap is that PM QoS operates in terms of KHz,
+-	 * while devfreq operates in terms of Hz:
++	 * while devfreq operates in terms of Hz. Cap transient deadline/wakeup
++	 * boost below the SVS_L0 voltage wall so only sustained load drives
++	 * high-voltage OPPs.
+ 	 */
+ 	do_div(freq, HZ_PER_KHZ);
++	if (boost_cap_khz && freq > boost_cap_khz)
++		freq = boost_cap_khz;
+ 
+ 	dev_pm_qos_update_request(&df->boost_freq, freq);
+ 
+@@ -328,11 +352,10 @@ void msm_devfreq_active(struct msm_gpu *gpu)
+ 	mutex_unlock(&df->devfreq->lock);
+ 
+ 	/*
+-	 * If we've been idle for a significant fraction of a polling
+-	 * interval, then we won't meet the threshold of busyness for
+-	 * the governor to ramp up the freq.. so give some boost
++	 * Only apply wakeup boost after true desktop idle (> 50 ms), so steady
++	 * 24/30/60 fps video playback does not re-boost on every frame.
+ 	 */
+-	if (idle_time > msm_devfreq_profile.polling_ms) {
++	if (idle_time > READ_ONCE(msm_devfreq_wakeup_idle_ms)) {
+ 		msm_devfreq_boost(gpu, 2);
+ 	}
+ }
+diff --git a/include/linux/devfreq.h b/include/linux/devfreq.h
+index dc1075dc3..021453cfd 100644
+--- a/include/linux/devfreq.h
++++ b/include/linux/devfreq.h
+@@ -289,6 +289,9 @@ struct devfreq *devfreq_get_devfreq_by_phandle(struct device *dev,
+  *			the governor may consider slowing the frequency down.
+  *			Specify 0 to use the default. Valid value = 0 to 100.
+  *			downdifferential < upthreshold must hold.
++ * @proportional:	Opt in to proportional scaling around target load
++ *			(upthreshold - downdifferential) instead of jumping
++ *			straight to DEVFREQ_MAX_FREQ on moderate load.
+  *
+  * If the fed devfreq_simple_ondemand_data pointer is NULL to the governor,
+  * the governor uses the default values.
+@@ -296,6 +299,7 @@ struct devfreq *devfreq_get_devfreq_by_phandle(struct device *dev,
+ struct devfreq_simple_ondemand_data {
+ 	unsigned int upthreshold;
+ 	unsigned int downdifferential;
++	bool proportional;
+ };
+ 
+ enum devfreq_parent_dev_type {

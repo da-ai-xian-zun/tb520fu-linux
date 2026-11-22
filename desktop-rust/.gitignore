@@ -1,2 +1,5 @@
 target/
 /.arm64-sysroot
+
+# rollback artifacts
+*.bak-pre-*

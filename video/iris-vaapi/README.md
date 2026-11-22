@@ -13,7 +13,7 @@
 
    依赖 `libva-dev libdrm-dev libgbm-dev libegl-dev libgles-dev meson`。libva 会按显卡驱动名自动加载它，不需要设置环境变量。
 
-2. **内核补丁**：[`kernel/patches/`](../../kernel/patches/) 中的 `0004`–`0008`（来自同一个项目），其中 `0008` 是 AV1 正确解码所必需的。
+2. **内核补丁**：[`kernel/patches/`](../../kernel/patches/) 中的 `0009`（`0009-media-iris-HFI-gen2-VA-API-decode-support-and-parame.patch`），包含 AV1 解码序输出与参数化 4K60 解码时钟余量/下限。
 
 Firefox 默认设置即会使用硬件解码。不要和其他 Iris VA-API 驱动的内核补丁混用，它们处理 AV1 隐藏帧的方式互不兼容。
 

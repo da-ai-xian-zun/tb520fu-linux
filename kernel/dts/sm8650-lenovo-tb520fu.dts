@@ -236,9 +236,9 @@
 			};
 		};
 
-		/* 6x Awinic AW88261 SmartPA speaker array (3 on I2C6 + 3 on I2C7) */
+		/* 6x Awinic AW88461 (PID 0x2308) SmartPA speaker array (3 on I2C6 + 3 on I2C7) */
 		aw-spk-dai-link {
-			link-name = "AW882xx Playback";
+			link-name = "AW88461 Playback";
 
 			cpu {
 				sound-dai = <&q6apmbedai SECONDARY_TDM_RX_0>;
@@ -254,6 +254,22 @@
 				sound-dai = <&q6apm>;
 			};
 		};
+	};
+
+	aw_rst_i2c6: regulator-aw-rst-i2c6 {
+		compatible = "regulator-fixed";
+		regulator-name = "aw_rst_i2c6";
+		gpio = <&tlmm 128 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <3000>;
+	};
+
+	aw_rst_i2c7: regulator-aw-rst-i2c7 {
+		compatible = "regulator-fixed";
+		regulator-name = "aw_rst_i2c7";
+		gpio = <&tlmm 28 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <3000>;
 	};
 
 	vph_pwr: vph-pwr-regulator {
@@ -477,7 +493,7 @@
 							 <&cpu5 18 18>,
 							 <&cpu6 18 18>,
 							 <&cpu7 25 25>,
-							 <&gpu 2 2>;
+							 <&gpu 3 3>;
 				};
 
 				map4 {
@@ -488,12 +504,12 @@
 							 <&cpu5 22 22>,
 							 <&cpu6 22 22>,
 							 <&cpu7 29 29>,
-							 <&gpu 4 4>;
+							 <&gpu 5 5>;
 				};
 
 				map5 {
 					trip = <&quiet_trip5>;
-					cooling-device = <&gpu 6 6>;
+					cooling-device = <&gpu 7 7>;
 				};
 			};
 		};
@@ -759,10 +775,10 @@
 
 		vreg_l11b_1p2: ldo11 {
 			regulator-name = "vreg_l11b_1p2";
-			/* Panel VDD in the Android display node. */
-			regulator-always-on;
+			/* Panel VDD (1.2 V) managed by display_panel; boot-on preserves splash. */
+			regulator-boot-on;
 			regulator-min-microvolt = <1200000>;
-			regulator-max-microvolt = <1504000>;
+			regulator-max-microvolt = <1200000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 			regulator-allow-set-load;
 			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
@@ -788,7 +804,8 @@
 
 		vreg_l13b_3p0: ldo13 {
 			regulator-name = "vreg_l13b_3p0";
-			regulator-always-on;
+			/* Panel VCI (3.0 V) managed by display_panel; boot-on preserves splash. */
+			regulator-boot-on;
 			regulator-min-microvolt = <3000000>;
 			regulator-max-microvolt = <3000000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
@@ -1024,7 +1041,7 @@
 		};
 
 		vreg_l3i_1p2: ldo3 {
-			regulator-name = "vreg_l3i_0p91";
+			regulator-name = "vreg_l3i_1p2";
 			regulator-min-microvolt = <1200000>;
 			regulator-max-microvolt = <1200000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
@@ -1036,20 +1053,602 @@
 };
 
 /*
- * Complete X4 Prime (cpu7 / Domain 2) boost OPPs present in SM8650 EPSS LUT
- * (lut[31] = 3110.4 MHz @ 1000 mV, lut[33] = 3244.8 MHz @ 1072 mV) so OPP
- * cross-validation enables all four single-core SRB boost steps up to 3.30 GHz.
+ * Delegate CPU -> LLCC (gem_noc) and LLCC -> LPDDR5X (mc_virt) scaling to
+ * SM8650 hardware PMU bandwidth monitors (pmu@240b7400 cpu-bwmon and
+ * pmu@24091000 llcc-bwmon, matching Lenovo/Qualcomm production DT), keeping
+ * only direct EPSS L3 scaling on CPU OPP changes. Eliminates NO_HZ idle-core
+ * sticky frequencies pinning LPDDR5X at 4224 MHz (16.9 GB/s) at rest and
+ * during hardware video playback.
  */
+&cpu0_opp_table {
+	opp-307200000 {
+		opp-peak-kBps = <(307200 * 32)>;
+	};
+	opp-364800000 {
+		opp-peak-kBps = <(307200 * 32)>;
+	};
+	opp-460800000 {
+		opp-peak-kBps = <(384000 * 32)>;
+	};
+	opp-556800000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-672000000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-787200000 {
+		opp-peak-kBps = <(729600 * 32)>;
+	};
+	opp-902400000 {
+		opp-peak-kBps = <(844800 * 32)>;
+	};
+	opp-1017600000 {
+		opp-peak-kBps = <(940800 * 32)>;
+	};
+	opp-1132800000 {
+		opp-peak-kBps = <(1036800 * 32)>;
+	};
+	opp-1248000000 {
+		opp-peak-kBps = <(1132800 * 32)>;
+	};
+	opp-1344000000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1440000000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1459200000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1536000000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-1574400000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-1651200000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-1689600000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-1747200000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-1804800000 {
+		opp-peak-kBps = <(1555200 * 32)>;
+	};
+	opp-1843200000 {
+		opp-peak-kBps = <(1555200 * 32)>;
+	};
+	opp-1920000000 {
+		opp-peak-kBps = <(1651200 * 32)>;
+	};
+	opp-1939200000 {
+		opp-peak-kBps = <(1651200 * 32)>;
+	};
+	opp-2035200000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-2150400000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-2265600000 {
+		opp-peak-kBps = <(2035200 * 32)>;
+	};
+};
+
+&cpu2_opp_table {
+	opp-460800000 {
+		opp-peak-kBps = <(307200 * 32)>;
+	};
+	opp-499200000 {
+		opp-peak-kBps = <(307200 * 32)>;
+	};
+	opp-576000000 {
+		opp-peak-kBps = <(307200 * 32)>;
+	};
+	opp-614400000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-691200000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-729600000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-806400000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-844800000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-902400000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-960000000 {
+		opp-peak-kBps = <(844800 * 32)>;
+	};
+	opp-1036800000 {
+		opp-peak-kBps = <(844800 * 32)>;
+	};
+	opp-1075200000 {
+		opp-peak-kBps = <(844800 * 32)>;
+	};
+	opp-1152000000 {
+		opp-peak-kBps = <(844800 * 32)>;
+	};
+	opp-1190400000 {
+		opp-peak-kBps = <(1036800 * 32)>;
+	};
+	opp-1267200000 {
+		opp-peak-kBps = <(1036800 * 32)>;
+	};
+	opp-1286400000 {
+		opp-peak-kBps = <(1036800 * 32)>;
+	};
+	opp-1382400000 {
+		opp-peak-kBps = <(1036800 * 32)>;
+	};
+	opp-1401600000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1497600000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1612800000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1708800000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1728000000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1824000000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1843200000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1920000000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-1958400000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2035200000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2073600000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2131200000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2188800000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2246400000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2304000000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2323200000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2380800000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2400000000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2438400000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2515200000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2572800000 {
+		opp-peak-kBps = <(1651200 * 32)>;
+	};
+	opp-2630400000 {
+		opp-peak-kBps = <(1651200 * 32)>;
+	};
+	opp-2707200000 {
+		opp-peak-kBps = <(1651200 * 32)>;
+	};
+	opp-2764800000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-2841600000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-2899200000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-2956800000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-3014400000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-3072000000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-3148800000 {
+		opp-peak-kBps = <(2035200 * 32)>;
+	};
+};
+
+&cpu5_opp_table {
+	opp-460800000 {
+		opp-peak-kBps = <(307200 * 32)>;
+	};
+	opp-499200000 {
+		opp-peak-kBps = <(307200 * 32)>;
+	};
+	opp-576000000 {
+		opp-peak-kBps = <(307200 * 32)>;
+	};
+	opp-614400000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-691200000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-729600000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-806400000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-844800000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-902400000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-960000000 {
+		opp-peak-kBps = <(844800 * 32)>;
+	};
+	opp-1036800000 {
+		opp-peak-kBps = <(844800 * 32)>;
+	};
+	opp-1075200000 {
+		opp-peak-kBps = <(844800 * 32)>;
+	};
+	opp-1152000000 {
+		opp-peak-kBps = <(844800 * 32)>;
+	};
+	opp-1190400000 {
+		opp-peak-kBps = <(1036800 * 32)>;
+	};
+	opp-1267200000 {
+		opp-peak-kBps = <(1036800 * 32)>;
+	};
+	opp-1286400000 {
+		opp-peak-kBps = <(1036800 * 32)>;
+	};
+	opp-1382400000 {
+		opp-peak-kBps = <(1036800 * 32)>;
+	};
+	opp-1401600000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1497600000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1612800000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1708800000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1728000000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1824000000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1843200000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1920000000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-1958400000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2035200000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2073600000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2131200000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2188800000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2246400000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2304000000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2323200000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2380800000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2400000000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2438400000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2515200000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2572800000 {
+		opp-peak-kBps = <(1651200 * 32)>;
+	};
+	opp-2630400000 {
+		opp-peak-kBps = <(1651200 * 32)>;
+	};
+	opp-2707200000 {
+		opp-peak-kBps = <(1651200 * 32)>;
+	};
+	opp-2764800000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-2841600000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-2899200000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-2956800000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-3014400000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-3072000000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-3148800000 {
+		opp-peak-kBps = <(2035200 * 32)>;
+	};
+};
+
 &cpu7_opp_table {
+	opp-480000000 {
+		opp-peak-kBps = <(307200 * 32)>;
+	};
+	opp-499200000 {
+		opp-peak-kBps = <(307200 * 32)>;
+	};
+	opp-576000000 {
+		opp-peak-kBps = <(307200 * 32)>;
+	};
+	opp-614400000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-672000000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-729600000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-787200000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-844800000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-902400000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-940800000 {
+		opp-peak-kBps = <(499200 * 32)>;
+	};
+	opp-1017600000 {
+		opp-peak-kBps = <(844800 * 32)>;
+	};
+	opp-1075200000 {
+		opp-peak-kBps = <(844800 * 32)>;
+	};
+	opp-1132800000 {
+		opp-peak-kBps = <(844800 * 32)>;
+	};
+	opp-1190400000 {
+		opp-peak-kBps = <(1036800 * 32)>;
+	};
+	opp-1248000000 {
+		opp-peak-kBps = <(1036800 * 32)>;
+	};
+	opp-1305600000 {
+		opp-peak-kBps = <(1036800 * 32)>;
+	};
+	opp-1363200000 {
+		opp-peak-kBps = <(1036800 * 32)>;
+	};
+	opp-1420800000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1478400000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1555200000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1593600000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1670400000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1708800000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1804800000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1824000000 {
+		opp-peak-kBps = <(1248000 * 32)>;
+	};
+	opp-1939200000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2035200000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2073600000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2112000000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2169600000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2208000000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2246400000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2304000000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2342400000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2380800000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2438400000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2457600000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2496000000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2553600000 {
+		opp-peak-kBps = <(1440000 * 32)>;
+	};
+	opp-2630400000 {
+		opp-peak-kBps = <(1651200 * 32)>;
+	};
+	opp-2688000000 {
+		opp-peak-kBps = <(1651200 * 32)>;
+	};
+	opp-2745600000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-2803200000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-2880000000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-2937600000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-2995200000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-3052800000 {
+		opp-peak-kBps = <(1843200 * 32)>;
+	};
+	opp-3187200000 {
+		opp-peak-kBps = <(2035200 * 32)>;
+	};
+	opp-3302400000 {
+		opp-peak-kBps = <(2035200 * 32)>;
+	};
 	opp-3110400000 {
 		opp-hz = /bits/ 64 <3110400000>;
-		opp-peak-kBps = <(1066000 * 16) (4224000 * 4) (2035200 * 32)>;
+		opp-peak-kBps = <(2035200 * 32)>;
 	};
-
 	opp-3244800000 {
 		opp-hz = /bits/ 64 <3244800000>;
-		opp-peak-kBps = <(1066000 * 16) (4224000 * 4) (2035200 * 32)>;
+		opp-peak-kBps = <(2035200 * 32)>;
 	};
+};
+
+/*
+ * Silicon-calibrated SM8650 (soc_id=577) 4-stage EAS Energy Model for TB520FU:
+ *   - cpu0-1 (2x Cortex-A520 in-order, cap=230, fits80%=18.0%):
+ *       1..10% util (<= 1.34 GHz, below 1.46 GHz DDR vote step) stays on A520 at ~40-60 mW;
+ *   - cpu5-6 (2x Cortex-A720 Gold+ higher-efficiency bin, cap=752, fits80%=58.7%):
+ *       11..58% interactive UI, compositor, and VA-API media pipelines route natively to Gold+;
+ *   - cpu2-4 (3x Cortex-A720 Gold, cap=801, fits80%=62.5%):
+ *       multi-thread overflow pool without prematurely waking Cortex-X4;
+ *   - cpu7 (1x Cortex-X4 Prime, cap=1024):
+ *       strictly higher cost than A720 up to 62.5% util; promoted via !fits_capacity on >= 63% sprints.
+ */
+&cpu0 {
+	capacity-dmips-mhz = <1024>;
+	dynamic-power-coefficient = <115>;
+	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
+			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
+};
+
+&cpu1 {
+	capacity-dmips-mhz = <1024>;
+	dynamic-power-coefficient = <115>;
+	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
+			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
+};
+
+&cpu2 {
+	capacity-dmips-mhz = <2560>;
+	dynamic-power-coefficient = <465>;
+	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
+			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
+};
+
+&cpu3 {
+	capacity-dmips-mhz = <2560>;
+	dynamic-power-coefficient = <465>;
+	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
+			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
+};
+
+&cpu4 {
+	capacity-dmips-mhz = <2560>;
+	dynamic-power-coefficient = <465>;
+	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
+			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
+};
+
+&cpu5 {
+	capacity-dmips-mhz = <2562>;
+	dynamic-power-coefficient = <435>;
+	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
+			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
+};
+
+&cpu6 {
+	capacity-dmips-mhz = <2562>;
+	dynamic-power-coefficient = <435>;
+	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
+			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
+};
+
+&cpu7 {
+	capacity-dmips-mhz = <3120>;
+	dynamic-power-coefficient = <1150>;
+	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
+			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
 };
 
 /*
@@ -1224,53 +1823,41 @@
 		};
 	};
 
-	spkr_aw_0: aw882xx_smartpa@34 {
-		compatible = "awinic,aw882xx_smartpa";
+	spkr_aw_0: audio-codec@34 {
+		compatible = "awinic,aw88461";
 		reg = <0x34>;
 		#sound-dai-cells = <0>;
-		aw-cali-mode = "none";
-		aw-re-max = <0x7530>;
-		aw-re-min = <0x0fa0>;
-		rename-flag = <1>;
-		sound-channel = <0>;
-		sync-load = <1>;
-		one_rst_flag = <1>;
-		reset-gpio = <&tlmm 128 GPIO_ACTIVE_HIGH>;
+		awinic,audio-channel = <0>;
+		firmware-name = "aw882xx_acf.bin";
+		dvdd-supply = <&aw_rst_i2c6>;
+		sound-name-prefix = "AW0";
 	};
 
-	spkr_aw_4: aw882xx_smartpa@35 {
-		compatible = "awinic,aw882xx_smartpa";
+	spkr_aw_4: audio-codec@35 {
+		compatible = "awinic,aw88461";
 		reg = <0x35>;
 		#sound-dai-cells = <0>;
-		aw-cali-mode = "none";
-		aw-re-max = <0x7530>;
-		aw-re-min = <0x0fa0>;
-		rename-flag = <1>;
-		sound-channel = <4>;
-		sync-load = <1>;
-		one_rst_flag = <1>;
-		reset-gpio = <&tlmm 128 GPIO_ACTIVE_HIGH>;
+		awinic,audio-channel = <4>;
+		firmware-name = "aw882xx_acf.bin";
+		dvdd-supply = <&aw_rst_i2c6>;
+		sound-name-prefix = "AW4";
 	};
 
-	spkr_aw_2: aw882xx_smartpa@36 {
-		compatible = "awinic,aw882xx_smartpa";
+	spkr_aw_2: audio-codec@36 {
+		compatible = "awinic,aw88461";
 		reg = <0x36>;
 		#sound-dai-cells = <0>;
-		aw-cali-mode = "none";
-		aw-re-max = <0x7530>;
-		aw-re-min = <0x0fa0>;
-		rename-flag = <1>;
-		sound-channel = <2>;
-		sync-load = <1>;
-		one_rst_flag = <1>;
-		reset-gpio = <&tlmm 128 GPIO_ACTIVE_HIGH>;
+		awinic,audio-channel = <2>;
+		firmware-name = "aw882xx_acf.bin";
+		dvdd-supply = <&aw_rst_i2c6>;
+		sound-name-prefix = "AW2";
 	};
 };
 
 /*
  * Mainline &i2c7 = i2c@a9c000 (Downstream i2c15):
  *   - Secondary KTZ8866 backlight (@11)
- *   - 3x Awinic AW88261 SmartPA (@34 ch1, @35 ch3, @36 ch5, reset GPIO 28)
+ *   - 3x Awinic AW88461 SmartPA (@34 ch1, @35 ch3, @36 ch5, reset GPIO 28)
  */
 &i2c7 {
 	status = "okay";
@@ -1286,46 +1873,34 @@
 		default-brightness-level = <1027>;
 	};
 
-	spkr_aw_1: aw882xx_smartpa@34 {
-		compatible = "awinic,aw882xx_smartpa";
+	spkr_aw_1: audio-codec@34 {
+		compatible = "awinic,aw88461";
 		reg = <0x34>;
 		#sound-dai-cells = <0>;
-		aw-cali-mode = "none";
-		aw-re-max = <0x7530>;
-		aw-re-min = <0x0fa0>;
-		rename-flag = <1>;
-		sound-channel = <1>;
-		sync-load = <1>;
-		one_rst_flag = <2>;
-		reset-gpio = <&tlmm 28 GPIO_ACTIVE_HIGH>;
+		awinic,audio-channel = <1>;
+		firmware-name = "aw882xx_acf.bin";
+		dvdd-supply = <&aw_rst_i2c7>;
+		sound-name-prefix = "AW1";
 	};
 
-	spkr_aw_3: aw882xx_smartpa@35 {
-		compatible = "awinic,aw882xx_smartpa";
+	spkr_aw_3: audio-codec@35 {
+		compatible = "awinic,aw88461";
 		reg = <0x35>;
 		#sound-dai-cells = <0>;
-		aw-cali-mode = "none";
-		aw-re-max = <0x7530>;
-		aw-re-min = <0x0fa0>;
-		rename-flag = <1>;
-		sound-channel = <3>;
-		sync-load = <1>;
-		one_rst_flag = <2>;
-		reset-gpio = <&tlmm 28 GPIO_ACTIVE_HIGH>;
+		awinic,audio-channel = <3>;
+		firmware-name = "aw882xx_acf.bin";
+		dvdd-supply = <&aw_rst_i2c7>;
+		sound-name-prefix = "AW3";
 	};
 
-	spkr_aw_5: aw882xx_smartpa@36 {
-		compatible = "awinic,aw882xx_smartpa";
+	spkr_aw_5: audio-codec@36 {
+		compatible = "awinic,aw88461";
 		reg = <0x36>;
 		#sound-dai-cells = <0>;
-		aw-cali-mode = "none";
-		aw-re-max = <0x7530>;
-		aw-re-min = <0x0fa0>;
-		rename-flag = <1>;
-		sound-channel = <5>;
-		sync-load = <1>;
-		one_rst_flag = <2>;
-		reset-gpio = <&tlmm 28 GPIO_ACTIVE_HIGH>;
+		awinic,audio-channel = <5>;
+		firmware-name = "aw882xx_acf.bin";
+		dvdd-supply = <&aw_rst_i2c7>;
+		sound-name-prefix = "AW5";
 	};
 };
 
@@ -1339,6 +1914,72 @@
 
 &gpu_zap_shader {
 	firmware-name = "qcom/sm8650/lenovo/tb520fu/gen70900_zap.mbn";
+};
+
+/*
+ * Adreno 750 (SM8650, soc_id=577 rev 2.0) silicon-verified sweet-spot undervolt
+ * + 155 MHz ultra-low desktop idle OPP + Lenovo factory 903 MHz Turbo bin unlock.
+ * Preserves 629 MHz @ SVS_L0 (144) above the measured hardware ACD clock-stretch boundary.
+ */
+&gpu_opp_table {
+	opp-155000000 {
+		opp-hz = /bits/ 64 <155000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D2>;
+		opp-peak-kBps = <2136718>;
+		qcom,opp-acd-level = <0xc82f5ffd>;
+	};
+
+	opp-310000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D2>;
+		qcom,opp-acd-level = <0xc82f5ffd>;
+	};
+
+	opp-366000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D1>;
+		qcom,opp-acd-level = <0xc82c5ffd>;
+	};
+
+	opp-422000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D1>;
+		qcom,opp-acd-level = <0xc82c5ffd>;
+	};
+
+	opp-500000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
+		qcom,opp-acd-level = <0xc02d5ffd>;
+	};
+
+	opp-578000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_L1>;
+		qcom,opp-acd-level = <0xc02a5ffd>;
+	};
+
+	opp-680000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L0>;
+		qcom,opp-acd-level = <0x882a5ffd>;
+	};
+
+	opp-720000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
+		qcom,opp-acd-level = <0x882a5ffd>;
+	};
+
+	opp-770000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
+		qcom,opp-acd-level = <0x882a5ffd>;
+	};
+
+	opp-834000000 {
+		opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
+		qcom,opp-acd-level = <0x882a5ffd>;
+	};
+
+	opp-903000000 {
+		opp-hz = /bits/ 64 <903000000>;
+		opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
+		opp-peak-kBps = <16500000>;
+		qcom,opp-acd-level = <0x882a5ffd>;
+	};
 };
 
 &lpass_tlmm {
@@ -1393,14 +2034,6 @@
 			input-enable;
 		};
 	};
-
-	spkr_1_sd_n_active: spkr-1-sd-n-active-state {
-		pins = "gpio21";
-		function = "gpio";
-		drive-strength = <16>;
-		bias-disable;
-		output-low;
-	};
 };
 
 &mdss {
@@ -1421,8 +2054,10 @@
 			     "lenovo,kirby-nt36523-csot-dsc-vid";
 		reg = <0>;
 		panel-name = "lapis_tianma_nt36532_dsc_3k_video";
-		/* Android: qcom,dsi-display-primary vddio-supply is L12B, PM8550VE GPIO8 unused */
+		/* Android: qcom,dsi-display-primary supplies vddio=L12B, vdd=L11B, vci=L13B */
 		vddio-supply = <&vreg_l12b_1p8>;
+		vdd-supply = <&vreg_l11b_1p2>;
+		vci-supply = <&vreg_l13b_3p0>;
 		enp-supply = <&panel_enp>;
 		enn-supply = <&panel_enn>;
 		reset-gpios = <&tlmm 133 GPIO_ACTIVE_LOW>;
@@ -1838,7 +2473,6 @@
 			tx-en-gpios = <&tlmm 119 GPIO_ACTIVE_HIGH>;
 			plug-gpios = <&tlmm 198 GPIO_ACTIVE_HIGH>;
 			uart-wake-gpios = <&tlmm 171 GPIO_ACTIVE_HIGH>;
-			pupd-gpios = <&tlmm 180 GPIO_ACTIVE_HIGH>;
 			lid-gpios = <&tlmm 200 GPIO_ACTIVE_HIGH>;
 		};
 	};
@@ -1924,36 +2558,6 @@
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&ts_reset>, <&ts_irq>;
-	};
-};
-
-&swr0 {
-	status = "okay";
-
-	left_spkr: speaker@0,0 {
-		compatible = "sdw20217020400";
-		reg = <0 0>;
-		pinctrl-0 = <&spkr_1_sd_n_active>;
-		pinctrl-names = "default";
-		powerdown-gpios = <&lpass_tlmm 21 GPIO_ACTIVE_LOW>;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "SpkrLeft";
-		vdd-1p8-supply = <&vreg_l15b_1p8>;
-		vdd-io-supply = <&vreg_l3c_1p2>;
-		qcom,port-mapping = <1 2 3 7 10 13>;
-	};
-
-	right_spkr: speaker@0,1 {
-		compatible = "sdw20217020400";
-		reg = <0 1>;
-		pinctrl-0 = <&spkr_2_sd_n_active>;
-		pinctrl-names = "default";
-		powerdown-gpios = <&tlmm 77 GPIO_ACTIVE_LOW>;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "SpkrRight";
-		vdd-1p8-supply = <&vreg_l15b_1p8>;
-		vdd-io-supply = <&vreg_l3c_1p2>;
-		qcom,port-mapping = <4 5 6 7 11 13>;
 	};
 };
 
@@ -2126,14 +2730,6 @@
 			drive-strength = <2>;
 			bias-disable;
 		};
-	};
-
-	spkr_2_sd_n_active: spkr-2-sd-n-active-state {
-		pins = "gpio77";
-		function = "gpio";
-		drive-strength = <16>;
-		bias-disable;
-		output-low;
 	};
 
 	tdm1_clk_active: tdm1-clk-active-state {

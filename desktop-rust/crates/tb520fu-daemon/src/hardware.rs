@@ -7,7 +7,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::sync_util::lock_unpoison;
+
 const HW_CONF_PATH: &str = "/var/lib/tb520fu/hardware.json";
+const SAFETY_CONF_PATH: &str = "/var/lib/tb520fu/safety.json";
+const TUNED_CONF_PATH: &str = "/var/lib/tb520fu/tuned.json";
 
 /// Lenovo/Huaqin SM8650 ADSP `0x60` (`BC_GENERIC_PROP_*`) battery properties exposed via
 /// `/sys/bus/auxiliary/devices/pmic_glink.power-supply.*/lenovo_qi_{prop,value}`.
@@ -60,7 +64,7 @@ impl LenovoHqSysfs {
     pub fn set(&self, prop: i32, value: i32) -> bool {
         for _ in 0..12 {
             {
-                let mut guard = self.dir.lock().unwrap();
+                let mut guard = lock_unpoison(&self.dir);
                 if let Some(d) = Self::resolve_dir_locked(&mut guard) {
                     if fs::write(d.join("lenovo_qi_prop"), prop.to_string()).is_ok()
                         && fs::write(d.join("lenovo_qi_value"), value.to_string()).is_ok()
@@ -77,7 +81,7 @@ impl LenovoHqSysfs {
     pub fn get(&self, prop: i32) -> Option<i32> {
         for _ in 0..12 {
             {
-                let mut guard = self.dir.lock().unwrap();
+                let mut guard = lock_unpoison(&self.dir);
                 if let Some(d) = Self::resolve_dir_locked(&mut guard) {
                     if fs::write(d.join("lenovo_qi_prop"), prop.to_string()).is_ok() {
                         if let Ok(s) = fs::read_to_string(d.join("lenovo_qi_value")) {
@@ -94,11 +98,27 @@ impl LenovoHqSysfs {
     }
 
     pub fn set_pen_attached(&self, attached: bool) {
-        let mut guard = self.dir.lock().unwrap();
+        let mut guard = lock_unpoison(&self.dir);
         if let Some(d) = Self::resolve_dir_locked(&mut guard) {
             let _ = fs::write(d.join("pen_attached"), if attached { "1\n" } else { "0\n" });
         }
     }
+}
+
+fn default_power_profile() -> String {
+    "balanced".into()
+}
+
+pub fn normalize_power_profile(s: &str) -> &'static str {
+    match s.trim() {
+        "power-saver" | "powersave" => "power-saver",
+        "performance" => "performance",
+        _ => "balanced",
+    }
+}
+
+fn default_high_refresh() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +126,10 @@ pub struct HardwareConf {
     pub charge_limit: u8,
     #[serde(default)]
     pub battery_maintenance: bool,
+    #[serde(default = "default_power_profile")]
+    pub power_profile: String,
+    #[serde(default = "default_high_refresh")]
+    pub high_refresh: bool,
 }
 
 impl Default for HardwareConf {
@@ -113,6 +137,8 @@ impl Default for HardwareConf {
         Self {
             charge_limit: 100,
             battery_maintenance: false,
+            power_profile: default_power_profile(),
+            high_refresh: true,
         }
     }
 }
@@ -125,6 +151,7 @@ impl HardwareConf {
         if let Ok(s) = fs::read_to_string(HW_CONF_PATH) {
             if let Ok(mut parsed) = serde_json::from_str::<Self>(&s) {
                 parsed.charge_limit = normalize_charge_limit(parsed.charge_limit);
+                parsed.power_profile = normalize_power_profile(&parsed.power_profile).into();
                 return (parsed, true);
             }
         }
@@ -136,22 +163,121 @@ impl HardwareConf {
             Self {
                 charge_limit: probed,
                 battery_maintenance: false,
+                power_profile: default_power_profile(),
+                high_refresh: true,
             },
             false,
         )
     }
 
     pub fn save(&self) {
-        let p = Path::new(HW_CONF_PATH);
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let tmp = PathBuf::from(format!("{HW_CONF_PATH}.tmp"));
-            if fs::write(&tmp, s).is_ok() {
-                let _ = fs::rename(&tmp, p);
+        save_json_atomic(HW_CONF_PATH, self);
+    }
+}
+
+fn save_json_atomic<T: Serialize>(path: &str, val: &T) {
+    static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let p = Path::new(path);
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(s) = serde_json::to_string_pretty(val) {
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = PathBuf::from(format!("{path}.tmp.{}.{seq}", std::process::id()));
+        if fs::write(&tmp, s).is_ok() {
+            if fs::rename(&tmp, p).is_err() {
+                let _ = fs::remove_file(&tmp);
             }
         }
+    }
+}
+
+/// Persisted state owned exclusively by `tb520fu-safetyd` (`/var/lib/tb520fu/safety.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafetyConf {
+    pub charge_limit: u8,
+    #[serde(default)]
+    pub battery_maintenance: bool,
+}
+
+impl Default for SafetyConf {
+    fn default() -> Self {
+        Self {
+            charge_limit: BYPASS_CHARGE_LIMIT_PCT,
+            battery_maintenance: false,
+        }
+    }
+}
+
+impl SafetyConf {
+    pub fn load_or_migrate(hq: &LenovoHqSysfs) -> (Self, bool) {
+        if let Ok(s) = fs::read_to_string(SAFETY_CONF_PATH) {
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(&s) {
+                parsed.charge_limit = normalize_charge_limit(parsed.charge_limit);
+                return (parsed, true);
+            }
+        }
+        // Migrate cleanly from legacy monolithic `hardware.json` if present
+        let (legacy, had_legacy) = HardwareConf::load_or_probe(hq);
+        let conf = Self {
+            charge_limit: normalize_charge_limit(legacy.charge_limit),
+            battery_maintenance: legacy.battery_maintenance,
+        };
+        if had_legacy {
+            conf.save();
+        }
+        (conf, had_legacy)
+    }
+
+    pub fn save(&self) {
+        save_json_atomic(SAFETY_CONF_PATH, self);
+    }
+}
+
+/// Persisted state owned exclusively by `tb520fu-tuned` (`/var/lib/tb520fu/tuned.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunedConf {
+    #[serde(default = "default_power_profile")]
+    pub power_profile: String,
+    #[serde(default = "default_high_refresh")]
+    pub high_refresh: bool,
+}
+
+impl Default for TunedConf {
+    fn default() -> Self {
+        Self {
+            power_profile: default_power_profile(),
+            high_refresh: true,
+        }
+    }
+}
+
+impl TunedConf {
+    pub fn load_or_migrate() -> Self {
+        if let Ok(s) = fs::read_to_string(TUNED_CONF_PATH) {
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(&s) {
+                parsed.power_profile = normalize_power_profile(&parsed.power_profile).into();
+                return parsed;
+            }
+        }
+        // Migrate cleanly from legacy monolithic `hardware.json` if present
+        if let Ok(s) = fs::read_to_string(HW_CONF_PATH) {
+            if let Ok(legacy) = serde_json::from_str::<HardwareConf>(&s) {
+                let conf = Self {
+                    power_profile: normalize_power_profile(&legacy.power_profile).into(),
+                    high_refresh: legacy.high_refresh,
+                };
+                conf.save();
+                return conf;
+            }
+        }
+        let conf = Self::default();
+        conf.save();
+        conf
+    }
+
+    pub fn save(&self) {
+        save_json_atomic(TUNED_CONF_PATH, self);
     }
 }
 
@@ -195,10 +321,7 @@ pub fn apply_charge_limit(hq: &LenovoHqSysfs, limit: u8) -> bool {
     let normalized = normalize_charge_limit(limit);
     let (encoded, recharge_start) = encode_protection_setting(normalized);
 
-    let mut wrote = false;
-    if hq.set(HQ_PROP_PROTECTION_SETTING, encoded) {
-        wrote = true;
-    }
+    let adsp_wrote = hq.set(HQ_PROP_PROTECTION_SETTING, encoded);
     let _ = hq.set(HQ_PROP_PROTECTION_SETTING_EU, encoded);
     let _ = hq.set(HQ_PROP_RECHARGE_SETTING, recharge_start);
 
@@ -211,11 +334,11 @@ pub fn apply_charge_limit(hq: &LenovoHqSysfs, limit: u8) -> bool {
         "/sys/class/power_supply/qcom-battmgr-bat/charge_stop_threshold",
     ];
     for path in candidates {
-        if Path::new(path).exists() && fs::write(path, format!("{normalized}\n")).is_ok() {
-            wrote = true;
+        if Path::new(path).exists() {
+            let _ = fs::write(path, format!("{normalized}\n"));
         }
     }
-    wrote
+    adsp_wrote
 }
 
 pub fn read_charge_limit_from_adsp(hq: &LenovoHqSysfs, fallback: u8) -> u8 {
@@ -275,11 +398,11 @@ pub fn set_torch(on: bool) -> bool {
         for subdev in subdevs {
             let dev_s = subdev.to_string_lossy().into_owned();
             let st = if on {
-                Command::new("v4l2-ctl")
+                Command::new("/usr/bin/v4l2-ctl")
                     .args(["-d", &dev_s, "-c", "intensity_torch_mode=100000", "-c", "led_mode=2"])
                     .status()
             } else {
-                Command::new("v4l2-ctl")
+                Command::new("/usr/bin/v4l2-ctl")
                     .args(["-d", &dev_s, "-c", "led_mode=0"])
                     .status()
             };

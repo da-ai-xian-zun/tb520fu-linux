@@ -3,10 +3,13 @@ use std::ffi::CString;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::autobright::read_hbm_guard_temp_c;
 use crate::hardware::LenovoHqSysfs;
+use crate::sync_util::lock_unpoison;
 
 const HALL_INPUT_NAME: &str = "hall-keys";
 const SW_TABLET_MODE: u32 = 0x01;
@@ -29,6 +32,11 @@ const PEN_CHARGE_START: i32 = 85;
 const PEN_CHARGE_STOP: i32 = 90;
 // While docked with the coil off, the level is only readable over the Qi link, so pulse TX this often.
 const PEN_REPROBE: Duration = Duration::from_secs(30 * 60);
+// Safety bounds: cut 5V Qi coil if pen level stays unreadable (magnet/foreign metal/ADSP glitch),
+// if a single session exceeds 90 min, or if battery/chassis temperature reaches 43.0°C.
+const PEN_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
+const PEN_MAX_SESSION: Duration = Duration::from_secs(90 * 60);
+const PEN_THERMAL_CUTOFF_C: f64 = 43.0;
 
 const GPIO_GET_CHIPINFO: libc::c_ulong = 0x8044_B401;
 const GPIO_V2_GET_LINE: libc::c_ulong = 0xC250_B407;
@@ -36,6 +44,7 @@ const GPIO_V2_LINE_SET_VALUES: libc::c_ulong = 0xC010_B40F;
 const FLAG_OUTPUT: u64 = 1 << 3;
 
 pub struct PenTelemetry {
+    pub hall_ready: AtomicBool,
     pub docked: AtomicBool,
     pub tx_on: AtomicBool,
     pub charging: AtomicBool,
@@ -46,11 +55,83 @@ pub struct PenTelemetry {
 impl Default for PenTelemetry {
     fn default() -> Self {
         Self {
+            hall_ready: AtomicBool::new(false),
             docked: AtomicBool::new(false),
             tx_on: AtomicBool::new(false),
             charging: AtomicBool::new(false),
             level: AtomicI32::new(-1),
             iin_ma: AtomicI32::new(0),
+        }
+    }
+}
+
+/// Synchronizes `PrepareForSleep` with the Qi wireless coil thread so `tb520fu-pen-qi` can never
+/// energize GPIO 178 after `sleeping` becomes true (eliminates S3 check-then-act race).
+#[derive(Default)]
+struct PenSleepState {
+    sleeping: bool,
+    tx_on: bool,
+}
+
+#[derive(Default)]
+pub struct PenSleepSync {
+    mu: Mutex<PenSleepState>,
+    cv: Condvar,
+}
+
+impl PenSleepSync {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_sleeping(&self) -> bool {
+        lock_unpoison(&self.mu).sleeping
+    }
+
+    /// Atomically claim `tx_on = true` iff not currently entering/in S3.
+    fn try_begin_tx(&self) -> bool {
+        let mut st = lock_unpoison(&self.mu);
+        if st.sleeping {
+            return false;
+        }
+        st.tx_on = true;
+        true
+    }
+
+    fn mark_tx_stopped(&self) {
+        let mut st = lock_unpoison(&self.mu);
+        st.tx_on = false;
+        self.cv.notify_all();
+    }
+
+    /// Called by `PrepareForSleep(true)`: sets `sleeping=true`, wakes the pen thread via `wake_fd`,
+    /// and waits up to `timeout` for GPIO 178 to actually be driven LOW.
+    pub fn enter_sleep_and_wait(&self, wake_fd: i32, timeout: Duration) -> bool {
+        let mut st = lock_unpoison(&self.mu);
+        st.sleeping = true;
+        if wake_fd >= 0 {
+            let one: u64 = 1;
+            unsafe {
+                let _ = libc::write(wake_fd, &one as *const u64 as *const libc::c_void, 8);
+            }
+        }
+        let (st, _) = self
+            .cv
+            .wait_timeout_while(st, timeout, |s| s.tx_on)
+            .unwrap_or_else(|e| e.into_inner());
+        !st.tx_on
+    }
+
+    pub fn exit_sleep(&self, wake_fd: i32) {
+        {
+            let mut st = lock_unpoison(&self.mu);
+            st.sleeping = false;
+        }
+        if wake_fd >= 0 {
+            let one: u64 = 1;
+            unsafe {
+                let _ = libc::write(wake_fd, &one as *const u64 as *const libc::c_void, 8);
+            }
         }
     }
 }
@@ -158,13 +239,26 @@ fn request_gpio_line(chip_fd: i32, offset: u32, flags: u64) -> Option<i32> {
     (line_fd >= 0).then_some(line_fd)
 }
 
-fn set_gpio_value(line_fd: i32, high: bool) {
+fn set_gpio_value(line_fd: i32, high: bool) -> bool {
     let vals = GpioV2LineValues {
         bits: u64::from(high),
         mask: 1,
     };
-    unsafe {
-        let _ = libc::ioctl(line_fd, GPIO_V2_LINE_SET_VALUES as _, &vals as *const GpioV2LineValues);
+    let rc = unsafe {
+        libc::ioctl(
+            line_fd,
+            GPIO_V2_LINE_SET_VALUES as _,
+            &vals as *const GpioV2LineValues,
+        )
+    };
+    if rc < 0 {
+        eprintln!(
+            "tb520fu-daemon[pen]: GPIO {ENABLE_LINE} set high={high} ioctl failed: {}",
+            std::io::Error::last_os_error()
+        );
+        false
+    } else {
+        true
     }
 }
 
@@ -222,8 +316,13 @@ fn drain_wake_fd(wake_fd: i32) {
     }
 }
 
-fn wait_interruptible_ms(wake_fd: i32, shutdown: &AtomicBool, sleeping: &AtomicBool, ms: i32) -> bool {
-    if shutdown.load(Ordering::Relaxed) || sleeping.load(Ordering::Acquire) {
+fn wait_interruptible_ms(
+    wake_fd: i32,
+    shutdown: &AtomicBool,
+    sleep_sync: &PenSleepSync,
+    ms: i32,
+) -> bool {
+    if shutdown.load(Ordering::Relaxed) || sleep_sync.is_sleeping() {
         return false;
     }
     if wake_fd >= 0 {
@@ -239,40 +338,44 @@ fn wait_interruptible_ms(wake_fd: i32, shutdown: &AtomicBool, sleeping: &AtomicB
     } else {
         std::thread::sleep(Duration::from_millis(ms.max(0) as u64));
     }
-    !shutdown.load(Ordering::Relaxed) && !sleeping.load(Ordering::Acquire)
+    !shutdown.load(Ordering::Relaxed) && !sleep_sync.is_sleeping()
 }
 
 pub fn spawn_pen_charge_thread(
     shutdown: Arc<AtomicBool>,
-    sleeping: Arc<AtomicBool>,
+    sleep_sync: Arc<PenSleepSync>,
     wake_fd: i32,
     hq: Arc<LenovoHqSysfs>,
     telemetry: Arc<PenTelemetry>,
-) {
+) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("tb520fu-pen-qi".into())
         .spawn(move || {
-            let chip_fd = loop {
+            let (chip_fd, enable_fd) = loop {
                 if shutdown.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Some(fd) = find_tlmm_chip() {
-                    break fd;
+                let Some(cfd) = find_tlmm_chip() else {
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                };
+                if let Some(efd) = request_gpio_line(cfd, ENABLE_LINE, FLAG_OUTPUT) {
+                    break (cfd, efd);
                 }
-                std::thread::sleep(Duration::from_secs(2));
-            };
-
-            let Some(enable_fd) = request_gpio_line(chip_fd, ENABLE_LINE, FLAG_OUTPUT) else {
-                eprintln!("tb520fu-daemon[pen]: failed to claim TLMM GPIO {ENABLE_LINE}");
+                eprintln!(
+                    "tb520fu-safetyd[pen]: failed to claim TLMM GPIO {ENABLE_LINE}, retrying in 3s"
+                );
                 unsafe {
-                    libc::close(chip_fd);
+                    libc::close(cfd);
                 }
-                return;
+                std::thread::sleep(Duration::from_secs(3));
             };
+            // Ensure coil starts de-energized at boot/restart
+            let _ = set_gpio_value(enable_fd, false);
 
-            let hall_fd = loop {
+            let mut hall_fd = loop {
                 if shutdown.load(Ordering::Relaxed) {
-                    set_gpio_value(enable_fd, false);
+                    let _ = set_gpio_value(enable_fd, false);
                     unsafe {
                         libc::close(enable_fd);
                         libc::close(chip_fd);
@@ -288,23 +391,36 @@ pub fn spawn_pen_charge_thread(
             let mut docked: Option<bool> = None;
             let mut touch_synced: Option<bool> = None;
             let mut tx_on = false;
+            let mut tx_started_at: Option<Instant> = None;
+            let mut wait_started_at: Option<Instant> = None;
             let mut session = false; // top-up in progress (started below PEN_CHARGE_START)
             let mut resume_session = false; // a top-up was interrupted by suspend
             let mut next_probe: Option<Instant> = None;
             let mut paused_for_sleep = false;
 
-            let tx_stop = |hq: &LenovoHqSysfs, tx_on: &mut bool| {
-                let _ = hq.set(PROP_HALL, 0);
-                set_gpio_value(enable_fd, false);
+            // Safety-critical teardown order: drive GPIO 178 LOW FIRST (retry once on failure)
+            // and immediately wake S3 sleep_sync before doing slow retrying ADSP PROP_HALL=0 I/O.
+            let tx_stop = |hq: &LenovoHqSysfs,
+                           tx_on: &mut bool,
+                           tx_started_at: &mut Option<Instant>,
+                           wait_started_at: &mut Option<Instant>| {
+                if !set_gpio_value(enable_fd, false) {
+                    let _ = set_gpio_value(enable_fd, false);
+                }
                 *tx_on = false;
+                *tx_started_at = None;
+                *wait_started_at = None;
                 telemetry.tx_on.store(false, Ordering::Release);
                 telemetry.charging.store(false, Ordering::Relaxed);
                 telemetry.iin_ma.store(0, Ordering::Relaxed);
+                sleep_sync.mark_tx_stopped();
+                let _ = hq.set(PROP_HALL, 0);
             };
 
             while !shutdown.load(Ordering::Relaxed) {
                 let attached = is_pen_attached(hall_fd);
                 telemetry.docked.store(attached, Ordering::Relaxed);
+                telemetry.hall_ready.store(true, Ordering::Release);
 
                 if touch_synced != Some(attached) && set_touch_pen_charge(attached) {
                     touch_synced = Some(attached);
@@ -312,12 +428,14 @@ pub fn spawn_pen_charge_thread(
 
                 // Cut wireless coil power (`GPIO 178`) BEFORE entering S3 deep suspend so the
                 // 5V wireless TX booster cannot remain energized unmanaged across multi-hour sleep!
-                if sleeping.load(Ordering::Acquire) {
+                if sleep_sync.is_sleeping() {
                     if tx_on {
-                        tx_stop(&hq, &mut tx_on);
+                        tx_stop(&hq, &mut tx_on, &mut tx_started_at, &mut wait_started_at);
                         paused_for_sleep = true;
                         resume_session = session;
                         eprintln!("tb520fu-daemon[pen]: system suspending -> wireless TX paused");
+                    } else {
+                        sleep_sync.mark_tx_stopped();
                     }
                     if !attached && docked != Some(false) {
                         telemetry.level.store(-1, Ordering::Relaxed);
@@ -341,74 +459,133 @@ pub fn spawn_pen_charge_thread(
                         docked = None;
                     }
 
-                    if docked != Some(attached) {
+                    // Thermal safety guard: never energize or keep 5V Qi coil on above PEN_THERMAL_CUTOFF_C.
+                    let guard_temp_c = read_hbm_guard_temp_c();
+                    if tx_on && guard_temp_c >= PEN_THERMAL_CUTOFF_C {
+                        session = false;
+                        tx_stop(&hq, &mut tx_on, &mut tx_started_at, &mut wait_started_at);
+                        next_probe = Some(Instant::now() + PEN_REPROBE);
+                        eprintln!(
+                            "tb520fu-daemon[pen]: thermal cutoff ({guard_temp_c:.1}°C >= {PEN_THERMAL_CUTOFF_C:.1}°C) -> TX off"
+                        );
+                    } else if docked != Some(attached) {
                         if attached {
-                            set_gpio_value(enable_fd, true);
-                            let _ = hq.set(PROP_HALL, 1);
-                            tx_on = true;
-                            telemetry.tx_on.store(true, Ordering::Release);
-                            if wait_interruptible_ms(wake_fd, &shutdown, &sleeping, 1000)
-                                && is_pen_attached(hall_fd)
-                            {
-                                let _ = hq.set(PROP_TX_CMD, TX_CMD_START);
-                                if wait_interruptible_ms(wake_fd, &shutdown, &sleeping, 1000)
-                                    && is_pen_attached(hall_fd)
-                                {
-                                    let st = hq.get(PROP_ATTACHED).unwrap_or(0);
-                                    let lvl = hq
-                                        .get(PROP_LEVEL)
-                                        .filter(|v| (0..=100).contains(v))
-                                        .unwrap_or(-1);
-                                    let iin = hq.get(PROP_TX_IIN).unwrap_or(0);
-                                    let chg = is_actively_charging(st, lvl, iin);
-                                    telemetry.level.store(lvl, Ordering::Relaxed);
-                                    telemetry.iin_ma.store(iin, Ordering::Relaxed);
-                                    telemetry.charging.store(chg, Ordering::Relaxed);
-                                    let action = pen_charge_action(resume_session, st, lvl, iin);
-                                    resume_session = false;
-                                    match action {
-                                        PenAction::Charge => {
-                                            session = true;
-                                            eprintln!(
-                                                "tb520fu-daemon[pen]: attached -> top-up to {PEN_CHARGE_STOP}% (state={st}, level={lvl}%, iin={iin}mA)"
-                                            );
-                                        }
-                                        PenAction::Stop => {
-                                            session = false;
-                                            tx_stop(&hq, &mut tx_on);
-                                            next_probe = Some(Instant::now() + PEN_REPROBE);
-                                            eprintln!(
-                                                "tb520fu-daemon[pen]: attached, level {lvl}% (state={st}) -> TX off, top-up below {PEN_CHARGE_START}%"
-                                            );
-                                        }
-                                        PenAction::Wait => {
-                                            session = false;
-                                            eprintln!(
-                                                "tb520fu-daemon[pen]: attached -> TX on, level not reported yet (state={st}, iin={iin}mA)"
-                                            );
-                                        }
-                                    }
-                                    docked = Some(true);
-                                    hq.set_pen_attached(true);
+                            if guard_temp_c >= PEN_THERMAL_CUTOFF_C {
+                                eprintln!(
+                                    "tb520fu-daemon[pen]: attached while hot ({guard_temp_c:.1}°C) -> deferring TX"
+                                );
+                                next_probe = Some(Instant::now() + PEN_REPROBE);
+                                docked = Some(true);
+                                hq.set_pen_attached(true);
+                            } else if sleep_sync.try_begin_tx() {
+                                if !set_gpio_value(enable_fd, true) {
+                                    sleep_sync.mark_tx_stopped();
                                 } else {
-                                    tx_stop(&hq, &mut tx_on);
-                                    if sleeping.load(Ordering::Acquire) {
+                                    let _ = hq.set(PROP_HALL, 1);
+                                    tx_on = true;
+                                    let now = Instant::now();
+                                    tx_started_at = Some(now);
+                                    wait_started_at = Some(now);
+                                    telemetry.tx_on.store(true, Ordering::Release);
+                                    if wait_interruptible_ms(wake_fd, &shutdown, &sleep_sync, 1000)
+                                        && is_pen_attached(hall_fd)
+                                    {
+                                        let _ = hq.set(PROP_TX_CMD, TX_CMD_START);
+                                        if wait_interruptible_ms(
+                                            wake_fd,
+                                            &shutdown,
+                                            &sleep_sync,
+                                            1000,
+                                        ) && is_pen_attached(hall_fd)
+                                        {
+                                            let st = hq.get(PROP_ATTACHED).unwrap_or(0);
+                                            let lvl = hq
+                                                .get(PROP_LEVEL)
+                                                .filter(|v| (0..=100).contains(v))
+                                                .unwrap_or(-1);
+                                            let iin = hq.get(PROP_TX_IIN).unwrap_or(0);
+                                            let chg = is_actively_charging(st, lvl, iin);
+                                            telemetry.level.store(lvl, Ordering::Relaxed);
+                                            telemetry.iin_ma.store(iin, Ordering::Relaxed);
+                                            telemetry.charging.store(chg, Ordering::Relaxed);
+                                            let action =
+                                                pen_charge_action(resume_session, st, lvl, iin);
+                                            resume_session = false;
+                                            match action {
+                                                PenAction::Charge => {
+                                                    session = true;
+                                                    wait_started_at = None;
+                                                    eprintln!(
+                                                        "tb520fu-daemon[pen]: attached -> top-up to {PEN_CHARGE_STOP}% (state={st}, level={lvl}%, iin={iin}mA)"
+                                                    );
+                                                }
+                                                PenAction::Stop => {
+                                                    session = false;
+                                                    tx_stop(
+                                                        &hq,
+                                                        &mut tx_on,
+                                                        &mut tx_started_at,
+                                                        &mut wait_started_at,
+                                                    );
+                                                    next_probe =
+                                                        Some(Instant::now() + PEN_REPROBE);
+                                                    eprintln!(
+                                                        "tb520fu-daemon[pen]: attached, level {lvl}% (state={st}) -> TX off, top-up below {PEN_CHARGE_START}%"
+                                                    );
+                                                }
+                                                PenAction::Wait => {
+                                                    session = false;
+                                                    wait_started_at = Some(Instant::now());
+                                                    eprintln!(
+                                                        "tb520fu-daemon[pen]: attached -> TX on, level not reported yet (state={st}, iin={iin}mA)"
+                                                    );
+                                                }
+                                            }
+                                            docked = Some(true);
+                                            hq.set_pen_attached(true);
+                                        } else {
+                                            tx_stop(
+                                                &hq,
+                                                &mut tx_on,
+                                                &mut tx_started_at,
+                                                &mut wait_started_at,
+                                            );
+                                            if sleep_sync.is_sleeping() {
+                                                paused_for_sleep = true;
+                                            }
+                                        }
+                                    } else if sleep_sync.is_sleeping() {
+                                        tx_stop(
+                                            &hq,
+                                            &mut tx_on,
+                                            &mut tx_started_at,
+                                            &mut wait_started_at,
+                                        );
                                         paused_for_sleep = true;
+                                    } else {
+                                        tx_stop(
+                                            &hq,
+                                            &mut tx_on,
+                                            &mut tx_started_at,
+                                            &mut wait_started_at,
+                                        );
+                                        telemetry.docked.store(false, Ordering::Relaxed);
+                                        telemetry.level.store(-1, Ordering::Relaxed);
+                                        docked = Some(false);
+                                        hq.set_pen_attached(false);
                                     }
                                 }
-                            } else if sleeping.load(Ordering::Acquire) {
-                                tx_stop(&hq, &mut tx_on);
-                                paused_for_sleep = true;
                             } else {
-                                tx_stop(&hq, &mut tx_on);
-                                telemetry.docked.store(false, Ordering::Relaxed);
-                                telemetry.level.store(-1, Ordering::Relaxed);
-                                docked = Some(false);
-                                hq.set_pen_attached(false);
+                                paused_for_sleep = true;
                             }
                         } else {
                             if tx_on {
-                                tx_stop(&hq, &mut tx_on);
+                                tx_stop(
+                                    &hq,
+                                    &mut tx_on,
+                                    &mut tx_started_at,
+                                    &mut wait_started_at,
+                                );
                             }
                             session = false;
                             resume_session = false;
@@ -425,39 +602,86 @@ pub fn spawn_pen_charge_thread(
                             hq.set_pen_attached(false);
                         }
                     } else if attached && tx_on {
-                        let st = hq.get(PROP_ATTACHED).unwrap_or(0);
-                        let lvl = hq
-                            .get(PROP_LEVEL)
-                            .filter(|v| (0..=100).contains(v))
-                            .unwrap_or(-1);
-                        let iin = hq.get(PROP_TX_IIN).unwrap_or(0);
-                        let chg = is_actively_charging(st, lvl, iin);
-                        telemetry.level.store(lvl, Ordering::Relaxed);
-                        telemetry.iin_ma.store(iin, Ordering::Relaxed);
-                        telemetry.charging.store(chg, Ordering::Relaxed);
-                        match pen_charge_action(session, st, lvl, iin) {
-                            PenAction::Charge => session = true,
-                            PenAction::Stop => {
-                                session = false;
-                                tx_stop(&hq, &mut tx_on);
-                                next_probe = Some(Instant::now() + PEN_REPROBE);
-                                eprintln!(
-                                    "tb520fu-daemon[pen]: level {lvl}% (state={st}, iin={iin}mA) -> TX off while docked"
-                                );
+                        if tx_started_at.is_some_and(|t| t.elapsed() >= PEN_MAX_SESSION) {
+                            session = false;
+                            tx_stop(&hq, &mut tx_on, &mut tx_started_at, &mut wait_started_at);
+                            next_probe = Some(Instant::now() + PEN_REPROBE);
+                            eprintln!(
+                                "tb520fu-daemon[pen]: max continuous TX session ({} min) reached -> TX off",
+                                PEN_MAX_SESSION.as_secs() / 60
+                            );
+                        } else {
+                            let st = hq.get(PROP_ATTACHED).unwrap_or(0);
+                            let lvl = hq
+                                .get(PROP_LEVEL)
+                                .filter(|v| (0..=100).contains(v))
+                                .unwrap_or(-1);
+                            let iin = hq.get(PROP_TX_IIN).unwrap_or(0);
+                            let chg = is_actively_charging(st, lvl, iin);
+                            telemetry.level.store(lvl, Ordering::Relaxed);
+                            telemetry.iin_ma.store(iin, Ordering::Relaxed);
+                            telemetry.charging.store(chg, Ordering::Relaxed);
+                            match pen_charge_action(session, st, lvl, iin) {
+                                PenAction::Charge => {
+                                    session = true;
+                                    wait_started_at = None;
+                                }
+                                PenAction::Stop => {
+                                    session = false;
+                                    tx_stop(
+                                        &hq,
+                                        &mut tx_on,
+                                        &mut tx_started_at,
+                                        &mut wait_started_at,
+                                    );
+                                    next_probe = Some(Instant::now() + PEN_REPROBE);
+                                    eprintln!(
+                                        "tb520fu-daemon[pen]: level {lvl}% (state={st}, iin={iin}mA) -> TX off while docked"
+                                    );
+                                }
+                                PenAction::Wait => {
+                                    let since = *wait_started_at.get_or_insert_with(Instant::now);
+                                    if since.elapsed() >= PEN_WAIT_TIMEOUT {
+                                        session = false;
+                                        tx_stop(
+                                            &hq,
+                                            &mut tx_on,
+                                            &mut tx_started_at,
+                                            &mut wait_started_at,
+                                        );
+                                        next_probe = Some(Instant::now() + PEN_REPROBE);
+                                        eprintln!(
+                                            "tb520fu-daemon[pen]: level unreadable for {}s (foreign object/ADSP?) -> TX off",
+                                            PEN_WAIT_TIMEOUT.as_secs()
+                                        );
+                                    }
+                                }
                             }
-                            PenAction::Wait => {}
                         }
                     }
                 }
 
-                let timeout_ms = if touch_synced != Some(attached) {
+                let timeout_ms: i32 = if touch_synced != Some(attached) {
                     2000
                 } else if attached && tx_on && !session {
                     5000 // Level not known yet: look again soon instead of leaving the coil on
                 } else if attached && tx_on {
                     30_000
+                } else if attached && !sleep_sync.is_sleeping() {
+                    if let Some(t) = next_probe {
+                        t.saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .clamp(1_000, 600_000) as i32
+                    } else if wake_fd >= 0 {
+                        -1
+                    } else {
+                        5000
+                    }
+                } else if wake_fd >= 0 {
+                    // Pure blocking poll (-1): woken immediately by Hall switch or wake_fd (S3/shutdown) -> 0.0 Hz idle!
+                    -1
                 } else {
-                    2500 // Check shutdown flag periodically with minimal wakeups
+                    5000
                 };
 
                 let mut pfds = [
@@ -478,6 +702,28 @@ pub fn spawn_pen_charge_thread(
                     if wake_fd >= 0 && (pfds[1].revents & libc::POLLIN) != 0 {
                         drain_wake_fd(wake_fd);
                     }
+                    if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        eprintln!("tb520fu-daemon[pen]: hall_fd error/HUP, reopening...");
+                        unsafe {
+                            libc::close(hall_fd);
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                        hall_fd = loop {
+                            if shutdown.load(Ordering::Relaxed) {
+                                tx_stop(&hq, &mut tx_on, &mut tx_started_at, &mut wait_started_at);
+                                unsafe {
+                                    libc::close(enable_fd);
+                                    libc::close(chip_fd);
+                                }
+                                return;
+                            }
+                            if let Some(fd) = open_hall_input() {
+                                break fd;
+                            }
+                            std::thread::sleep(Duration::from_secs(1));
+                        };
+                        continue;
+                    }
                     if (pfds[0].revents & libc::POLLIN) != 0 {
                         let mut sink = [0u8; 384];
                         unsafe {
@@ -487,13 +733,13 @@ pub fn spawn_pen_charge_thread(
                                 sink.len(),
                             );
                         }
-                        std::thread::sleep(Duration::from_millis(150));
+                        let _ = wait_interruptible_ms(wake_fd, &shutdown, &sleep_sync, 150);
                     }
                 }
             }
 
             // Safe shutdown: always cut wireless charging coil power!
-            tx_stop(&hq, &mut tx_on);
+            tx_stop(&hq, &mut tx_on, &mut tx_started_at, &mut wait_started_at);
             let _ = set_touch_pen_charge(is_pen_attached(hall_fd));
             eprintln!("tb520fu-daemon[pen]: shutdown -> wireless TX off");
             unsafe {
@@ -502,7 +748,7 @@ pub fn spawn_pen_charge_thread(
                 libc::close(chip_fd);
             }
         })
-        .ok();
+        .ok()
 }
 
 #[cfg(test)]

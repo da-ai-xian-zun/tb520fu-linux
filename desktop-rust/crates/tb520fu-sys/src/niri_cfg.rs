@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-const SETTINGS_JSON_NAME: &str = "niri-settings.json";
+use crate::config;
+
 const FRAG_KDL_NAME: &str = "tb520fu-settings.kdl";
+static NIRI_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn default_true() -> bool {
     true
@@ -17,13 +23,23 @@ fn default_hdr_peak() -> u16 {
     900
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_width_presets() -> Vec<u8> {
+    vec![33, 50, 67, 100]
+}
+
+fn default_center_col() -> String {
+    "never".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NiriManagedPrefs {
     pub dsi_scale: f64,
     #[serde(default = "default_true")]
     pub dsi_hdr: bool,
     #[serde(default = "default_hdr_peak")]
     pub dsi_hdr_peak: u16,
+    #[serde(default = "default_true")]
+    pub dsi_high_refresh: bool,
     pub tp_tap: bool,
     pub tp_natural_scroll: bool,
     pub tp_speed_pct: u8,
@@ -34,6 +50,12 @@ pub struct NiriManagedPrefs {
     pub ext_mode: Option<String>,
     /// `"left"` | `"above"` | `"right"`
     pub ext_pos: String,
+    #[serde(default = "default_width_presets")]
+    pub width_presets: Vec<u8>,
+    #[serde(default = "default_true")]
+    pub aspect_locked_presets: bool,
+    #[serde(default = "default_center_col")]
+    pub center_focused_column: String,
 }
 
 impl Default for NiriManagedPrefs {
@@ -42,6 +64,7 @@ impl Default for NiriManagedPrefs {
             dsi_scale: 2.0,
             dsi_hdr: true,
             dsi_hdr_peak: 900,
+            dsi_high_refresh: true,
             tp_tap: true,
             tp_natural_scroll: true,
             tp_speed_pct: 55,
@@ -50,6 +73,9 @@ impl Default for NiriManagedPrefs {
             ext_enabled: true,
             ext_mode: None,
             ext_pos: "right".into(),
+            width_presets: default_width_presets(),
+            aspect_locked_presets: true,
+            center_focused_column: default_center_col(),
         }
     }
 }
@@ -101,22 +127,15 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/home/debian"))
 }
 
-fn state_json_path() -> PathBuf {
-    home_dir().join(".config/tb520fu").join(SETTINGS_JSON_NAME)
-}
-
 fn niri_dir() -> PathBuf {
     home_dir().join(".config/niri")
 }
 
 pub fn load_managed_prefs() -> NiriManagedPrefs {
-    fs::read_to_string(state_json_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    config::load_or_migrate().to_niri_prefs()
 }
 
-fn find_niri_socket() -> Option<String> {
+pub fn find_niri_socket() -> Option<String> {
     if let Ok(s) = std::env::var("NIRI_SOCKET") {
         if !s.is_empty() && Path::new(&s).exists() {
             return Some(s);
@@ -135,6 +154,25 @@ fn find_niri_socket() -> Option<String> {
     None
 }
 
+/// Send a single JSON request line directly over `$NIRI_SOCKET` (`0` subprocess forks).
+pub fn send_niri_request(json_line: &str) -> Option<String> {
+    let sock = find_niri_socket()?;
+    let mut stream = UnixStream::connect(sock).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
+    let mut line = json_line.trim().to_string();
+    line.push('\n');
+    stream.write_all(line.as_bytes()).ok()?;
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    reader.read_line(&mut reply).ok()?;
+    if reply.is_empty() {
+        None
+    } else {
+        Some(reply)
+    }
+}
+
 fn niri_cmd() -> Command {
     let mut c = Command::new("niri");
     if let Some(sock) = find_niri_socket() {
@@ -144,19 +182,18 @@ fn niri_cmd() -> Command {
 }
 
 pub fn focus_window_by_app_id(app_id: &str) {
-    let Ok(out) = niri_cmd().args(["msg", "-j", "windows"]).output() else {
+    let windows_arr = send_niri_request("\"Windows\"")
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("Ok")?.get("Windows")?.as_array().cloned());
+    let Some(arr) = windows_arr else {
         return;
     };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
-        return;
-    };
-    let Some(arr) = val.as_array() else { return };
     for w in arr {
         if w.get("app_id").and_then(|v| v.as_str()) == Some(app_id) {
             if let Some(id) = w.get("id").and_then(|v| v.as_u64()) {
-                let _ = niri_cmd()
-                    .args(["msg", "action", "focus-window", "--id", &id.to_string()])
-                    .status();
+                let _ = send_niri_request(&format!(
+                    "{{\"Action\":{{\"FocusWindow\":{{\"id\":{id}}}}}}}"
+                ));
                 break;
             }
         }
@@ -164,13 +201,11 @@ pub fn focus_window_by_app_id(app_id: &str) {
 }
 
 pub fn query_niri_outputs() -> NiriDisplaySnapshot {
-    let Ok(out) = niri_cmd().args(["msg", "-j", "outputs"]).output() else {
-        return NiriDisplaySnapshot {
-            dsi_scale: 2.0,
-            external: None,
-        };
-    };
-    let Ok(map) = serde_json::from_slice::<HashMap<String, RawOutput>>(&out.stdout) else {
+    let map: Option<HashMap<String, RawOutput>> = send_niri_request("\"Outputs\"")
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("Ok")?.get("Outputs").cloned())
+        .and_then(|o| serde_json::from_value::<HashMap<String, RawOutput>>(o).ok());
+    let Some(map) = map else {
         return NiriDisplaySnapshot {
             dsi_scale: 2.0,
             external: None,
@@ -235,15 +270,24 @@ pub fn render_fragment_kdl(p: &NiriManagedPrefs) -> String {
 }
 
 fn render_fragment_kdl_inner(p: &NiriManagedPrefs, allow_hdr_node: bool) -> String {
-    let dsi_logical_w = ((2944.0 / p.dsi_scale).round() as i32).max(640);
+    let scale = p.dsi_scale.clamp(1.0, 3.0);
+    let dsi_logical_w = ((2944.0 / scale).round() as i32).max(640);
+    let dsi_logical_h = ((1840.0 / scale).round() as i32).max(400);
     let speed = ((p.tp_speed_pct as f64 / 50.0) - 1.0).clamp(-1.0, 1.0);
 
     let mut s = String::new();
-    s.push_str("// Managed by tb520fu-settings — validated via `niri validate` before atomic replace.\n");
+    s.push_str("// Managed from ~/.config/tb520fu/config.toml — validated via `niri validate`.\n");
     s.push_str(&format!(
         "output \"DSI-1\" {{\n    scale {:.2}\n    position x=0 y=0\n",
-        p.dsi_scale
+        scale
     ));
+    // NOTE: must precede the nested `hdr { }` block — sched.rs niri_dsi_mode_pinned()
+    // stops at the first '}' (the hdr close), so a mode line after hdr is never seen.
+    if !p.dsi_high_refresh {
+        // Pin 60Hz so the daemon's 120/30 governor yields. high_refresh=true omits it,
+        // freeing 120/30 seamless VFP.
+        s.push_str("    mode \"2944x1840@60.000\"\n");
+    }
     if allow_hdr_node && p.dsi_hdr {
         let peak = p.dsi_hdr_peak.clamp(650, 950);
         s.push_str(&format!(
@@ -270,6 +314,34 @@ fn render_fragment_kdl_inner(p: &NiriManagedPrefs, allow_hdr_node: bool) -> Stri
         s.push_str("}\n\n");
     }
 
+    let presets = config::normalize_width_presets(&p.width_presets);
+    let center_col = config::normalize_center_col(&p.center_focused_column);
+    let sw_f = dsi_logical_w as f64;
+    let sh_f = dsi_logical_h as f64;
+    let default_base = if presets.contains(&50) {
+        50
+    } else {
+        presets.first().copied().unwrap_or(50)
+    };
+    let default_prop =
+        (config::effective_preset_pct(default_base, p.aspect_locked_presets, sw_f, sh_f) / 100.0)
+            .clamp(0.18, 1.0);
+
+    s.push_str("layout {\n");
+    s.push_str(&format!("    center-focused-column \"{center_col}\"\n"));
+    s.push_str("    preset-column-widths {\n");
+    for &pct in &presets {
+        let prop =
+            (config::effective_preset_pct(pct, p.aspect_locked_presets, sw_f, sh_f) / 100.0)
+                .clamp(0.18, 1.0);
+        s.push_str(&format!("        proportion {prop:.5}\n"));
+    }
+    s.push_str("    }\n");
+    s.push_str(&format!(
+        "    default-column-width {{\n        proportion {default_prop:.5}\n    }}\n"
+    ));
+    s.push_str("}\n\n");
+
     s.push_str("input {\n");
     s.push_str("    keyboard {\n        xkb {\n");
     if p.kb_caps_ctrl {
@@ -291,15 +363,20 @@ fn render_fragment_kdl_inner(p: &NiriManagedPrefs, allow_hdr_node: bool) -> Stri
 }
 
 pub fn show_hotkey_overlay() -> bool {
+    if send_niri_request("{\"Action\":{\"ShowHotkeyOverlay\":{}}}")
+        .is_some_and(|r| r.contains("\"Ok\""))
+    {
+        return true;
+    }
     niri_cmd()
         .args(["msg", "action", "show-hotkey-overlay"])
         .status()
         .is_ok_and(|s| s.success())
 }
 
-/// Removes hardcoded `tap`/`natural-scroll` inside `touchpad {}` and `hdr {}` inside `output "DSI-1"`
-/// once when adding `include "tb520fu-settings.kdl"`, so `tb520fu-settings.kdl` can cleanly toggle
-/// touchpad flags and internal-panel HDR on or off!
+/// Removes hardcoded `tap`/`natural-scroll` inside `touchpad {}`, `hdr {}` inside `output "DSI-1"`,
+/// and `center-focused-column`/`preset-column-widths`/`default-column-width` inside `layout {}`
+/// once when `tb520fu-settings.kdl` takes ownership of them.
 fn migrate_main_config_once(main_kdl: &str) -> String {
     let mut out = Vec::new();
     let mut in_touchpad = false;
@@ -307,6 +384,9 @@ fn migrate_main_config_once(main_kdl: &str) -> String {
     let mut in_dsi = false;
     let mut dsi_depth = 0i32;
     let mut skip_hdr_depth = 0i32;
+    let mut in_layout = false;
+    let mut layout_depth = 0i32;
+    let mut skip_layout_child_depth = 0i32;
 
     for line in main_kdl.lines() {
         let trimmed = line.trim();
@@ -326,6 +406,16 @@ fn migrate_main_config_once(main_kdl: &str) -> String {
             dsi_depth += d;
             if dsi_depth <= 0 {
                 in_dsi = false;
+            }
+            continue;
+        }
+
+        if skip_layout_child_depth > 0 {
+            let d = brace_delta(trimmed);
+            skip_layout_child_depth += d;
+            layout_depth += d;
+            if layout_depth <= 0 {
+                in_layout = false;
             }
             continue;
         }
@@ -350,6 +440,41 @@ fn migrate_main_config_once(main_kdl: &str) -> String {
             dsi_depth += brace_delta(trimmed);
             if dsi_depth <= 0 {
                 in_dsi = false;
+            }
+            out.push(line.to_string());
+            continue;
+        }
+
+        if !in_layout && (trimmed == "layout {" || trimmed.starts_with("layout ")) && trimmed.ends_with('{') {
+            in_layout = true;
+            layout_depth = brace_delta(trimmed);
+            out.push(line.to_string());
+            continue;
+        }
+        if in_layout {
+            if trimmed.starts_with("center-focused-column") {
+                layout_depth += brace_delta(trimmed);
+                if layout_depth <= 0 {
+                    in_layout = false;
+                }
+                continue;
+            }
+            if trimmed.starts_with("preset-column-widths")
+                || trimmed.starts_with("default-column-width")
+            {
+                let d = brace_delta(trimmed);
+                if d > 0 {
+                    skip_layout_child_depth = d;
+                }
+                layout_depth += d;
+                if layout_depth <= 0 {
+                    in_layout = false;
+                }
+                continue;
+            }
+            layout_depth += brace_delta(trimmed);
+            if layout_depth <= 0 {
+                in_layout = false;
             }
             out.push(line.to_string());
             continue;
@@ -383,14 +508,47 @@ fn migrate_main_config_once(main_kdl: &str) -> String {
     res
 }
 
+fn main_config_needs_migration(main_raw: &str) -> bool {
+    !main_raw.contains(FRAG_KDL_NAME)
+        || main_raw.contains("panel-peak-luminance")
+        || main_raw.contains("preset-column-widths")
+}
+
 pub fn save_and_apply_niri_prefs(p: &NiriManagedPrefs) -> Result<(), String> {
+    let _lock = config::acquire_reconcile_lock("niri");
     let dir = niri_dir();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let frag_path = dir.join(FRAG_KDL_NAME);
-    let tmp_frag = dir.join(".tb520fu-settings.kdl.tmp");
-    let tmp_validate = dir.join(".tb520fu-validate.kdl.tmp");
+    let main_path = dir.join("config.kdl");
 
     let mut kdl_text = render_fragment_kdl_inner(p, true);
+    let kdl_no_hdr = if p.dsi_hdr {
+        Some(render_fragment_kdl_inner(p, false))
+    } else {
+        None
+    };
+
+    // Idempotent fast path: if `tb520fu-settings.kdl` already matches the rendered output
+    // AND `config.kdl` does not need one-time migration, skip `niri validate` + rewrite completely!
+    let main_raw_opt = fs::read_to_string(&main_path).ok();
+    let needs_main_migration = main_raw_opt
+        .as_deref()
+        .is_some_and(main_config_needs_migration);
+    if !needs_main_migration {
+        if let Ok(existing_frag) = fs::read_to_string(&frag_path) {
+            if existing_frag == kdl_text
+                || kdl_no_hdr.as_deref() == Some(existing_frag.as_str())
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    let pid = unsafe { libc::getpid() };
+    let seq = NIRI_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_frag = dir.join(format!(".tb520fu-settings.kdl.tmp.{pid}.{seq}"));
+    let tmp_validate = dir.join(format!(".tb520fu-validate.kdl.tmp.{pid}.{seq}"));
+
     fs::write(&tmp_frag, &kdl_text).map_err(|e| e.to_string())?;
 
     // Validate fragment syntax with `niri validate` before touching live config!
@@ -399,10 +557,14 @@ pub fn save_and_apply_niri_prefs(p: &NiriManagedPrefs) -> Result<(), String> {
     let mut check = Command::new("niri")
         .args(["validate", "-c", &tmp_validate.to_string_lossy()])
         .output()
-        .map_err(|e| format!("无法执行 niri validate: {e}"))?;
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp_validate);
+            let _ = fs::remove_file(&tmp_frag);
+            format!("无法执行 niri validate: {e}")
+        })?;
     if !check.status.success() && p.dsi_hdr {
         // Graceful fallback if running on a pre-HDR niri binary without `hdr` node support
-        kdl_text = render_fragment_kdl_inner(p, false);
+        kdl_text = kdl_no_hdr.unwrap_or_else(|| render_fragment_kdl_inner(p, false));
         fs::write(&tmp_frag, &kdl_text).map_err(|e| e.to_string())?;
         check = Command::new("niri")
             .args(["validate", "-c", &tmp_validate.to_string_lossy()])
@@ -418,12 +580,11 @@ pub fn save_and_apply_niri_prefs(p: &NiriManagedPrefs) -> Result<(), String> {
         ));
     }
 
-    // Ensure main config.kdl includes `tb520fu-settings.kdl` (and migrate presence-only blocks once)
-    let main_path = dir.join("config.kdl");
-    if let Ok(main_raw) = fs::read_to_string(&main_path) {
-        if !main_raw.contains(FRAG_KDL_NAME) || main_raw.contains("panel-peak-luminance") {
+    // Ensure main config.kdl includes `tb520fu-settings.kdl` (and migrate managed blocks once)
+    if let Some(main_raw) = main_raw_opt {
+        if main_config_needs_migration(&main_raw) {
             let migrated = migrate_main_config_once(&main_raw);
-            let tmp_main = dir.join(".config.kdl.settings-tmp");
+            let tmp_main = dir.join(format!(".config.kdl.settings-tmp.{pid}.{seq}"));
             fs::write(&tmp_main, &migrated).map_err(|e| e.to_string())?;
             fs::rename(&tmp_main, &main_path).map_err(|e| e.to_string())?;
         }
@@ -431,24 +592,16 @@ pub fn save_and_apply_niri_prefs(p: &NiriManagedPrefs) -> Result<(), String> {
 
     fs::rename(&tmp_frag, &frag_path).map_err(|e| e.to_string())?;
 
-    let state_p = state_json_path();
-    if let Some(parent) = state_p.parent() {
-        let _ = fs::create_dir_all(parent);
+    // Also apply live scale immediately via Niri Unix IPC (`0` forks) for instant visual feedback
+    let scale = p.dsi_scale.clamp(1.0, 3.0);
+    let scale_req = format!(
+        "{{\"Output\":{{\"output\":\"DSI-1\",\"action\":{{\"Scale\":{{\"scale\":{{\"Fixed\":{scale:.2}}}}}}}}}}}"
+    );
+    if !send_niri_request(&scale_req).is_some_and(|r| r.contains("\"Ok\"")) {
+        let _ = niri_cmd()
+            .args(["msg", "output", "DSI-1", "scale", &format!("{scale:.2}")])
+            .status();
     }
-    if let Ok(js) = serde_json::to_string_pretty(p) {
-        let _ = fs::write(state_p, js);
-    }
-
-    // Also apply live scale immediately via Niri IPC for instant visual feedback
-    let _ = niri_cmd()
-        .args([
-            "msg",
-            "output",
-            "DSI-1",
-            "scale",
-            &format!("{:.2}", p.dsi_scale),
-        ])
-        .status();
 
     Ok(())
 }
@@ -458,31 +611,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_clean_kdl_and_migrates_touchpad_flags_once() {
+    fn renders_clean_kdl_and_migrates_touchpad_hdr_and_layout_once() {
         let mut p = NiriManagedPrefs::default();
         p.dsi_scale = 2.0;
         p.tp_tap = false;
         p.tp_natural_scroll = true;
         p.tp_speed_pct = 60;
         p.kb_caps_ctrl = true;
+        p.aspect_locked_presets = true;
+        p.center_focused_column = "never".into();
         let kdl = render_fragment_kdl(&p);
         assert!(kdl.contains("scale 2.00"));
         assert!(!kdl.contains("\n        tap\n"));
         assert!(kdl.contains("natural-scroll"));
         assert!(kdl.contains("accel-speed 0.20"));
         assert!(kdl.contains("options \"ctrl:nocaps\""));
+        assert!(kdl.contains("center-focused-column \"never\""));
+        assert!(kdl.contains("proportion 0.95068"));
+        assert!(kdl.contains("proportion 0.47534"));
 
-        let sample_main = "output \"DSI-1\" {\n    scale 2.0\n    hdr {\n        panel-peak-luminance 650\n    }\n}\ninput {\n    touchpad {\n        tap\n        dwt\n        natural-scroll\n    }\n}\n";
+        let sample_main = "output \"DSI-1\" {\n    scale 2.0\n    hdr {\n        panel-peak-luminance 650\n    }\n}\nlayout {\n    gaps 12\n    center-focused-column \"never\"\n    preset-column-widths {\n        proportion 0.5\n        proportion 1.0\n    }\n    default-column-width { proportion 0.5; }\n}\ninput {\n    touchpad {\n        tap\n        dwt\n        natural-scroll\n    }\n}\n";
         let migrated = migrate_main_config_once(sample_main);
         assert!(!migrated.contains("\n        tap\n"));
         assert!(!migrated.contains("natural-scroll"));
         assert!(!migrated.contains("panel-peak-luminance"));
+        assert!(!migrated.contains("preset-column-widths"));
+        assert!(!migrated.contains("default-column-width"));
+        assert!(!migrated.contains("center-focused-column"));
+        assert!(migrated.contains("gaps 12"));
         assert!(migrated.contains("dwt"));
         assert!(migrated.contains("include \"tb520fu-settings.kdl\""));
         assert!(kdl.contains("panel-peak-luminance 900"));
 
         p.dsi_hdr = false;
+        p.aspect_locked_presets = false;
         let kdl_off = render_fragment_kdl(&p);
         assert!(!kdl_off.contains("panel-peak-luminance"));
+        assert!(kdl_off.contains("proportion 1.00000"));
     }
 }

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+use std::fs;
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6,6 +7,14 @@ pub struct AudioNode {
     pub id: u32,
     pub name: String,
     pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DefaultAudioLevels {
+    pub out_vol_pct: Option<u8>,
+    pub out_muted: Option<bool>,
+    pub mic_vol_pct: Option<u8>,
+    pub mic_muted: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -33,13 +42,49 @@ impl Default for AudioState {
 
 pub fn parse_wpctl_volume(raw: &str) -> Option<(u8, bool)> {
     // Example: "Volume: 0.60" or "Volume: 0.45 [MUTED]"
-    let muted = raw.contains("[MUTED]");
-    let val_str = raw
-        .split_whitespace()
-        .nth(1)?;
+    let muted = raw.contains("MUTED");
+    let val_str = raw.split_whitespace().nth(1)?;
     let v: f32 = val_str.parse().ok()?;
     let pct = (v * 100.0).round().clamp(0.0, 100.0) as u8;
     Some((pct, muted))
+}
+
+/// Match hardware/master sink, source, and server events from `pactl subscribe` while ignoring
+/// high-frequency per-stream `sink-input` / `source-output` / `client` playback churn.
+pub fn is_relevant_pactl_event(line: &str) -> bool {
+    line.contains("on sink ") || line.contains("on source ") || line.contains("on server ")
+}
+
+/// Synchronize the Lenovo Yoga Tab Pogo Keyboard mute (`::mute`) and mic-mute (`::misc`/`::micmute`) LEDs.
+pub fn sync_pogo_keyboard_leds(sink_muted: bool, source_muted: bool) {
+    let Ok(entries) = fs::read_dir("/sys/class/leds") else {
+        return;
+    };
+    for e in entries.flatten() {
+        let dir_name = e.file_name();
+        let name = dir_name.to_string_lossy();
+        let target = if name.ends_with("::mute") {
+            Some(sink_muted)
+        } else if name.ends_with("::misc") || name.ends_with("::micmute") {
+            Some(source_muted)
+        } else {
+            None
+        };
+        let Some(on) = target else { continue };
+        let dev_name = fs::read_to_string(e.path().join("device/name")).unwrap_or_default();
+        if dev_name.trim() != "Lenovo Keyboard Pack For Yoga Tab" {
+            continue;
+        }
+        let want = if on { "1" } else { "0" };
+        let bpath = e.path().join("brightness");
+        if fs::read_to_string(&bpath)
+            .map(|s| s.trim() == want)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let _ = fs::write(&bpath, format!("{want}\n"));
+    }
 }
 
 /// Parses `wpctl status` strictly inside the `Audio -> Sinks` and `Audio -> Sources` trees,
@@ -147,9 +192,46 @@ fn read_wpctl_vol(target: &str) -> Option<(u8, bool)> {
     parse_wpctl_volume(&String::from_utf8_lossy(&out.stdout))
 }
 
+async fn read_wpctl_vol_async(target: &str) -> Option<(u8, bool)> {
+    let out = tokio::process::Command::new("wpctl")
+        .args(["get-volume", target])
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_wpctl_volume(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Synchronously read default sink & source volumes + mute flags via `wpctl`.
+pub fn read_default_levels() -> DefaultAudioLevels {
+    let sink = read_wpctl_vol("@DEFAULT_AUDIO_SINK@");
+    let src = read_wpctl_vol("@DEFAULT_AUDIO_SOURCE@");
+    DefaultAudioLevels {
+        out_vol_pct: sink.map(|(p, _)| p),
+        out_muted: sink.map(|(_, m)| m),
+        mic_vol_pct: src.map(|(p, _)| p),
+        mic_muted: src.map(|(_, m)| m),
+    }
+}
+
+/// Asynchronously read default sink & source volumes + mute flags via `wpctl`.
+pub async fn read_default_levels_async() -> DefaultAudioLevels {
+    let (sink, src) = tokio::join!(
+        read_wpctl_vol_async("@DEFAULT_AUDIO_SINK@"),
+        read_wpctl_vol_async("@DEFAULT_AUDIO_SOURCE@"),
+    );
+    DefaultAudioLevels {
+        out_vol_pct: sink.map(|(p, _)| p),
+        out_muted: sink.map(|(_, m)| m),
+        mic_vol_pct: src.map(|(p, _)| p),
+        mic_muted: src.map(|(_, m)| m),
+    }
+}
+
 pub fn get_audio_state() -> AudioState {
-    let (out_vol_pct, out_muted) = read_wpctl_vol("@DEFAULT_AUDIO_SINK@").unwrap_or((55, false));
-    let (mic_vol_pct, mic_muted) = read_wpctl_vol("@DEFAULT_AUDIO_SOURCE@").unwrap_or((80, false));
+    let levels = read_default_levels();
     let (sinks, sources) = Command::new("wpctl")
         .arg("status")
         .output()
@@ -159,10 +241,10 @@ pub fn get_audio_state() -> AudioState {
         .unwrap_or_default();
 
     AudioState {
-        out_vol_pct,
-        out_muted,
-        mic_vol_pct,
-        mic_muted,
+        out_vol_pct: levels.out_vol_pct.unwrap_or(55),
+        out_muted: levels.out_muted.unwrap_or(false),
+        mic_vol_pct: levels.mic_vol_pct.unwrap_or(80),
+        mic_muted: levels.mic_muted.unwrap_or(false),
         sinks,
         sources,
     }
@@ -180,6 +262,21 @@ pub fn set_output_volume(pct: u8) {
     }
 }
 
+pub fn set_output_volume_raw(pct: u8) {
+    let p = pct.min(100);
+    let _ = Command::new("wpctl")
+        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{p}%")])
+        .status();
+}
+
+pub async fn set_output_volume_raw_async(pct: u8) {
+    let p = pct.min(100);
+    let _ = tokio::process::Command::new("wpctl")
+        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{p}%")])
+        .status()
+        .await;
+}
+
 pub fn set_output_mute(muted: bool) {
     let _ = Command::new("wpctl")
         .args([
@@ -188,6 +285,23 @@ pub fn set_output_mute(muted: bool) {
             if muted { "1" } else { "0" },
         ])
         .status();
+    let mic_muted = read_wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
+        .map(|(_, m)| m)
+        .unwrap_or(false);
+    sync_pogo_keyboard_leds(muted, mic_muted);
+}
+
+pub fn toggle_output_mute() {
+    let _ = Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+        .status();
+}
+
+pub async fn toggle_output_mute_async() {
+    let _ = tokio::process::Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+        .status()
+        .await;
 }
 
 pub fn set_mic_volume(pct: u8) {
@@ -205,6 +319,23 @@ pub fn set_mic_mute(muted: bool) {
             if muted { "1" } else { "0" },
         ])
         .status();
+    let out_muted = read_wpctl_vol("@DEFAULT_AUDIO_SINK@")
+        .map(|(_, m)| m)
+        .unwrap_or(false);
+    sync_pogo_keyboard_leds(out_muted, muted);
+}
+
+pub fn toggle_mic_mute() {
+    let _ = Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
+        .status();
+}
+
+pub async fn toggle_mic_mute_async() {
+    let _ = tokio::process::Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
+        .status()
+        .await;
 }
 
 pub fn set_default_node(id: u32) {
@@ -258,5 +389,16 @@ Video
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].id, 55);
         assert_eq!(parse_wpctl_volume("Volume: 0.60 [MUTED]\n"), Some((60, true)));
+        assert_eq!(parse_wpctl_volume("Volume: 0.40\n"), Some((40, false)));
+    }
+
+    #[test]
+    fn pactl_filter_matches_master_devices_and_ignores_stream_churn() {
+        assert!(is_relevant_pactl_event("Event 'change' on sink #52"));
+        assert!(is_relevant_pactl_event("Event 'change' on source #53"));
+        assert!(is_relevant_pactl_event("Event 'change' on server #0"));
+        assert!(!is_relevant_pactl_event("Event 'change' on sink-input #91"));
+        assert!(!is_relevant_pactl_event("Event 'new' on source-output #12"));
+        assert!(!is_relevant_pactl_event("Event 'change' on client #44"));
     }
 }

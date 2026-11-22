@@ -105,8 +105,8 @@ pub const SEARCH_ENTRIES: &[SearchEntry] = &[
         page_id: "display",
         page_label: "显示与外观",
         section_tag: "presets",
-        title: "分栏宽度预设",
-        keywords: "分栏 宽度 胶囊 预设 33 50 67 100 niri",
+        title: "分栏宽度预设、等比缩放与单列对齐",
+        keywords: "分栏 宽度 胶囊 预设 等比缩放 比例 16:10 靠左 居中 对齐 33 50 67 100 niri",
     },
     SearchEntry {
         page_id: "display",
@@ -189,8 +189,8 @@ pub const SEARCH_ENTRIES: &[SearchEntry] = &[
         page_id: "power",
         page_label: "电池与电源",
         section_tag: "idle",
-        title: "空闲自动锁屏与自动休眠",
-        keywords: "锁屏 休眠 待机 息屏 idle sleep",
+        title: "屏幕常亮、自动锁屏与自动休眠",
+        keywords: "屏幕常亮 常亮 不息屏 持久记忆 锁屏 休眠 待机 息屏 caffeine keep awake idle sleep",
     },
     SearchEntry {
         page_id: "power",

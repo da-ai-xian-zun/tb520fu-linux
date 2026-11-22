@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Create local read-only btrfs snapshots of @daily and @home with a disjoint
+# naming prefix (`<subvol>-local-YYYYMMDD-HHMM`) so it NEVER interferes with
+# backup-to-e5.sh's `<subvol>-snap-*` incremental send chain.
+set -euo pipefail
+
+KEEP="${KEEP:-5}"
+STAMP="$(date +%Y%m%d-%H%M)"
+DEV="/dev/disk/by-partlabel/linux"
+
+[ -b "$DEV" ] || { echo "ERROR: block device $DEV not found" >&2; exit 1; }
+
+MNT="$(mktemp -d /run/tb520fu-local-snap.XXXXXX)"
+cleanup() {
+	if mountpoint -q "$MNT"; then
+		umount "$MNT" 2>/dev/null || true
+	fi
+	rmdir "$MNT" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+mount -o subvolid=5 "$DEV" "$MNT"
+
+for sv in @daily @home; do
+	[ -d "$MNT/$sv" ] || continue
+	snap="${sv}-local-${STAMP}"
+	if [ -e "$MNT/$snap" ]; then
+		echo "skip existing $snap"
+	else
+		btrfs subvolume snapshot -r "$MNT/$sv" "$MNT/$snap"
+	fi
+	# Prune only our own `-local-YYYYMMDD-HHMM` snapshots beyond $KEEP.
+	mapfile -t olds < <(
+		cd "$MNT" &&
+		ls -1d "${sv}-local-2"[0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9]* 2>/dev/null |
+		sort -r | tail -n "+$((KEEP + 1))"
+	)
+	for old in "${olds[@]}"; do
+		[ -n "$old" ] || continue
+		btrfs subvolume delete -c "$MNT/$old"
+	done
+done

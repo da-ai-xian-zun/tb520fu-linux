@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const DPMS_PATH: &str = "/sys/class/drm/card1-DSI-1/dpms";
 const KTZ_REGS_FALLBACK: &str = "/sys/kernel/debug/regmap/1-0011/registers";
 const BL_DIR: &str = "/sys/class/backlight/ktz8866-backlight";
 
@@ -55,9 +55,21 @@ fn slept_sec() -> f64 {
 }
 
 pub fn is_panel_on() -> bool {
-    fs::read_to_string(DPMS_PATH)
-        .map(|s| s.trim() == "On")
-        .unwrap_or(true)
+    if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with("-DSI-1"))
+            .collect();
+        names.sort();
+        for name in names {
+            let p = PathBuf::from(format!("/sys/class/drm/{name}/dpms"));
+            if let Ok(s) = fs::read_to_string(&p) {
+                return s.trim() == "On";
+            }
+        }
+    }
+    false
 }
 
 fn find_pwrkey_dev() -> Option<PathBuf> {
@@ -143,51 +155,78 @@ pub fn is_lid_closed(cached_lid_fd: &mut i32) -> bool {
     false
 }
 
-/// Find active Niri IPC socket under `/run/user/*`, preferring `seat0`'s active logind session UID
-/// so both `_greetd` login greeter and `debian` desktop session work seamlessly!
-fn find_niri_socket() -> Option<PathBuf> {
-    // 1. Check `/run/systemd/seats/seat0` -> `ACTIVE=<sid>` -> `/run/systemd/sessions/<sid>` -> `UID=<uid>` (0ms, no fork)
-    if let Ok(seat_txt) = fs::read_to_string("/run/systemd/seats/seat0") {
-        if let Some(sid) = seat_txt
-            .lines()
-            .find_map(|l| l.strip_prefix("ACTIVE="))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if let Ok(sess_txt) = fs::read_to_string(format!("/run/systemd/sessions/{sid}")) {
-                if let Some(uid) = sess_txt
-                    .lines()
-                    .find_map(|l| l.strip_prefix("UID="))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    if let Ok(files) = fs::read_dir(format!("/run/user/{uid}")) {
-                        for f in files.flatten() {
-                            let s = f.file_name();
-                            let s = s.to_string_lossy();
-                            if s.starts_with("niri.") && s.ends_with(".sock") {
-                                return Some(f.path());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+/// Return the UID of `seat0`'s currently active local `systemd-logind` session, if any.
+pub(crate) fn active_seat0_uid() -> Option<u32> {
+    let seat_txt = fs::read_to_string("/run/systemd/seats/seat0").ok()?;
+    let sid = seat_txt
+        .lines()
+        .find_map(|l| l.strip_prefix("ACTIVE="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let sess_txt = fs::read_to_string(format!("/run/systemd/sessions/{sid}")).ok()?;
+    sess_txt
+        .lines()
+        .find_map(|l| l.strip_prefix("UID="))
+        .map(str::trim)
+        .and_then(|s| s.parse::<u32>().ok())
+}
 
-    // 2. Fallback: scan `/run/user/<uid>/niri.*.sock`
-    let run_user = fs::read_dir("/run/user").ok()?;
-    for entry in run_user.flatten() {
-        let dir = entry.path();
-        let Ok(files) = fs::read_dir(&dir) else {
+fn find_verified_niri_sock_in_uid_dir(uid: u32) -> Option<PathBuf> {
+    let dir = PathBuf::from(format!("/run/user/{uid}"));
+    let dir_meta = fs::symlink_metadata(&dir).ok()?;
+    if !dir_meta.is_dir() || dir_meta.uid() != uid {
+        return None;
+    }
+    let mut cands: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for f in fs::read_dir(&dir).ok()?.flatten() {
+        let name = f.file_name();
+        let s = name.to_string_lossy();
+        if !s.starts_with("niri.") || !s.ends_with(".sock") {
+            continue;
+        }
+        let p = f.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;
         };
-        for f in files.flatten() {
-            let fname = f.file_name();
-            let s = fname.to_string_lossy();
-            if s.starts_with("niri.") && s.ends_with(".sock") {
-                return Some(f.path());
-            }
+        // Reject symlinks and sockets owned by a different UID (root confused-deputy guard).
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() || meta.uid() != uid {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        cands.push((mtime, p));
+    }
+    // Prefer newest socket and probe liveness so stale crash sockets are skipped.
+    cands.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, p) in cands {
+        if is_live_unix_socket(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn is_live_unix_socket(p: &Path) -> bool {
+    UnixStream::connect(p).is_ok()
+}
+
+/// Find a verified, live Niri IPC socket under `/run/user/<uid>`, anchored to `seat0`'s active
+/// logind session UID and rejecting symlinks or foreign-owned paths.
+pub(crate) fn find_niri_socket() -> Option<PathBuf> {
+    if let Some(uid) = active_seat0_uid() {
+        if let Some(p) = find_verified_niri_sock_in_uid_dir(uid) {
+            return Some(p);
+        }
+    }
+    let mut uids: Vec<u32> = fs::read_dir("/run/user")
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
+        .collect();
+    // Prefer real desktop users (`uid >= 1000`) over greeter accounts.
+    uids.sort_by(|a, b| (*b >= 1000).cmp(&(*a >= 1000)).then_with(|| a.cmp(b)));
+    for uid in uids {
+        if let Some(p) = find_verified_niri_sock_in_uid_dir(uid) {
+            return Some(p);
         }
     }
     None
@@ -216,14 +255,14 @@ pub fn set_screen_blank(blank: bool) {
     }
     // Fallback for GDM / GNOME session if running
     let mode = if blank { "3" } else { "0" };
-    let _ = Command::new("sh")
+    let _ = Command::new("/usr/bin/sh")
         .args([
             "-c",
             &format!(
-                "sid=$(loginctl show-seat seat0 -p ActiveSession --value 2>/dev/null); \
-                 uid=$(loginctl show-session \"$sid\" -p User --value 2>/dev/null); \
-                 [ -n \"$uid\" ] && runuser -u \"$(id -nu \"$uid\")\" -- env DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$uid/bus\" \
-                 busctl --user set-property org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig PowerSaveMode i {mode} >/dev/null 2>&1"
+                "sid=$(/usr/bin/loginctl show-seat seat0 -p ActiveSession --value 2>/dev/null); \
+                 uid=$(/usr/bin/loginctl show-session \"$sid\" -p User --value 2>/dev/null); \
+                 [ -n \"$uid\" ] && /usr/sbin/runuser -u \"$(/usr/bin/id -nu \"$uid\")\" -- /usr/bin/env DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$uid/bus\" \
+                 /usr/bin/busctl --user set-property org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig PowerSaveMode i {mode} >/dev/null 2>&1"
             ),
         ])
         .status();
@@ -346,11 +385,24 @@ fn fix_dark_boot() {
 
 fn lock_and_suspend() {
     eprintln!("tb520fu-daemon[pwrkey]: long press -> lock session (suspend disabled)");
-    let _ = Command::new("pkill").args(["-USR1", "-x", "tb520fu-shell"]).status();
-    let _ = Command::new("loginctl").arg("lock-sessions").status();
+    if let Some(uid) = active_seat0_uid() {
+        let uid_s = uid.to_string();
+        let _ = Command::new("/usr/bin/pkill")
+            .args(["-USR1", "-u", &uid_s, "-x", "tb520fu-shell"])
+            .status();
+    }
+    let _ = Command::new("/usr/bin/loginctl").arg("lock-sessions").status();
 }
 
-pub fn spawn_power_key_thread(shutdown: Arc<AtomicBool>) {
+pub fn spawn_power_key_thread(shutdown: Arc<AtomicBool>) -> Option<std::thread::JoinHandle<()>> {
+    spawn_power_key_thread_supervised(shutdown, -1, -1)
+}
+
+pub fn spawn_power_key_thread_supervised(
+    shutdown: Arc<AtomicBool>,
+    shutdown_efd: i32,
+    resume_efd: i32,
+) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("tb520fu-pwrkey".into())
         .spawn(move || {
@@ -371,6 +423,19 @@ pub fn spawn_power_key_thread(shutdown: Arc<AtomicBool>) {
                 std::thread::sleep(Duration::from_secs(2));
             };
 
+            let inotify_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            if inotify_fd >= 0 {
+                if let Ok(cdir) = std::ffi::CString::new("/dev/input") {
+                    unsafe {
+                        libc::inotify_add_watch(
+                            inotify_fd,
+                            cdir.as_ptr(),
+                            libc::IN_CREATE | libc::IN_DELETE | libc::IN_ATTRIB,
+                        );
+                    }
+                }
+            }
+
             let open_grab = |p: &PathBuf| -> i32 {
                 let Ok(cpath) = std::ffi::CString::new(p.to_string_lossy().as_bytes()) else {
                     return -1;
@@ -379,9 +444,9 @@ pub fn spawn_power_key_thread(shutdown: Arc<AtomicBool>) {
                 if fd >= 0 {
                     let rc = unsafe { libc::ioctl(fd, EVIOCGRAB as _, 1 as libc::c_int) };
                     if rc == 0 {
-                        eprintln!("tb520fu-daemon[pwrkey]: grabbed {}", p.display());
+                        eprintln!("tb520fu-safetyd[pwrkey]: grabbed {}", p.display());
                     } else {
-                        eprintln!("tb520fu-daemon[pwrkey]: opened {} (EVIOCGRAB busy)", p.display());
+                        eprintln!("tb520fu-safetyd[pwrkey]: opened {} (EVIOCGRAB busy)", p.display());
                     }
                 }
                 fd
@@ -389,11 +454,11 @@ pub fn spawn_power_key_thread(shutdown: Arc<AtomicBool>) {
 
             let mut fd = open_grab(&dev_path);
             let mut lid_fd: i32 = find_lid_dev().map(|p| open_lid_readonly(&p)).unwrap_or(-1);
-            let mut last_lid_probe = boottime();
             let mut press_t: Option<f64> = None;
             let mut long_fired = false;
             let mut last_slept = slept_sec();
             let mut ignore_until = 0.0_f64;
+            let mut inotify_buf = [0u8; 1024];
 
             let check_resume = |last_slept: &mut f64,
                                 ignore_until: &mut f64,
@@ -407,7 +472,7 @@ pub fn spawn_power_key_thread(shutdown: Arc<AtomicBool>) {
                     *long_fired = false;
                     if is_lid_closed(lid_fd) {
                         eprintln!(
-                            "tb520fu-daemon[pwrkey]: resume detected (slept {:.1}s) while lid closed -> keep panel blank",
+                            "tb520fu-safetyd[pwrkey]: resume detected (slept {:.1}s) while lid closed -> keep panel blank",
                             s - *last_slept
                         );
                         if is_panel_on() {
@@ -415,7 +480,7 @@ pub fn spawn_power_key_thread(shutdown: Arc<AtomicBool>) {
                         }
                     } else {
                         eprintln!(
-                            "tb520fu-daemon[pwrkey]: resume detected (slept {:.1}s) -> wake panel",
+                            "tb520fu-safetyd[pwrkey]: resume detected (slept {:.1}s) -> wake panel",
                             s - *last_slept
                         );
                         set_screen_blank(false);
@@ -435,14 +500,6 @@ pub fn spawn_power_key_thread(shutdown: Arc<AtomicBool>) {
                     }
                     fd = open_grab(&dev_path);
                     continue;
-                }
-
-                let now = boottime();
-                if lid_fd < 0 && now - last_lid_probe >= 5.0 {
-                    last_lid_probe = now;
-                    if let Some(p) = find_lid_dev() {
-                        lid_fd = open_lid_readonly(&p);
-                    }
                 }
 
                 check_resume(
@@ -469,7 +526,14 @@ pub fn spawn_power_key_thread(shutdown: Arc<AtomicBool>) {
                     }
                 }
 
-                let timeout_ms = if press_t.is_some() && !long_fired { 40 } else { 2500 };
+                // Pure blocking poll (-1) when idle with inotify + shutdown_efd armed -> 0.0 Hz wakeups!
+                let timeout_ms: i32 = if press_t.is_some() && !long_fired {
+                    40
+                } else if shutdown_efd >= 0 && inotify_fd >= 0 {
+                    -1
+                } else {
+                    2500
+                };
                 let mut pfds = [
                     libc::pollfd {
                         fd,
@@ -481,11 +545,54 @@ pub fn spawn_power_key_thread(shutdown: Arc<AtomicBool>) {
                         events: if lid_fd >= 0 { libc::POLLIN } else { 0 },
                         revents: 0,
                     },
+                    libc::pollfd {
+                        fd: shutdown_efd,
+                        events: if shutdown_efd >= 0 { libc::POLLIN } else { 0 },
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: resume_efd,
+                        events: if resume_efd >= 0 { libc::POLLIN } else { 0 },
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: inotify_fd,
+                        events: if inotify_fd >= 0 { libc::POLLIN } else { 0 },
+                        revents: 0,
+                    },
                 ];
-                let nfds = if lid_fd >= 0 { 2 } else { 1 };
-                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
                 if rc <= 0 {
                     continue;
+                }
+                if resume_efd >= 0 && (pfds[3].revents & libc::POLLIN) != 0 {
+                    let mut val: u64 = 0;
+                    unsafe {
+                        let _ = libc::read(resume_efd, &mut val as *mut u64 as *mut libc::c_void, 8);
+                    }
+                }
+                if inotify_fd >= 0 && (pfds[4].revents & libc::POLLIN) != 0 {
+                    loop {
+                        let n = unsafe {
+                            libc::read(
+                                inotify_fd,
+                                inotify_buf.as_mut_ptr() as *mut libc::c_void,
+                                inotify_buf.len(),
+                            )
+                        };
+                        if n <= 0 {
+                            break;
+                        }
+                    }
+                    if lid_fd < 0 {
+                        std::thread::sleep(Duration::from_millis(120));
+                        if let Some(p) = find_lid_dev() {
+                            lid_fd = open_lid_readonly(&p);
+                        }
+                    }
                 }
                 check_resume(
                     &mut last_slept,
@@ -511,14 +618,13 @@ pub fn spawn_power_key_thread(shutdown: Arc<AtomicBool>) {
                             libc::close(lid_fd);
                         }
                         lid_fd = -1;
-                        last_lid_probe = boottime();
                     } else {
                         let cnt = (n_lid as usize) / ev_sz;
                         for ev in &ev_buf[..cnt] {
                             if ev.type_ == EV_SW && ev.code == SW_LID {
                                 let closed = ev.value != 0;
                                 eprintln!(
-                                    "tb520fu-daemon[pwrkey]: lid {} -> blank={closed}",
+                                    "tb520fu-safetyd[pwrkey]: lid {} -> blank={closed}",
                                     if closed { "closed" } else { "opened" }
                                 );
                                 set_screen_blank(closed);
@@ -563,7 +669,7 @@ pub fn spawn_power_key_thread(shutdown: Arc<AtomicBool>) {
                             if !long_fired {
                                 let blank = is_panel_on();
                                 eprintln!(
-                                    "tb520fu-daemon[pwrkey]: short press ({:.0}ms) -> blank={blank}",
+                                    "tb520fu-safetyd[pwrkey]: short press ({:.0}ms) -> blank={blank}",
                                     (t - t0) * 1000.0
                                 );
                                 set_screen_blank(blank);
@@ -575,6 +681,11 @@ pub fn spawn_power_key_thread(shutdown: Arc<AtomicBool>) {
                 }
             }
 
+            if inotify_fd >= 0 {
+                unsafe {
+                    libc::close(inotify_fd);
+                }
+            }
             if lid_fd >= 0 {
                 unsafe {
                     libc::close(lid_fd);
@@ -586,7 +697,7 @@ pub fn spawn_power_key_thread(shutdown: Arc<AtomicBool>) {
                 }
             }
         })
-        .ok();
+        .ok()
 }
 
 #[cfg(test)]

@@ -8,34 +8,45 @@ use std::time::Duration;
 
 const MAGIC: u64 = 0x5442_3532_3047_4154; // "TB520GAT"
 
-/// Lock-free 64-byte shared memory gate between `niri` (writer) and `tb520fu-osk` (reader).
+pub const FLAG_IS_TAP: u64 = 1 << 0;
+pub const FLAG_ON_LAYER: u64 = 1 << 1;
+pub const CARET_FLAG_VALID: u64 = 1 << 0;
+
+/// Lock-free 64-byte shared memory gate between `niri` (writer) and `tb520fu-shell` (reader).
 ///
 /// Lives at `/run/user/$UID/tb520fu-touch-gate`.
-/// Prevents false virtual keyboard popups when:
-/// 1. The user drags/scrolls a window whose previous focus was a text box (`is_tap == 0`), or
-/// 2. Multi-finger gestures occur (`max_fingers > 1`), or
-/// 3. The tap landed on a layer-shell panel/bar (`on_layer == 1`), or
-/// 4. Focus changed via typing on a physical keyboard (`last_hw_key_ns` newer than `up_ns`).
+/// Prevents false virtual keyboard popups on drags/gestures/hw-keys, enables pen-tap OSK trigger,
+/// and publishes the live output-relative logical `zwp_text_input_v3` caret rectangle at 120 Hz
+/// so the OriginOS frosted-glass Pinyin candidate bar follows the text cursor smoothly.
 #[repr(C, align(64))]
 pub struct TouchGateRaw {
     pub magic: AtomicU64,
-    /// Monotonic nanoseconds when the latest touch sequence began.
+    /// Monotonic nanoseconds when the latest touch/stylus sequence began.
     pub down_ns: AtomicU64,
-    /// Monotonic nanoseconds when the latest touch sequence lifted (`< down_ns` while finger is down).
+    /// Monotonic nanoseconds when the latest touch/stylus sequence lifted (`< down_ns` while down).
     pub up_ns: AtomicU64,
-    /// Bit 0: `is_tap` (single finger, moved < 14 logical px, duration < 550 ms).
-    /// Bit 1: `on_layer` (touch started on a layer-shell surface rather than an app window).
+    /// Bit 0: `is_tap` (single finger/stylus, moved < 14 logical px, duration < 550 ms).
+    /// Bit 1: `on_layer` (touch/stylus started on a layer-shell surface rather than an app window).
     /// Bits 8..16: `max_fingers` seen during the sequence.
     pub flags: AtomicU64,
     /// Monotonic nanoseconds of the latest physical (libinput) keyboard press.
     pub last_hw_key_ns: AtomicU64,
     /// Monotonic nanoseconds of the latest Niri heartbeat (so reader knows gate is live).
     pub heartbeat_ns: AtomicU64,
-    pub _reserved: [AtomicU64; 2],
+    /// Packed output-relative logical IME caret rect: x(i16) | y(i16)<<16 | w(u16)<<32 | h(u16)<<48.
+    pub ime_caret_xywh: AtomicU64,
+    /// `(seq << 8) | flags` (bit 0 = `CARET_FLAG_VALID`).
+    pub ime_caret_meta: AtomicU64,
 }
 
-pub const FLAG_IS_TAP: u64 = 1 << 0;
-pub const FLAG_ON_LAYER: u64 = 1 << 1;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImeCaretRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub seq: u64,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct TouchGateSnapshot {
@@ -47,6 +58,7 @@ pub struct TouchGateSnapshot {
     pub max_fingers: u8,
     pub last_hw_key_ns: u64,
     pub now_ns: u64,
+    pub ime_caret: Option<ImeCaretRect>,
 }
 
 impl TouchGateSnapshot {
@@ -200,6 +212,30 @@ impl TouchGateShm {
         let up_ns = r.up_ns.load(Ordering::Acquire);
         let flags = r.flags.load(Ordering::Acquire);
         let last_hw_key_ns = r.last_hw_key_ns.load(Ordering::Acquire);
+        let meta = r.ime_caret_meta.load(Ordering::Acquire);
+        let ime_caret = if alive && (meta & CARET_FLAG_VALID) != 0 {
+            let packed = r.ime_caret_xywh.load(Ordering::Relaxed);
+            // Re-check meta to guard against torn read across concurrent update
+            let meta2 = r.ime_caret_meta.load(Ordering::Acquire);
+            let xywh = if meta2 == meta {
+                packed
+            } else {
+                r.ime_caret_xywh.load(Ordering::Relaxed)
+            };
+            let x = (xywh & 0xFFFF) as u16 as i16 as i32;
+            let y = ((xywh >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let w = ((xywh >> 32) & 0xFFFF) as u16 as i32;
+            let h = ((xywh >> 48) & 0xFFFF) as u16 as i32;
+            Some(ImeCaretRect {
+                x,
+                y,
+                w,
+                h,
+                seq: meta2 >> 8,
+            })
+        } else {
+            None
+        };
         TouchGateSnapshot {
             alive,
             down_ns,
@@ -209,7 +245,31 @@ impl TouchGateShm {
             max_fingers: (flags >> 8) as u8,
             last_hw_key_ns,
             now_ns,
+            ime_caret,
         }
+    }
+
+    /// Write an output-relative logical IME caret rect (used by tests & compositor bridge).
+    pub fn record_ime_caret(&self, rect: Option<(i32, i32, i32, i32)>) {
+        let r = self.raw();
+        let next_seq = (r.ime_caret_meta.load(Ordering::Relaxed) >> 8).wrapping_add(1).max(1);
+        match rect {
+            Some((x, y, w, h)) => {
+                let x16 = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u64;
+                let y16 = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u64;
+                let w16 = w.clamp(0, u16::MAX as i32) as u16 as u64;
+                let h16 = h.clamp(0, u16::MAX as i32) as u16 as u64;
+                r.ime_caret_xywh
+                    .store(x16 | (y16 << 16) | (w16 << 32) | (h16 << 48), Ordering::Relaxed);
+                r.ime_caret_meta
+                    .store((next_seq << 8) | CARET_FLAG_VALID, Ordering::Release);
+            }
+            None => {
+                r.ime_caret_meta.store(next_seq << 8, Ordering::Release);
+            }
+        }
+        r.heartbeat_ns.store(Self::monotonic_ns(), Ordering::Release);
+        r.magic.store(MAGIC, Ordering::Release);
     }
 }
 
@@ -257,6 +317,19 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2));
         gate.record_hw_key();
         assert!(matches!(gate.snapshot().allow_auto_show(), GateVerdict::Suppress(_)));
+
+        // 6. IME caret rectangle atomic roundtrip (including negative x/y and clear)
+        assert_eq!(gate.snapshot().ime_caret, None);
+        gate.record_ime_caret(Some((412, 286, 2, 24)));
+        let c1 = gate.snapshot().ime_caret.expect("caret should be valid");
+        assert_eq!((c1.x, c1.y, c1.w, c1.h), (412, 286, 2, 24));
+        assert!(c1.seq >= 1);
+        gate.record_ime_caret(Some((-12, 540, 1, 20)));
+        let c2 = gate.snapshot().ime_caret.expect("negative caret x roundtrip");
+        assert_eq!((c2.x, c2.y, c2.w, c2.h), (-12, 540, 1, 20));
+        assert!(c2.seq > c1.seq);
+        gate.record_ime_caret(None);
+        assert_eq!(gate.snapshot().ime_caret, None);
 
         let _ = std::fs::remove_file(&tmp);
     }

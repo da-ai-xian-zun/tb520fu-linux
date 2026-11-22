@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT
+# Packages pinned via `apt-mark hold` on TB520FU daily system.
+# Checked by tools/system/check-drift.sh.
+#
+# 1. Self-built BlueZ 5.88 (LE Audio + Lenovo stylus fixes; prevents Debian trixie 5.82 downgrade)
+bluetooth
+bluez
+bluez-obexd
+libbluetooth3
+#
+# 2. PipeWire 1.6.9~bpo13+1 (ABI-coupled to /opt/libcamera-tb520fu/lib/spa-0.2/libcamera/libspa-libcamera.so)
+#    Unhold ONLY when rebuilding libspa-libcamera.so via camera-y700/libcamera-0.8/build.sh.
+gstreamer1.0-pipewire
+libpipewire-0.3-0t64
+libpipewire-0.3-dev
+libpipewire-0.3-modules
+libspa-0.2-bluetooth
+libspa-0.2-dev
+libspa-0.2-libcamera
+libspa-0.2-modules
+pipewire
+pipewire-alsa
+pipewire-audio
+pipewire-bin
+pipewire-pulse

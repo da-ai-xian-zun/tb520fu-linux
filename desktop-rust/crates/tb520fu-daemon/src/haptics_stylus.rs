@@ -277,20 +277,47 @@ fn find_stylus_evdev_nodes() -> Vec<PathBuf> {
     out
 }
 
-/// Watch Lenovo Tab Pen Plus (`BLE` + `Goodix` digitizer) for `BTN_TOOL_PEN` hover (`144Hz ↔ 120Hz`)
+/// Watch Lenovo Tab Pen Plus (`BLE` + `Goodix` digitizer) for `BTN_TOOL_PEN` hover (`120 Hz` pin)
 /// and hardware barrel/tail keycodes (`601` Screenshot+Annotate, `612` Quick Note, `613` Action, `331`/`332`).
-pub fn spawn_stylus_evdev_thread(shutdown: Arc<AtomicBool>, st: Arc<StylusInputState>) {
+/// Uses `inotify` on `/dev/input` + blocking `poll(-1)` with `shutdown_efd` so idle wakeups are 0 Hz
+/// and evdev file descriptors are never closed/reopened periodically.
+pub fn spawn_stylus_evdev_thread(
+    shutdown: Arc<AtomicBool>,
+    shutdown_efd: i32,
+    st: Arc<StylusInputState>,
+) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("tb520fu-stylus-evdev".into())
         .spawn(move || {
-            let mut fds: Vec<OwnedFd> = Vec::new();
-            let mut last_scan = std::time::Instant::now() - Duration::from_secs(10);
+            use std::collections::HashMap;
+            use std::os::fd::AsRawFd;
+
+            let inotify_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            if inotify_fd >= 0 {
+                if let Ok(cdir) = CString::new("/dev/input") {
+                    unsafe {
+                        libc::inotify_add_watch(
+                            inotify_fd,
+                            cdir.as_ptr(),
+                            libc::IN_CREATE | libc::IN_DELETE | libc::IN_ATTRIB,
+                        );
+                    }
+                }
+            }
+
+            let mut open_fds: HashMap<PathBuf, OwnedFd> = HashMap::new();
+            let mut need_scan = true;
+            let mut inotify_buf = [0u8; 1024];
 
             while !shutdown.load(Ordering::Relaxed) {
-                if fds.is_empty() || last_scan.elapsed() >= Duration::from_secs(6) {
-                    last_scan = std::time::Instant::now();
-                    fds.clear();
-                    for node in find_stylus_evdev_nodes() {
+                if need_scan {
+                    need_scan = false;
+                    let wanted = find_stylus_evdev_nodes();
+                    open_fds.retain(|p, _| wanted.contains(p));
+                    for node in wanted {
+                        if open_fds.contains_key(&node) {
+                            continue;
+                        }
                         if let Ok(cpath) = CString::new(node.as_os_str().as_bytes()) {
                             let raw = unsafe {
                                 libc::open(
@@ -299,74 +326,127 @@ pub fn spawn_stylus_evdev_thread(shutdown: Arc<AtomicBool>, st: Arc<StylusInputS
                                 )
                             };
                             if raw >= 0 {
-                                fds.push(unsafe { OwnedFd::from_raw_fd(raw) });
+                                open_fds.insert(node, unsafe { OwnedFd::from_raw_fd(raw) });
                             }
                         }
                     }
-                    if fds.is_empty() {
-                        std::thread::sleep(Duration::from_secs(2));
-                        continue;
-                    }
                 }
 
-                use std::os::fd::AsRawFd;
-                let mut pfds: Vec<libc::pollfd> = fds
-                    .iter()
-                    .map(|f| libc::pollfd {
+                let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(open_fds.len() + 2);
+                if shutdown_efd >= 0 {
+                    pfds.push(libc::pollfd {
+                        fd: shutdown_efd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                }
+                if inotify_fd >= 0 {
+                    pfds.push(libc::pollfd {
+                        fd: inotify_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                }
+                let ev_start = pfds.len();
+                for f in open_fds.values() {
+                    pfds.push(libc::pollfd {
                         fd: f.as_raw_fd(),
                         events: libc::POLLIN,
                         revents: 0,
-                    })
-                    .collect();
+                    });
+                }
 
-                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 500) };
+                // Pure blocking poll (-1) when inotify + shutdown_efd are armed -> 0.0 Hz idle wakeups!
+                let timeout_ms = if inotify_fd >= 0 && shutdown_efd >= 0 {
+                    -1
+                } else {
+                    2000
+                };
+                let rc = unsafe {
+                    libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms)
+                };
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
                 if rc <= 0 {
                     continue;
                 }
 
-                let mut any_hup = false;
+                if inotify_fd >= 0 {
+                    let in_idx = if shutdown_efd >= 0 { 1 } else { 0 };
+                    if (pfds[in_idx].revents & libc::POLLIN) != 0 {
+                        loop {
+                            let n = unsafe {
+                                libc::read(
+                                    inotify_fd,
+                                    inotify_buf.as_mut_ptr() as *mut libc::c_void,
+                                    inotify_buf.len(),
+                                )
+                            };
+                            if n <= 0 {
+                                break;
+                            }
+                        }
+                        // Give udev/sysfs a moment to settle device name attributes
+                        std::thread::sleep(Duration::from_millis(120));
+                        need_scan = true;
+                    }
+                }
+
+                let mut dead_raw = Vec::new();
                 let ev_sz = std::mem::size_of::<RawInputEvent>();
-                for pfd in &pfds {
+                for pfd in &pfds[ev_start..] {
                     if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-                        any_hup = true;
+                        dead_raw.push(pfd.fd);
                         continue;
                     }
                     if (pfd.revents & libc::POLLIN) == 0 {
                         continue;
                     }
                     let mut buf = [RawInputEvent::default(); 16];
-                    let n = unsafe {
-                        libc::read(
-                            pfd.fd,
-                            buf.as_mut_ptr() as *mut libc::c_void,
-                            buf.len() * ev_sz,
-                        )
-                    };
-                    if n <= 0 {
-                        continue;
-                    }
-                    let count = (n as usize) / ev_sz;
-                    for ev in &buf[..count] {
-                        if ev.type_ == EV_KEY {
-                            match ev.code {
-                                BTN_TOOL_PEN => {
-                                    st.hover.store(ev.value != 0, Ordering::Relaxed);
+                    loop {
+                        let n = unsafe {
+                            libc::read(
+                                pfd.fd,
+                                buf.as_mut_ptr() as *mut libc::c_void,
+                                buf.len() * ev_sz,
+                            )
+                        };
+                        if n <= 0 {
+                            break;
+                        }
+                        let count = (n as usize) / ev_sz;
+                        for ev in &buf[..count] {
+                            if ev.type_ == EV_KEY {
+                                match ev.code {
+                                    BTN_TOOL_PEN => {
+                                        st.hover.store(ev.value != 0, Ordering::Relaxed);
+                                    }
+                                    601 | 612 | 613 | BTN_STYLUS | BTN_STYLUS2
+                                        if ev.value == 1 =>
+                                    {
+                                        st.action_code.store(ev.code as u32, Ordering::Relaxed);
+                                        st.action_seq.fetch_add(1, Ordering::Release);
+                                    }
+                                    _ => {}
                                 }
-                                601 | 612 | 613 | BTN_STYLUS | BTN_STYLUS2 if ev.value == 1 => {
-                                    st.action_code.store(ev.code as u32, Ordering::Relaxed);
-                                    st.action_seq.fetch_add(1, Ordering::Release);
-                                }
-                                _ => {}
                             }
                         }
                     }
                 }
-                if any_hup {
-                    fds.clear();
+                if !dead_raw.is_empty() {
+                    open_fds.retain(|_, f| !dead_raw.contains(&f.as_raw_fd()));
+                    need_scan = true;
+                }
+            }
+
+            if inotify_fd >= 0 {
+                unsafe {
+                    libc::close(inotify_fd);
                 }
             }
         })
-        .ok();
+        .ok()
 }
 
 #[cfg(test)]

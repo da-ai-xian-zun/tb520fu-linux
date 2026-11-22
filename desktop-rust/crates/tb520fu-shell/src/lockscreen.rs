@@ -18,7 +18,7 @@ use tb520fu_ui::widgets::BitmapIcon;
 use crate::curtain::notif_app_style;
 use crate::niri_ipc::{power_off_monitors, power_on_monitors, set_output_power};
 use crate::notifications::NotifItem;
-use crate::pam_greetd::{current_username, greetd_login, verify_pam_password};
+use crate::pam_greetd::{current_username, greetd_login, verify_pam_password, zeroize_bytes};
 use crate::sys_state::{media_cmd, SysSnapshot};
 
 const STANDBY_IDLE_SECS: u64 = 45;
@@ -91,7 +91,7 @@ impl SlideDeck {
         }
     }
 
-    fn scan_if_needed(&mut self, username: &str) {
+    fn scan_if_needed(&mut self, username: &str, is_greeter: bool) {
         if self
             .last_scan
             .is_some_and(|t| t.elapsed() < Duration::from_secs(45))
@@ -101,14 +101,17 @@ impl SlideDeck {
         self.last_scan = Some(Instant::now());
 
         let mut candidate_dirs = Vec::new();
-        if let Ok(h) = std::env::var("HOME") {
-            let hp = PathBuf::from(&h);
-            candidate_dirs.push(hp.join("Pictures/Standby"));
-            candidate_dirs.push(hp.join("Pictures"));
+        // Pre-login greeter (`_greetd`) MUST NEVER read private user `$HOME` or `/home/<user>/Pictures`.
+        if !is_greeter {
+            if let Ok(h) = std::env::var("HOME") {
+                let hp = PathBuf::from(&h);
+                candidate_dirs.push(hp.join("Pictures/Standby"));
+                candidate_dirs.push(hp.join("Pictures"));
+            }
+            let user_home = PathBuf::from(format!("/home/{username}"));
+            candidate_dirs.push(user_home.join("Pictures/Standby"));
+            candidate_dirs.push(user_home.join("Pictures"));
         }
-        let user_home = PathBuf::from(format!("/home/{username}"));
-        candidate_dirs.push(user_home.join("Pictures/Standby"));
-        candidate_dirs.push(user_home.join("Pictures"));
         candidate_dirs.push(PathBuf::from("/usr/share/tb520fu/standby"));
 
         let mut found: Vec<PathBuf> = Vec::new();
@@ -270,9 +273,6 @@ pub struct Lockscreen {
     pub standby_page: usize,
     pub page_spring: Spring1D,
 
-    pub osk: OskState,
-    pub osk_ren: OskRenderer,
-    osk_sub_canvas: Canvas,
     osk_active_slot: Option<i32>,
 
     gesture: Option<LockGesture>,
@@ -294,9 +294,13 @@ pub struct Lockscreen {
 
 #[inline]
 fn read_panel_dpms_on() -> bool {
-    fs::read_to_string("/sys/class/drm/card1-DSI-1/dpms")
-        .map(|s| s.trim() == "On")
-        .unwrap_or(true)
+    tb520fu_sys::daemon::read_dsi_panel_dpms_on().unwrap_or(true)
+}
+
+#[inline]
+fn zeroize_string(s: &mut String) {
+    unsafe { zeroize_bytes(s.as_bytes_mut()) };
+    s.clear();
 }
 
 impl Default for Lockscreen {
@@ -328,10 +332,6 @@ impl Lockscreen {
     }
 
     fn with_mode(mode: AuthMode, wakeup_fd: Option<i32>) -> Self {
-        let is_greeter = matches!(mode, AuthMode::Greeter { .. });
-        let mut osk = OskState::new(1472, 920);
-        osk.configure_password_mode(if is_greeter { "登录" } else { "解锁" });
-
         let mut auth_reveal = Spring1D::normalized(0.0, 24.0, 0.96);
         auth_reveal.snap(0.0);
         let mut error_shake = Spring1D::with_params(0.0, 44.0, 0.34);
@@ -358,9 +358,6 @@ impl Lockscreen {
             standby_reveal,
             standby_page: 0,
             page_spring,
-            osk,
-            osk_ren: OskRenderer::new(),
-            osk_sub_canvas: Canvas::new(2944, 720, 2.0),
             osk_active_slot: None,
             gesture: None,
             scroll_auth_active: false,
@@ -405,7 +402,7 @@ impl Lockscreen {
         self.last_activity = Instant::now();
     }
 
-    pub fn open_auth_stage(&mut self, with_touch_osk: bool) {
+    pub fn open_auth_stage(&mut self, osk: &mut OskState, with_touch_osk: bool) {
         crate::sys_state::request_gpu_boost(550);
         self.wake_monitors_if_blanked();
         self.last_activity = Instant::now();
@@ -414,20 +411,20 @@ impl Lockscreen {
         self.auth_reveal.set_target(1.0);
         self.touch_osk_open = with_touch_osk;
         let enter_lbl = if self.is_greeter() { "登录" } else { "解锁" };
-        self.osk.configure_password_mode(enter_lbl);
+        osk.configure_password_mode(enter_lbl);
         if with_touch_osk {
-            self.osk.show(true);
+            osk.show(true);
         } else {
-            self.osk.hide(false);
+            osk.hide(false);
         }
     }
 
-    pub fn close_auth_stage(&mut self) {
+    pub fn close_auth_stage(&mut self, osk: &mut OskState) {
         crate::sys_state::request_gpu_boost(450);
         self.last_activity = Instant::now();
         self.auth_reveal.set_target(0.0);
         self.touch_osk_open = false;
-        self.osk.hide(false);
+        osk.hide(false);
         self.error_msg = None;
     }
 
@@ -437,9 +434,9 @@ impl Lockscreen {
         self.page_spring.set_target(p as f32);
     }
 
-    pub fn enter_lock(&mut self, immediate_standby: bool) {
+    pub fn enter_lock(&mut self, osk: &mut OskState, immediate_standby: bool) {
         self.locked = true;
-        self.pw_buf.clear();
+        zeroize_string(&mut self.pw_buf);
         self.show_pw = false;
         self.verifying = false;
         self.auth_rx = None;
@@ -448,8 +445,10 @@ impl Lockscreen {
         self.dpms_blanked_by_idle = false;
         self.prev_panel_on = read_panel_dpms_on();
         self.touch_osk_open = false;
-        self.osk.hide(false);
-        self.osk.slide_y.snap(self.osk.metrics.kb_h + 40.0);
+        let enter_lbl = if self.is_greeter() { "登录" } else { "解锁" };
+        osk.configure_password_mode(enter_lbl);
+        osk.hide(false);
+        osk.slide_y.snap(osk.metrics.kb_h + 40.0);
         self.auth_reveal.snap(0.0);
         self.error_shake.snap(0.0);
         self.scroll_auth_active = false;
@@ -458,7 +457,9 @@ impl Lockscreen {
         self.scroll_vy = 0.0;
         self.scroll_last_at = None;
         if immediate_standby {
-            self.deck.scan_if_needed(&self.username().to_string());
+            let is_greeter = self.is_greeter();
+            let user = self.username().to_string();
+            self.deck.scan_if_needed(&user, is_greeter);
             self.phase = LockPhase::StandbyCompanion;
             self.standby_reveal.snap(1.0);
             self.deck.last_switch = Instant::now();
@@ -478,36 +479,37 @@ impl Lockscreen {
         }
     }
 
-    pub fn switch_to_standby(&mut self) {
+    pub fn switch_to_standby(&mut self, osk: &mut OskState) {
         crate::sys_state::request_gpu_boost(550);
+        let is_greeter = self.is_greeter();
         let user = self.username().to_string();
-        self.deck.scan_if_needed(&user);
+        self.deck.scan_if_needed(&user, is_greeter);
         self.phase = LockPhase::StandbyCompanion;
         self.standby_reveal.set_target(1.0);
         self.auth_reveal.set_target(0.0);
         self.touch_osk_open = false;
-        self.osk.hide(false);
+        osk.hide(false);
         self.deck.last_switch = Instant::now();
         self.dpms_blanked_by_idle = false;
         set_output_power("DSI-1", true);
     }
 
-    pub fn is_animating(&self) -> bool {
+    pub fn is_animating(&self, osk: &OskState) -> bool {
         self.standby_reveal.is_animating()
             || self.auth_reveal.is_animating()
             || self.error_shake.is_animating()
             || self.page_spring.is_animating()
             || self.deck.fade.is_animating()
-            || self.osk.is_animating()
+            || osk.is_animating()
             || self.scroll_auth_active
             || self.scroll_standby_active
     }
 
-    fn drain_osk_outbox(&mut self) -> bool {
-        if self.osk.outbox.is_empty() {
+    fn drain_osk_outbox(&mut self, osk: &mut OskState) -> bool {
+        if osk.outbox.is_empty() {
             return false;
         }
-        let actions: Vec<OutgoingAction> = self.osk.outbox.drain(..).collect();
+        let actions: Vec<OutgoingAction> = osk.outbox.drain(..).collect();
         let mut changed = false;
         for act in actions {
             match act {
@@ -530,7 +532,7 @@ impl Lockscreen {
                 }
                 OutgoingAction::DirectClearAll => {
                     if !self.verifying && !self.pw_buf.is_empty() {
-                        self.pw_buf.clear();
+                        zeroize_string(&mut self.pw_buf);
                         self.error_msg = None;
                         changed = true;
                     }
@@ -544,7 +546,7 @@ impl Lockscreen {
                 _ => {}
             }
         }
-        if !self.osk.shown && self.touch_osk_open {
+        if !osk.shown && self.touch_osk_open {
             self.touch_osk_open = false;
             changed = true;
         }
@@ -552,7 +554,13 @@ impl Lockscreen {
     }
 
     /// Periodic tick: returns `(needs_redraw, auth_succeeded)`.
-    pub fn tick(&mut self, dt: f32, sys: &SysSnapshot, standby_pref: bool) -> (bool, bool) {
+    pub fn tick(
+        &mut self,
+        osk: &mut OskState,
+        dt: f32,
+        sys: &SysSnapshot,
+        standby_pref: bool,
+    ) -> (bool, bool) {
         if !self.locked {
             return (false, false);
         }
@@ -565,13 +573,13 @@ impl Lockscreen {
                 self.auth_rx = None;
                 match res {
                     Ok(()) => {
-                        self.pw_buf.clear();
+                        zeroize_string(&mut self.pw_buf);
                         self.error_msg = None;
-                        self.osk.hide(false);
+                        osk.hide(false);
                         return (true, true);
                     }
                     Err(_msg) => {
-                        self.pw_buf.clear();
+                        zeroize_string(&mut self.pw_buf);
                         self.error_msg = Some((
                             "密码不正确，请重试".into(),
                             Instant::now() + Duration::from_millis(2400),
@@ -602,7 +610,7 @@ impl Lockscreen {
             && self
                 .scroll_last_at
                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(160))
-            && self.on_scroll_stop()
+            && self.on_scroll_stop(osk)
         {
             redraw = true;
         }
@@ -623,11 +631,11 @@ impl Lockscreen {
         if self.deck.fade.step(dt) {
             redraw = true;
         }
-        let (osk_rd, _) = self.osk.tick(dt);
+        let (osk_rd, _) = osk.tick(dt);
         if osk_rd {
             redraw = true;
         }
-        if self.drain_osk_outbox() {
+        if self.drain_osk_outbox(osk) {
             redraw = true;
         }
 
@@ -649,7 +657,7 @@ impl Lockscreen {
                 if !self.verifying && self.gesture.is_none() {
                     if plugged && standby_pref {
                         if self.last_activity.elapsed() >= Duration::from_secs(STANDBY_IDLE_SECS) {
-                            self.switch_to_standby();
+                            self.switch_to_standby(osk);
                             redraw = true;
                         }
                     } else if !plugged && !self.is_greeter() && panel_on && !self.dpms_blanked_by_idle {
@@ -667,8 +675,9 @@ impl Lockscreen {
                     self.wake_to_prompt();
                     redraw = true;
                 } else {
+                    let is_greeter = self.is_greeter();
                     let user = self.username().to_string();
-                    self.deck.scan_if_needed(&user);
+                    self.deck.scan_if_needed(&user, is_greeter);
                     if self.deck.last_switch.elapsed() >= Duration::from_secs(SLIDE_INTERVAL_SECS) {
                         self.deck.advance();
                         redraw = true;
@@ -684,7 +693,7 @@ impl Lockscreen {
         if self.verifying || self.pw_buf.is_empty() {
             return;
         }
-        let pw = self.pw_buf.clone();
+        let mut pw = self.pw_buf.clone();
         let mode = self.mode.clone();
         let wakeup_fd = self.wakeup_fd;
         let (tx, rx) = mpsc::channel();
@@ -702,6 +711,7 @@ impl Lockscreen {
                         session_cmd,
                     } => greetd_login(&username, &pw, &session_cmd),
                 };
+                zeroize_string(&mut pw);
                 let _ = tx.send(res);
                 if let Some(fd) = wakeup_fd {
                     let one: u64 = 1;
@@ -713,6 +723,7 @@ impl Lockscreen {
             .ok();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         canvas: &mut Canvas,
@@ -721,6 +732,9 @@ impl Lockscreen {
         _pal: &Palette,
         sys: &SysSnapshot,
         notifs: &[NotifItem],
+        osk: &mut OskState,
+        osk_ren: &mut OskRenderer,
+        osk_sub_canvas: &mut Canvas,
     ) {
         self.hits.clear();
         let sw = canvas.logical_width();
@@ -729,18 +743,30 @@ impl Lockscreen {
         let sh_u = (sh.round() as u32).max(240);
         if self.last_screen_size != (sw_u, sh_u) {
             self.last_screen_size = (sw_u, sh_u);
-            self.osk.set_screen_size(sw_u, sh_u);
+            osk.set_screen_size(sw_u, sh_u);
         }
 
         let sr = self.standby_reveal.pos.clamp(0.0, 1.0);
         if sr < 0.995 {
-            self.render_lock_scene(canvas, icons, text, sys, notifs, sw, sh);
+            self.render_lock_scene(
+                canvas,
+                icons,
+                text,
+                sys,
+                notifs,
+                sw,
+                sh,
+                osk,
+                osk_ren,
+                osk_sub_canvas,
+            );
         }
         if sr > 0.005 {
             self.render_standby_scene(canvas, icons, text, sys, sw, sh, sr);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_lock_scene(
         &mut self,
         canvas: &mut Canvas,
@@ -750,6 +776,9 @@ impl Lockscreen {
         notifs: &[NotifItem],
         sw: f32,
         sh: f32,
+        osk: &mut OskState,
+        osk_ren: &mut OskRenderer,
+        osk_sub_canvas: &mut Canvas,
     ) {
         let lock_pal =
             Palette::for_skin_and_accent(Skin::GlassDark, crate::sys_state::current_accent());
@@ -939,9 +968,9 @@ impl Lockscreen {
         }
 
         // Compute visible embedded OSK height so Stage 2 password UI centers cleanly above OSK!
-        let osk_vis_h = if self.osk.shown || self.osk.slide_y.is_animating() {
-            let (_, oy) = crate::inline_osk_origin(&self.osk, sw, sh);
-            let actual_top = oy + self.osk.metrics.fpad + self.osk.current_slide_offset();
+        let osk_vis_h = if osk.shown || osk.slide_y.is_animating() {
+            let (_, oy) = crate::inline_osk_origin(osk, sw, sh);
+            let actual_top = oy + osk.metrics.fpad + osk.current_slide_offset();
             (sh - actual_top).clamp(0.0, sh * 0.58)
         } else {
             0.0
@@ -1438,18 +1467,18 @@ impl Lockscreen {
         }
 
         // 7. Composite Embedded `tb520fu-osk` smoothly at bottom when visible!
-        if self.osk.shown || self.osk.slide_y.is_animating() {
-            let (ox, oy) = crate::inline_osk_origin(&self.osk, sw, sh);
-            let pw_osk = ((self.osk.metrics.surf_w as f32) * canvas.scale)
+        if osk.shown || osk.slide_y.is_animating() {
+            let (ox, oy) = crate::inline_osk_origin(osk, sw, sh);
+            let pw_osk = ((osk.metrics.surf_w as f32) * canvas.scale)
                 .round()
                 .max(1.0) as u32;
-            let ph_osk = ((self.osk.metrics.surf_h as f32) * canvas.scale)
+            let ph_osk = ((osk.metrics.surf_h as f32) * canvas.scale)
                 .round()
                 .max(1.0) as u32;
-            self.osk_sub_canvas.resize(pw_osk, ph_osk, canvas.scale);
-            self.osk_sub_canvas.set_screen_context(ox, oy, sw, sh);
-            self.osk_ren.render(&mut self.osk, &mut self.osk_sub_canvas);
-            crate::composite_subcanvas(canvas, &self.osk_sub_canvas, ox, oy);
+            osk_sub_canvas.resize(pw_osk, ph_osk, canvas.scale);
+            osk_sub_canvas.set_screen_context(ox, oy, sw, sh);
+            osk_ren.render(osk, osk_sub_canvas);
+            crate::composite_subcanvas(canvas, osk_sub_canvas, ox, oy);
         }
     }
 
@@ -1975,20 +2004,20 @@ impl Lockscreen {
         );
     }
 
-    pub fn on_touch_down(&mut self, slot: i32, x: f32, y: f32) -> bool {
+    pub fn on_touch_down(&mut self, osk: &mut OskState, slot: i32, x: f32, y: f32) -> bool {
         self.wake_monitors_if_blanked();
         self.last_activity = Instant::now();
 
         let in_standby = self.phase == LockPhase::StandbyCompanion;
-        if !in_standby && self.osk.shown && self.auth_reveal.pos > 0.55 {
+        if !in_standby && osk.shown && self.auth_reveal.pos > 0.55 {
             let (sw, sh) = (
                 self.last_screen_size.0 as f32,
                 self.last_screen_size.1 as f32,
             );
-            let (ox, oy) = crate::inline_osk_origin(&self.osk, sw, sh);
-            if self.osk.on_touch_down(slot, x - ox, y - oy) {
+            let (ox, oy) = crate::inline_osk_origin(osk, sw, sh);
+            if osk.on_touch_down(slot, x - ox, y - oy) {
                 self.osk_active_slot = Some(slot);
-                let _ = self.drain_osk_outbox();
+                let _ = self.drain_osk_outbox(osk);
                 return true;
             }
         }
@@ -2016,16 +2045,16 @@ impl Lockscreen {
         true
     }
 
-    pub fn on_touch_motion(&mut self, slot: i32, x: f32, y: f32) -> bool {
+    pub fn on_touch_motion(&mut self, osk: &mut OskState, slot: i32, x: f32, y: f32) -> bool {
         self.last_activity = Instant::now();
         if self.osk_active_slot == Some(slot) {
             let (sw, sh) = (
                 self.last_screen_size.0 as f32,
                 self.last_screen_size.1 as f32,
             );
-            let (ox, oy) = crate::inline_osk_origin(&self.osk, sw, sh);
-            let rd = self.osk.on_touch_motion(slot, x - ox, y - oy);
-            let out = self.drain_osk_outbox();
+            let (ox, oy) = crate::inline_osk_origin(osk, sw, sh);
+            let rd = osk.on_touch_motion(slot, x - ox, y - oy);
+            let out = self.drain_osk_outbox(osk);
             return rd || out;
         }
 
@@ -2071,12 +2100,12 @@ impl Lockscreen {
     }
 
     /// Returns `needs_redraw`. Actual unlock happens asynchronously via `tick()` once PAM/greetd succeeds!
-    pub fn on_touch_up(&mut self, slot: i32, x: f32, y: f32) -> bool {
+    pub fn on_touch_up(&mut self, osk: &mut OskState, slot: i32, x: f32, y: f32) -> bool {
         self.last_activity = Instant::now();
         if self.osk_active_slot == Some(slot) {
             self.osk_active_slot = None;
-            let rd = self.osk.on_touch_up(slot);
-            let out = self.drain_osk_outbox();
+            let rd = osk.on_touch_up(slot);
+            let out = self.drain_osk_outbox(osk);
             return rd || out || true;
         }
 
@@ -2101,10 +2130,10 @@ impl Lockscreen {
             self.set_standby_page(self.standby_page);
             if slot == -1 {
                 // Touchpad / pointer click on Standby goes directly to Stage 2 Password Entry!
-                self.open_auth_stage(false);
+                self.open_auth_stage(osk, false);
             } else if dy < -48.0 {
                 // Direct upward swipe from Standby goes straight to Stage 2 Password!
-                self.open_auth_stage(true);
+                self.open_auth_stage(osk, true);
             } else {
                 self.wake_to_prompt();
             }
@@ -2120,9 +2149,9 @@ impl Lockscreen {
                 self.auth_reveal.pos >= 0.42
             };
             if open {
-                self.open_auth_stage(slot != -1);
+                self.open_auth_stage(osk, slot != -1);
             } else {
-                self.close_auth_stage();
+                self.close_auth_stage(osk);
             }
             return true;
         }
@@ -2138,7 +2167,7 @@ impl Lockscreen {
                 }
             }
             if let Some(act) = chosen {
-                self.apply_hit(act, slot == -1);
+                self.apply_hit(osk, act, slot == -1);
                 return true;
             }
             // Touchpad / pointer click anywhere on Stage 1 Glance immediately opens Stage 2
@@ -2146,11 +2175,11 @@ impl Lockscreen {
             // bottom half also opens Stage 2 for effortless login.
             if self.auth_reveal.pos < 0.25 {
                 if slot == -1 {
-                    self.open_auth_stage(false);
+                    self.open_auth_stage(osk, false);
                     return true;
                 }
                 if self.is_greeter() && y > self.last_screen_size.1 as f32 * 0.45 {
-                    self.open_auth_stage(true);
+                    self.open_auth_stage(osk, true);
                     return true;
                 }
             }
@@ -2164,15 +2193,15 @@ impl Lockscreen {
     }
 
     /// Touchpad 2-finger tap or bottom-right physical click (`BTN_RIGHT` / `BTN_MIDDLE`).
-    pub fn on_secondary_click(&mut self) -> bool {
+    pub fn on_secondary_click(&mut self, osk: &mut OskState) -> bool {
         self.wake_monitors_if_blanked();
         self.last_activity = Instant::now();
         if self.phase == LockPhase::StandbyCompanion || self.auth_reveal.target < 0.5 {
-            self.open_auth_stage(false);
+            self.open_auth_stage(osk, false);
             return true;
         }
         if !self.verifying && self.pw_buf.is_empty() {
-            self.close_auth_stage();
+            self.close_auth_stage(osk);
             return true;
         }
         false
@@ -2235,7 +2264,7 @@ impl Lockscreen {
         false
     }
 
-    pub fn on_scroll_stop(&mut self) -> bool {
+    pub fn on_scroll_stop(&mut self, osk: &mut OskState) -> bool {
         if self.scroll_standby_active {
             self.scroll_standby_active = false;
             self.scroll_last_at = None;
@@ -2265,19 +2294,19 @@ impl Lockscreen {
                 self.auth_reveal.pos >= 0.32
             };
             if open {
-                self.open_auth_stage(false);
+                self.open_auth_stage(osk, false);
             } else {
-                self.close_auth_stage();
+                self.close_auth_stage(osk);
             }
             return true;
         }
         false
     }
 
-    pub fn on_touch_cancel(&mut self) {
+    pub fn on_touch_cancel(&mut self, osk: &mut OskState) {
         if let Some(slot) = self.osk_active_slot.take() {
-            let _ = self.osk.on_touch_up(slot);
-            let _ = self.drain_osk_outbox();
+            let _ = osk.on_touch_up(slot);
+            let _ = self.drain_osk_outbox(osk);
         }
         self.pressed_hit = None;
         if let Some(g) = self.gesture.take() {
@@ -2285,15 +2314,15 @@ impl Lockscreen {
                 self.set_standby_page(self.standby_page);
             } else if g.swiping_auth {
                 if self.auth_reveal.pos >= 0.5 {
-                    self.open_auth_stage(true);
+                    self.open_auth_stage(osk, true);
                 } else {
-                    self.close_auth_stage();
+                    self.close_auth_stage(osk);
                 }
             }
         }
     }
 
-    fn apply_hit(&mut self, hit: LockHit, is_pointer: bool) {
+    fn apply_hit(&mut self, osk: &mut OskState, hit: LockHit, is_pointer: bool) {
         match hit {
             LockHit::OpenAuth => {
                 let want_osk = if is_pointer {
@@ -2301,11 +2330,11 @@ impl Lockscreen {
                 } else {
                     true
                 };
-                self.open_auth_stage(want_osk);
+                self.open_auth_stage(osk, want_osk);
             }
             LockHit::DismissAuth => {
                 if !self.verifying {
-                    self.close_auth_stage();
+                    self.close_auth_stage(osk);
                 }
             }
             LockHit::Submit => {
@@ -2317,13 +2346,13 @@ impl Lockscreen {
             LockHit::ToggleTouchOsk => {
                 if self.touch_osk_open {
                     self.touch_osk_open = false;
-                    self.osk.hide(false);
+                    osk.hide(false);
                 } else {
-                    self.open_auth_stage(true);
+                    self.open_auth_stage(osk, true);
                 }
             }
             LockHit::EnterStandby => {
-                self.switch_to_standby();
+                self.switch_to_standby(osk);
             }
             LockHit::MediaCmd(cmd) => {
                 media_cmd(cmd);
@@ -2334,7 +2363,12 @@ impl Lockscreen {
     /// Physical / Pogo keyboard handler (`pressed = true` or `false` for Shift tracking!).
     /// Pressing ANY key while blanked, in Standby Companion, or in Stage 1 Glance wakes cleanly
     /// into Stage 2 Password Entry WITHOUT inserting the wakeup keystroke into `pw_buf`!
-    pub fn on_evdev_key_event(&mut self, evdev_code: u32, pressed: bool) -> bool {
+    pub fn on_evdev_key_event(
+        &mut self,
+        osk: &mut OskState,
+        evdev_code: u32,
+        pressed: bool,
+    ) -> bool {
         match evdev_code {
             42 => {
                 self.phys_shift_l = pressed;
@@ -2360,7 +2394,7 @@ impl Lockscreen {
         if evdev_code == 58 {
             self.kbd_caps = !self.kbd_caps;
             if was_blanked || was_standby || was_glance {
-                self.open_auth_stage(false);
+                self.open_auth_stage(osk, false);
             }
             return true;
         }
@@ -2373,7 +2407,7 @@ impl Lockscreen {
                 }
                 return was_blanked;
             }
-            self.open_auth_stage(false);
+            self.open_auth_stage(osk, false);
             return true;
         }
 
@@ -2388,10 +2422,10 @@ impl Lockscreen {
             // Escape clears password buffer first; if already empty, collapses Stage 2 back to Stage 1 Glance!
             if !self.verifying {
                 if !self.pw_buf.is_empty() {
-                    self.pw_buf.clear();
+                    zeroize_string(&mut self.pw_buf);
                     self.error_msg = None;
                 } else if self.auth_reveal.target > 0.0 {
-                    self.close_auth_stage();
+                    self.close_auth_stage(osk);
                 }
             }
             return true;
@@ -2407,7 +2441,7 @@ impl Lockscreen {
         if let Some(ch) = evdev_to_ascii(evdev_code, shift, self.kbd_caps) {
             if self.touch_osk_open {
                 self.touch_osk_open = false;
-                self.osk.hide(false);
+                osk.hide(false);
             }
             if !self.verifying && self.pw_buf.len() < 128 {
                 self.error_msg = None;
@@ -2420,7 +2454,7 @@ impl Lockscreen {
     }
 }
 
-fn evdev_to_ascii(code: u32, shift: bool, caps: bool) -> Option<char> {
+pub(crate) fn evdev_to_ascii(code: u32, shift: bool, caps: bool) -> Option<char> {
     let alpha = shift ^ caps;
     let c = match code {
         2 => if shift { '!' } else { '1' },
@@ -2517,27 +2551,28 @@ mod tests {
     #[test]
     fn physical_key_wakes_into_stage2_without_polluting_password_then_types() {
         let mut ls = Lockscreen::new_session_lock(None);
-        ls.enter_lock(true); // Start in Standby Companion
+        let mut osk = OskState::new(1472, 920);
+        ls.enter_lock(&mut osk, true); // Start in Standby Companion
         assert_eq!(ls.phase, LockPhase::StandbyCompanion);
         assert_eq!(ls.auth_reveal.target, 0.0);
 
         // First key ('a', `evdev_code = 30`) wakes from Standby into Stage 2 WITHOUT appending 'a'!
-        assert!(ls.on_evdev_key_event(30, true));
+        assert!(ls.on_evdev_key_event(&mut osk, 30, true));
         assert_eq!(ls.phase, LockPhase::AuthPrompt);
         assert_eq!(ls.auth_reveal.target, 1.0);
         assert!(!ls.touch_osk_open);
-        assert!(!ls.osk.shown);
+        assert!(!osk.shown);
         assert_eq!(ls.pw_buf, "");
 
         // Subsequent key ('b', `evdev_code = 48`) now appends to password buffer!
-        assert!(ls.on_evdev_key_event(48, true));
+        assert!(ls.on_evdev_key_event(&mut osk, 48, true));
         assert_eq!(ls.pw_buf, "b");
 
         // Collapse back to Stage 1 Glance and verify wakeup key from Glance ALSO does not append!
         ls.pw_buf.clear();
-        ls.close_auth_stage();
+        ls.close_auth_stage(&mut osk);
         assert_eq!(ls.auth_reveal.target, 0.0);
-        assert!(ls.on_evdev_key_event(30, true));
+        assert!(ls.on_evdev_key_event(&mut osk, 30, true));
         assert_eq!(ls.auth_reveal.target, 1.0);
         assert_eq!(ls.pw_buf, "");
     }
@@ -2545,28 +2580,41 @@ mod tests {
     #[test]
     fn touchpad_click_and_scroll_trigger_stage2_unlock_cleanly() {
         let mut ls = Lockscreen::new_session_lock(None);
-        ls.enter_lock(true);
+        let mut osk = OskState::new(1472, 920);
+        ls.enter_lock(&mut osk, true);
 
         // 1. Touchpad click (`slot = -1`) on Standby opens Stage 2 directly without touch OSK
-        assert!(ls.on_touch_down(-1, 600.0, 400.0));
-        assert!(ls.on_touch_up(-1, 600.0, 400.0));
+        assert!(ls.on_touch_down(&mut osk, -1, 600.0, 400.0));
+        assert!(ls.on_touch_up(&mut osk, -1, 600.0, 400.0));
         assert_eq!(ls.phase, LockPhase::AuthPrompt);
         assert_eq!(ls.auth_reveal.target, 1.0);
         assert!(!ls.touch_osk_open);
 
         // 2. Collapse to Stage 1 Glance; touchpad click anywhere on Glance opens Stage 2
-        ls.close_auth_stage();
+        ls.close_auth_stage(&mut osk);
         ls.auth_reveal.snap(0.0);
-        assert!(ls.on_touch_down(-1, 300.0, 300.0));
-        assert!(ls.on_touch_up(-1, 300.0, 300.0));
+        assert!(ls.on_touch_down(&mut osk, -1, 300.0, 300.0));
+        assert!(ls.on_touch_up(&mut osk, -1, 300.0, 300.0));
         assert_eq!(ls.auth_reveal.target, 1.0);
 
         // 3. Touchpad 2-finger upward scroll (`dy > 0`) from Stage 1 Glance opens Stage 2
-        ls.close_auth_stage();
+        ls.close_auth_stage(&mut osk);
         ls.auth_reveal.snap(0.0);
         assert!(ls.on_scroll(0.0, 45.0));
         assert!(ls.on_scroll(0.0, 45.0));
-        assert!(ls.on_scroll_stop());
+        assert!(ls.on_scroll_stop(&mut osk));
         assert_eq!(ls.auth_reveal.target, 1.0);
+    }
+
+    #[test]
+    fn zeroize_string_scrubs_and_clears_secret_buffer() {
+        let mut s = String::from("hunter2-secret-pin");
+        let ptr = s.as_ptr();
+        let len = s.len();
+        zeroize_string(&mut s);
+        assert!(s.is_empty());
+        assert!(s.capacity() >= len);
+        let scrubbed = unsafe { std::slice::from_raw_parts(ptr, len) };
+        assert!(scrubbed.iter().all(|&b| b == 0));
     }
 }

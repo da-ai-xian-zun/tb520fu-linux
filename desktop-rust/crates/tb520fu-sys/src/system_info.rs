@@ -53,15 +53,20 @@ pub const COMMON_TIMEZONES: &[&str] = &[
 ];
 
 pub fn current_username() -> String {
-    if let Ok(u) = std::env::var("USER") {
-        if !u.trim().is_empty() {
-            return u.trim().to_string();
-        }
-    }
+    // Always trust the kernel UID -> passwd lookup before `$USER` so an untrusted
+    // environment variable cannot redirect PAM auth or password operations.
     unsafe {
         let pw = libc::getpwuid(libc::getuid());
         if !pw.is_null() && !(*pw).pw_name.is_null() {
-            return CStr::from_ptr((*pw).pw_name).to_string_lossy().to_string();
+            let name = CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    if let Ok(u) = std::env::var("USER") {
+        if !u.trim().is_empty() {
+            return u.trim().to_string();
         }
     }
     "debian".into()
@@ -345,7 +350,13 @@ pub async fn set_static_hostname(sys_bus: &zbus::Connection, name: &str) -> bool
 const PAM_SUCCESS: libc::c_int = 0;
 const PAM_CONV_ERR: libc::c_int = 19;
 const PAM_PROMPT_ECHO_OFF: libc::c_int = 1;
-const PAM_PROMPT_ECHO_ON: libc::c_int = 2;
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
 
 #[repr(C)]
 struct PamHandle {
@@ -397,9 +408,18 @@ unsafe extern "C" fn pam_conv_cb(
             continue;
         }
         let style = (*m_ptr).msg_style;
-        if style == PAM_PROMPT_ECHO_OFF || style == PAM_PROMPT_ECHO_ON {
+        // Only answer silent (ECHO_OFF) prompts with the password; never echo secrets to visible prompts.
+        if style == PAM_PROMPT_ECHO_OFF {
             let dup = libc::strdup(pw_cstr.as_ptr());
             if dup.is_null() {
+                for j in 0..i {
+                    let prev = (*arr.add(j)).resp;
+                    if !prev.is_null() {
+                        let n = libc::strlen(prev);
+                        zeroize_bytes(std::slice::from_raw_parts_mut(prev as *mut u8, n));
+                        libc::free(prev as *mut libc::c_void);
+                    }
+                }
                 libc::free(arr as *mut libc::c_void);
                 return PAM_CONV_ERR;
             }
@@ -416,7 +436,7 @@ fn verify_pam_current_password(username: &str, password: &str) -> Result<(), Str
     let c_user = CString::new(username).map_err(|e| e.to_string())?;
     let c_pw = CString::new(password).map_err(|_| "密码包含非法字符".to_string())?;
 
-    unsafe {
+    let result = unsafe {
         let lib = Library::new("libpam.so.0").map_err(|e| format!("无法加载 libpam.so.0: {e}"))?;
         let pam_start: libloading::Symbol<
             unsafe extern "C" fn(
@@ -429,6 +449,9 @@ fn verify_pam_current_password(username: &str, password: &str) -> Result<(), Str
         let pam_authenticate: libloading::Symbol<
             unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> libc::c_int,
         > = lib.get(b"pam_authenticate\0").map_err(|e| e.to_string())?;
+        let pam_acct_mgmt: libloading::Symbol<
+            unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> libc::c_int,
+        > = lib.get(b"pam_acct_mgmt\0").map_err(|e| e.to_string())?;
         let pam_end: libloading::Symbol<
             unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> libc::c_int,
         > = lib.get(b"pam_end\0").map_err(|e| e.to_string())?;
@@ -440,16 +463,28 @@ fn verify_pam_current_password(username: &str, password: &str) -> Result<(), Str
         let mut pamh: *mut PamHandle = std::ptr::null_mut();
         let rc_start = pam_start(c_service.as_ptr(), c_user.as_ptr(), &conv, &mut pamh);
         if rc_start != PAM_SUCCESS || pamh.is_null() {
-            return Err("PAM 初始化失败".into());
-        }
-        let rc_auth = pam_authenticate(pamh, 0);
-        let _ = pam_end(pamh, rc_auth);
-        if rc_auth == PAM_SUCCESS {
-            Ok(())
+            Err("PAM 初始化失败".into())
         } else {
-            Err("当前密码验证未通过".into())
+            let rc_auth = pam_authenticate(pamh, 0);
+            let rc_final = if rc_auth == PAM_SUCCESS {
+                pam_acct_mgmt(pamh, 0)
+            } else {
+                rc_auth
+            };
+            let _ = pam_end(pamh, rc_final);
+            if rc_auth != PAM_SUCCESS {
+                Err("当前密码验证未通过".into())
+            } else if rc_final != PAM_SUCCESS {
+                Err("账户状态验证未通过（账户可能已锁定或过期）".into())
+            } else {
+                Ok(())
+            }
         }
-    }
+    };
+
+    let mut pw_bytes = c_pw.into_bytes_with_nul();
+    zeroize_bytes(&mut pw_bytes);
+    result
 }
 
 pub fn change_user_password(current_pw: &str, new_pw: &str) -> Result<(), String> {
@@ -466,36 +501,34 @@ pub fn change_user_password(current_pw: &str, new_pw: &str) -> Result<(), String
     let user = current_username();
     verify_pam_current_password(&user, current_pw)?;
 
-    // Try standard `passwd` first; if pam_pwquality rejects short tablet PINs, apply via `sudo -n chpasswd`.
-    if let Ok(mut child) = Command::new("passwd")
+    // Strictly use standard `passwd` (enforcing PAM policy) — never fall back to `sudo -n chpasswd`.
+    let mut child = Command::new("/usr/bin/passwd")
         .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = write!(stdin, "{current_pw}\n{new_pw}\n{new_pw}\n");
-        }
-        if child.wait().is_ok_and(|s| s.success()) {
-            return Ok(());
-        }
-    }
-
-    let mut sudo_ch = Command::new("sudo")
-        .args(["-n", "chpasswd"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("无法调用密码修改工具: {e}"))?;
-    if let Some(mut stdin) = sudo_ch.stdin.take() {
-        let _ = writeln!(stdin, "{user}:{new_pw}");
+        .map_err(|e| format!("无法调用 passwd: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut payload = format!("{current_pw}\n{new_pw}\n{new_pw}\n");
+        let _ = stdin.write_all(payload.as_bytes());
+        unsafe { zeroize_bytes(payload.as_bytes_mut()) };
     }
-    let out = sudo_ch.wait_with_output().map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(())
     } else {
-        Err("密码更新未成功（请检查密码强度策略）".into())
+        let detail = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("Current password") && !l.starts_with("New password") && !l.starts_with("Retype"))
+            .last()
+            .unwrap_or("")
+            .to_string();
+        if detail.is_empty() {
+            Err("密码更新未成功（请检查密码强度策略）".into())
+        } else {
+            Err(format!("密码更新未成功: {detail}"))
+        }
     }
 }

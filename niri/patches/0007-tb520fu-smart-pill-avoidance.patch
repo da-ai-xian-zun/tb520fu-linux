@@ -1,0 +1,1378 @@
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index e9d24e6..d44bf6f 100755
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -4246,7 +4246,7 @@ impl State {
+         let (ws, ws_geo) = mon.workspace_under(pos_within_output)?;
+         let pos_within_ws = pos_within_output - ws_geo.loc;
+ 
+-        match ws.touch_window_hit(pos_within_ws)? {
++        match ws.touch_window_hit(pos_within_ws, is_pointer)? {
+             WorkspaceTouchHit::TopPill {
+                 window: mapped,
+                 pill_anchor_in_ws,
+diff --git a/src/layout/mod.rs b/src/layout/mod.rs
+index d6d5b84..ef84880 100755
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -83,6 +83,7 @@ pub mod monitor;
+ pub mod opening_window;
+ pub mod scrolling;
+ pub mod shadow;
++pub mod smart_pill;
+ pub mod tab_indicator;
+ pub mod tile;
+ pub mod workspace;
+@@ -156,6 +157,16 @@ pub trait LayoutElement {
+         1.0
+     }
+ 
++    /// Whether horizontal smart avoidance is enabled for this window's top pill handle.
++    fn allows_smart_pill_avoidance(&self) -> bool {
++        true
++    }
++
++    /// Returns `true` if any surface overlapping the top header strip committed damage since last poll.
++    fn poll_top_strip_dirty(&self) -> bool {
++        false
++    }
++
+     /// Checks whether a point is in the element's input region.
+     ///
+     /// The point is relative to the element's visual geometry.
+diff --git a/src/layout/scrolling.rs b/src/layout/scrolling.rs
+index fc6b1d7..b9e41ee 100755
+--- a/src/layout/scrolling.rs
++++ b/src/layout/scrolling.rs
+@@ -3671,8 +3671,12 @@ impl<W: LayoutElement> ScrollingSpace<W> {
+         }
+     }
+ 
+-    /// TB520FU: Hit-test top-center pill handles on visible scrolling tiles.
+-    pub fn pill_hit_under(&self, pos: Point<f64, Logical>) -> Option<(&W, Point<f64, Logical>)> {
++    /// TB520FU: Hit-test smart-avoided top pill handles on visible scrolling tiles.
++    pub fn pill_hit_under(
++        &self,
++        pos: Point<f64, Logical>,
++        is_pointer: bool,
++    ) -> Option<(&W, Point<f64, Logical>)> {
+         if self.columns.is_empty() {
+             return None;
+         }
+@@ -3693,9 +3697,9 @@ impl<W: LayoutElement> ScrollingSpace<W> {
+                 if win_size.w < 96. {
+                     continue;
+                 }
+-                let cx = win_loc.x + win_size.w * 0.5;
++                let cx = tile.pill_center_x(win_loc.x, win_size.w);
+                 let top_y = win_loc.y;
+-                if (pos.x - cx).abs() <= 36. && pos.y >= top_y - 11. && pos.y <= top_y + 20. {
++                if super::smart_pill::hit_test_pill(pos, cx, top_y, is_pointer) {
+                     return Some((tile.window(), Point::from((cx, top_y))));
+                 }
+             }
+diff --git a/home/debian/build/niri-hdr/niri/src/layout/smart_pill.rs b/src/layout/smart_pill.rs
+new file mode 100644
+index 0000000..16b9edc
+--- /dev/null
++++ b/src/layout/smart_pill.rs
+@@ -0,0 +1,896 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! TB520FU: Smart Top-Pill horizontal button avoidance, vertical hit-box refinement,
++//! and adaptive dark/light contrast via asynchronous 1-frame-deferred GLES PBO top-strip sampling.
++//!
++//! Power & 155 MHz GPU residency safeguards:
++//! - `dirty_latched` never enters `are_animations_ongoing()`, eliminating `120 Hz` vblank spinning
++//!   during cooldown windows; a single one-shot calloop `Timer` wakes Niri once if damage settled
++//!   mid-cooldown.
++//! - Reuses a persistent per-tile `GlesTexture` (`render_and_download_into`) and culls subsurfaces
++//!   below `y = 40px` so lower-page / 4K video subsurfaces are never bound into the offscreen FBO.
++//! - Adaptive steady-state backoff (`180 ms -> 600 ms -> 1800 ms`, `2500 ms` on video/terminal apps)
++//!   prevents tab spinners, blinking cursors, or sticky headers from disturbing `155 MHz` idle.
++
++use std::fmt;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::OnceLock;
++use std::time::Duration;
++
++use niri_config::{Color, CornerRadius, GradientInterpolation};
++use smithay::backend::allocator::Fourcc;
++use smithay::backend::renderer::element::RenderElement;
++use smithay::backend::renderer::gles::{GlesMapping, GlesRenderer, GlesTexture};
++use smithay::backend::renderer::ExportMem as _;
++use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform};
++
++use crate::animation::{Animation, Clock, Spring, SpringParams};
++use crate::render_helpers::border::BorderRenderElement;
++use crate::render_helpers::render_and_download_into;
++use crate::utils::get_monotonic_time;
++
++/// Visual dimensions & placement of the window top pill (in logical pixels).
++pub const PILL_VISUAL_W: f64 = 34.0;
++pub const PILL_VISUAL_H: f64 = 4.0;
++pub const PILL_VISUAL_TOP_OFFSET: f64 = 3.0;
++
++/// Finger touch hit-box around `(cx, win_top)`:
++/// Uses the `12px` desktop gap above the window (`-12.0`) and stops at `+10.0` inside the window,
++/// staying clear of Firefox/GTK headerbar button icon cores (`y = 14..28px`).
++pub const PILL_TOUCH_HALF_W: f64 = 28.0;
++pub const PILL_TOUCH_TOP_ABOVE: f64 = 12.0;
++pub const PILL_TOUCH_BOT_BELOW: f64 = 10.0;
++
++/// Mouse / touchpad pointer hit-box around `(cx, win_top)`:
++/// Tightly wraps the rendered `34 x 4` pill (`y = 3..7px`) so nearby clicks never get hijacked.
++pub const PILL_PTR_HALF_W: f64 = 20.0;
++pub const PILL_PTR_TOP_ABOVE: f64 = 4.0;
++pub const PILL_PTR_BOT_BELOW: f64 = 8.5;
++
++/// Logical height of the window top strip inspected for headerbar widgets/tabs.
++pub const STRIP_SAMPLE_LOGICAL_H: f64 = 40.0;
++const SAMPLE_SCALE: f64 = 0.5; // 1 sample pixel = 2.0 logical pixels
++const ACTIVE_COOLDOWN_MS: u64 = 180;
++const WARM_COOLDOWN_MS: u64 = 600;
++const STEADY_COOLDOWN_MS: u64 = 1800;
++const EXEMPT_COOLDOWN_MS: u64 = 2500;
++const STALE_VISIBLE_TIMEOUT: Duration = Duration::from_millis(240);
++
++static NEXT_DEFERRED_WAKE_MS: AtomicU64 = AtomicU64::new(0);
++static PILL_TIMER_ARMED: AtomicBool = AtomicBool::new(false);
++
++fn record_deferred_wakeup(wait: Duration) {
++    let ms = (wait.as_millis() as u64).clamp(16, 3000) + 4;
++    let mut cur = NEXT_DEFERRED_WAKE_MS.load(Ordering::Relaxed);
++    loop {
++        let next = if cur == 0 { ms } else { cur.min(ms) };
++        match NEXT_DEFERRED_WAKE_MS.compare_exchange_weak(
++            cur,
++            next,
++            Ordering::Relaxed,
++            Ordering::Relaxed,
++        ) {
++            Ok(_) => break,
++            Err(actual) => cur = actual,
++        }
++    }
++}
++
++/// Called once after `backend.render()` in `Niri::redraw` to arm at most one one-shot calloop timer
++/// when a top-strip commit arrived inside the adaptive cooldown window.
++pub fn take_deferred_pill_wakeup() -> Option<Duration> {
++    let ms = NEXT_DEFERRED_WAKE_MS.swap(0, Ordering::Relaxed);
++    if ms == 0 {
++        return None;
++    }
++    if PILL_TIMER_ARMED
++        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
++        .is_ok()
++    {
++        Some(Duration::from_millis(ms))
++    } else {
++        None
++    }
++}
++
++pub fn mark_pill_timer_fired() {
++    PILL_TIMER_ARMED.store(false, Ordering::SeqCst);
++}
++
++#[inline]
++pub fn compute_adaptive_cooldown(
++    allow_avoidance: bool,
++    has_sampled_once: bool,
++    width_jumped: bool,
++    stable_streak: u8,
++) -> Duration {
++    if !has_sampled_once || width_jumped {
++        Duration::ZERO
++    } else if !allow_avoidance {
++        Duration::from_millis(EXEMPT_COOLDOWN_MS)
++    } else if stable_streak >= 4 {
++        Duration::from_millis(STEADY_COOLDOWN_MS)
++    } else if stable_streak >= 2 {
++        Duration::from_millis(WARM_COOLDOWN_MS)
++    } else {
++        Duration::from_millis(ACTIVE_COOLDOWN_MS)
++    }
++}
++
++pub fn debug_show_pill_in_capture() -> bool {
++    static FLAG: OnceLock<bool> = OnceLock::new();
++    *FLAG.get_or_init(|| std::env::var_os("TB520FU_DEBUG_SHOW_PILL_IN_CAPTURE").is_some())
++}
++
++#[inline]
++pub fn hit_test_pill(pos: Point<f64, Logical>, cx: f64, top_y: f64, is_pointer: bool) -> bool {
++    if is_pointer {
++        (pos.x - cx).abs() <= PILL_PTR_HALF_W
++            && pos.y >= top_y - PILL_PTR_TOP_ABOVE
++            && pos.y <= top_y + PILL_PTR_BOT_BELOW
++    } else {
++        (pos.x - cx).abs() <= PILL_TOUCH_HALF_W
++            && pos.y >= top_y - PILL_TOUCH_TOP_ABOVE
++            && pos.y <= top_y + PILL_TOUCH_BOT_BELOW
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct PillSampleResult {
++    pub offset_x: f64,
++    pub is_light_bg: bool,
++}
++
++/// Pure solver over an `Abgr8888` (`[R, G, B, A]`) downsampled top strip (`sample_w x sample_h`).
++pub fn solve_pill_from_rgba_strip(
++    pixels: &[u8],
++    sample_w: usize,
++    sample_h: usize,
++    win_w: f64,
++    allow_avoidance: bool,
++    prev_target: Option<f64>,
++    prev_is_light: Option<bool>,
++) -> PillSampleResult {
++    let luma_thresh = if prev_is_light == Some(true) {
++        0.52
++    } else {
++        0.58
++    };
++
++    if sample_w < 24
++        || sample_h < 8
++        || pixels.len() < sample_w.saturating_mul(sample_h).saturating_mul(4)
++        || win_w < 180.0
++    {
++        return PillSampleResult {
++            offset_x: 0.0,
++            is_light_bg: prev_is_light.unwrap_or(false),
++        };
++    }
++
++    let nbins = sample_w / 2;
++    if nbins < 12 {
++        return PillSampleResult {
++            offset_x: 0.0,
++            is_light_bg: prev_is_light.unwrap_or(false),
++        };
++    }
++
++    let bin_w = win_w / (nbins as f64);
++    let sy_start = 1usize;
++    let sy_end = sample_h.saturating_sub(3).max(sy_start + 2);
++
++    let mut energies = vec![0.0_f64; nbins];
++    let mut colors = vec![[0.0_f64; 3]; nbins];
++
++    for bi in 0..nbins {
++        let mut tot_grad = 0.0_f64;
++        let mut sr = 0.0_f64;
++        let mut sg = 0.0_f64;
++        let mut sb = 0.0_f64;
++        let mut cnt = 0.0_f64;
++
++        for sy in sy_start..sy_end {
++            let row_off = sy * sample_w * 4;
++            let next_row_off = (sy + 1).min(sample_h - 1) * sample_w * 4;
++            for sx in (bi * 2)..(bi * 2 + 2) {
++                let next_sx = (sx + 1).min(sample_w - 1);
++                let o = row_off + sx * 4;
++                let o_r = row_off + next_sx * 4;
++                let o_d = next_row_off + sx * 4;
++
++                let r = f64::from(pixels[o]);
++                let g = f64::from(pixels[o + 1]);
++                let b = f64::from(pixels[o + 2]);
++                let a = f64::from(pixels[o + 3]);
++
++                let rr = f64::from(pixels[o_r]);
++                let gr = f64::from(pixels[o_r + 1]);
++                let br = f64::from(pixels[o_r + 2]);
++
++                let rd = f64::from(pixels[o_d]);
++                let gd = f64::from(pixels[o_d + 1]);
++                let bd = f64::from(pixels[o_d + 2]);
++
++                let mut grad = (r - rr).abs()
++                    + (g - gr).abs()
++                    + (b - br).abs()
++                    + (r - rd).abs()
++                    + (g - gd).abs()
++                    + (b - bd).abs();
++                if a < 32.0 {
++                    grad += 32.0;
++                }
++
++                tot_grad += grad;
++                sr += r;
++                sg += g;
++                sb += b;
++                cnt += 1.0;
++            }
++        }
++
++        let inv = 1.0 / cnt.max(1.0);
++        energies[bi] = tot_grad * inv;
++        colors[bi] = [sr * inv, sg * inv, sb * inv];
++    }
++
++    let sample_luma_around = |center_x: f64| -> f64 {
++        let cbin = ((center_x / bin_w).floor() as isize).clamp(0, (nbins as isize) - 1) as usize;
++        let lo = cbin.saturating_sub(2);
++        let hi = (cbin + 2).min(nbins - 1);
++        let mut r = 0.0_f64;
++        let mut g = 0.0_f64;
++        let mut b = 0.0_f64;
++        let mut n = 0.0_f64;
++        for col in &colors[lo..=hi] {
++            r += col[0];
++            g += col[1];
++            b += col[2];
++            n += 1.0;
++        }
++        let inv = 1.0 / n.max(1.0);
++        (0.2126 * r * inv + 0.7152 * g * inv + 0.0722 * b * inv) / 255.0
++    };
++
++    let mid = win_w * 0.5;
++    if !allow_avoidance {
++        let luma = sample_luma_around(mid);
++        return PillSampleResult {
++            offset_x: 0.0,
++            is_light_bg: luma > luma_thresh,
++        };
++    }
++
++    let margin_bins = ((42.0 / bin_w).ceil() as usize).min(nbins / 3);
++    if margin_bins * 2 + 6 >= nbins {
++        let luma = sample_luma_around(mid);
++        return PillSampleResult {
++            offset_x: 0.0,
++            is_light_bg: luma > luma_thresh,
++        };
++    }
++
++    const FLAT_GRAD_MAX: f64 = 5.8;
++
++    #[derive(Clone, Copy)]
++    struct FlatSeg {
++        s0: usize,
++        s1: usize,
++        mean_rgb: [f64; 3],
++        weight: f64,
++    }
++
++    let mut segs: Vec<FlatSeg> = Vec::new();
++    let mut run_start: Option<usize> = None;
++    let scan_end = nbins - margin_bins;
++
++    for i in margin_bins..=scan_end {
++        let is_flat = i < scan_end && energies[i] <= FLAT_GRAD_MAX;
++        match (run_start, is_flat) {
++            (None, true) => run_start = Some(i),
++            (Some(s0), false) => {
++                if i - s0 >= 3 {
++                    let mut mr = 0.0;
++                    let mut mg = 0.0;
++                    let mut mb = 0.0;
++                    for col in &colors[s0..i] {
++                        mr += col[0];
++                        mg += col[1];
++                        mb += col[2];
++                    }
++                    let len = (i - s0) as f64;
++                    let seg_mid = ((s0 + i) as f64 * 0.5) * bin_w;
++                    let outer_rel = ((seg_mid - mid).abs() / mid.max(1.0)).clamp(0.0, 1.0);
++                    segs.push(FlatSeg {
++                        s0,
++                        s1: i,
++                        mean_rgb: [mr / len, mg / len, mb / len],
++                        weight: len * (1.0 + 0.35 * outer_rel),
++                    });
++                }
++                run_start = None;
++            }
++            _ => {}
++        }
++    }
++
++    if segs.is_empty() {
++        let luma = sample_luma_around(mid);
++        return PillSampleResult {
++            offset_x: 0.0,
++            is_light_bg: luma > luma_thresh,
++        };
++    }
++
++    let rgb_dist = |a: [f64; 3], b: [f64; 3]| -> f64 {
++        (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs()
++    };
++
++    let mut best_anchor = segs[0].mean_rgb;
++    let mut best_cluster_score = -1.0_f64;
++    for cand in &segs {
++        let mut score = 0.0;
++        for other in &segs {
++            if rgb_dist(cand.mean_rgb, other.mean_rgb) <= 26.0 {
++                score += other.weight;
++            }
++        }
++        if score > best_cluster_score {
++            best_cluster_score = score;
++            best_anchor = cand.mean_rgb;
++        }
++    }
++
++    const MIN_SPAN_LOGICAL_W: f64 = 46.0;
++    let mut valid_spans: Vec<(f64, f64)> = Vec::new();
++    for seg in &segs {
++        let w_logical = (seg.s1 - seg.s0) as f64 * bin_w;
++        if w_logical >= MIN_SPAN_LOGICAL_W && rgb_dist(seg.mean_rgb, best_anchor) <= 28.0 {
++            valid_spans.push((seg.s0 as f64 * bin_w, seg.s1 as f64 * bin_w));
++        }
++    }
++
++    let chosen_offset = if valid_spans.is_empty() {
++        0.0
++    } else if valid_spans
++        .iter()
++        .any(|&(a, b)| a + 23.0 <= mid && mid <= b - 23.0)
++    {
++        // Center is already clear -> strictly stay at 0.0!
++        0.0
++    } else {
++        let mut best_x = mid;
++        let mut best_dist = f64::INFINITY;
++        for &(a, b) in &valid_spans {
++            let pad = (24.0_f64).min((b - a) * 0.5);
++            let cand_x = mid.clamp(a + pad, b - pad);
++            let d = (cand_x - mid).abs();
++            if d < best_dist {
++                best_dist = d;
++                best_x = cand_x;
++            }
++        }
++        let ideal_off = best_x - mid;
++        if let Some(prev) = prev_target {
++            let prev_x = mid + prev;
++            let prev_still_valid = valid_spans
++                .iter()
++                .any(|&(a, b)| a + 20.0 <= prev_x && prev_x <= b - 20.0);
++            if prev_still_valid && (ideal_off - prev).abs() < 12.0 {
++                prev
++            } else {
++                ideal_off
++            }
++        } else {
++            ideal_off
++        }
++    };
++
++    let max_off = (mid - 40.0).max(0.0);
++    let clamped_off = chosen_offset.clamp(-max_off, max_off);
++    let luma = sample_luma_around(mid + clamped_off);
++
++    PillSampleResult {
++        offset_x: clamped_off,
++        is_light_bg: luma > luma_thresh,
++    }
++}
++
++struct PendingPillPbo {
++    mapping: GlesMapping,
++    sample_w: usize,
++    sample_h: usize,
++    win_w: f64,
++    allow_avoidance: bool,
++    submitted_at: Duration,
++}
++
++pub struct SmartPillTracker {
++    offset_anim: Option<Animation>,
++    target_offset_x: f64,
++    settled_offset_x: f64,
++    is_light_bg: bool,
++    has_sampled_once: bool,
++    dirty_latched: bool,
++    needs_rescan_on_visible: bool,
++    stable_streak: u8,
++    last_sample_at: Option<Duration>,
++    last_rendered_at: Option<Duration>,
++    last_sampled_size: (i32, i32),
++    cached_tex: Option<(GlesTexture, Size<i32, Physical>)>,
++    pending_pbo: Option<PendingPillPbo>,
++    core_elem: BorderRenderElement,
++    halo_elem: BorderRenderElement,
++}
++
++impl fmt::Debug for SmartPillTracker {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("SmartPillTracker")
++            .field("target_offset_x", &self.target_offset_x)
++            .field("settled_offset_x", &self.settled_offset_x)
++            .field("is_light_bg", &self.is_light_bg)
++            .field("has_sampled_once", &self.has_sampled_once)
++            .field("dirty_latched", &self.dirty_latched)
++            .field("stable_streak", &self.stable_streak)
++            .field("has_pending_pbo", &self.pending_pbo.is_some())
++            .finish()
++    }
++}
++
++impl Default for SmartPillTracker {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl SmartPillTracker {
++    pub fn new() -> Self {
++        Self {
++            offset_anim: None,
++            target_offset_x: 0.0,
++            settled_offset_x: 0.0,
++            is_light_bg: false,
++            has_sampled_once: false,
++            dirty_latched: true,
++            needs_rescan_on_visible: true,
++            stable_streak: 0,
++            last_sample_at: None,
++            last_rendered_at: None,
++            last_sampled_size: (0, 0),
++            cached_tex: None,
++            pending_pbo: None,
++            core_elem: BorderRenderElement::empty(),
++            halo_elem: BorderRenderElement::empty(),
++        }
++    }
++
++    pub fn advance_animations(&mut self) {
++        if let Some(anim) = &self.offset_anim {
++            if anim.is_done() {
++                self.settled_offset_x = self.target_offset_x;
++                self.offset_anim = None;
++            }
++        }
++
++        // Safety valve: if the tile went offscreen/fullscreen, release cached FBO & pending PBO
++        // and rescan cleanly on next visible paint.
++        if self.dirty_latched || self.pending_pbo.is_some() || self.cached_tex.is_some() {
++            let now = get_monotonic_time();
++            if let Some(last_vis) = self.last_rendered_at {
++                if now.saturating_sub(last_vis) > STALE_VISIBLE_TIMEOUT {
++                    self.dirty_latched = false;
++                    if self.pending_pbo.take().is_some() {
++                        self.needs_rescan_on_visible = true;
++                    }
++                    if now.saturating_sub(last_vis) > Duration::from_secs(5) {
++                        self.cached_tex = None;
++                    }
++                }
++            } else {
++                self.dirty_latched = false;
++            }
++        }
++    }
++
++    /// Only true while a spring slide is actively moving or a 1-frame PBO harvest is in flight.
++    /// Never includes `dirty_latched` so cooldown windows never spin `120 Hz` empty frames!
++    pub fn needs_frame(&self) -> bool {
++        self.offset_anim.is_some() || self.pending_pbo.is_some()
++    }
++
++    pub fn current_offset_x(&self, win_w: f64) -> f64 {
++        if win_w < 180.0 {
++            return 0.0;
++        }
++        let raw = match &self.offset_anim {
++            Some(anim) => anim.value(),
++            None => self.settled_offset_x,
++        };
++        let max_off = (win_w * 0.5 - 40.0).max(0.0);
++        raw.clamp(-max_off, max_off)
++    }
++
++    /// Drives the 1-frame-deferred async GLES PBO pipeline with persistent texture reuse,
++    /// top-strip subsurface culling, and adaptive steady-state cooldown backoff.
++    #[allow(clippy::too_many_arguments)]
++    pub fn update_with_gles<E, F>(
++        &mut self,
++        renderer: &mut GlesRenderer,
++        clock: &Clock,
++        win_size: Size<f64, Logical>,
++        allow_avoidance: bool,
++        in_transition: bool,
++        surface_top_dirty: bool,
++        build_elements: F,
++    ) where
++        E: RenderElement<GlesRenderer>,
++        F: FnOnce(&mut GlesRenderer, Scale<f64>) -> Vec<E>,
++    {
++        let now = get_monotonic_time();
++        self.last_rendered_at = Some(now);
++
++        if surface_top_dirty || self.needs_rescan_on_visible {
++            self.dirty_latched = true;
++            self.needs_rescan_on_visible = false;
++        }
++
++        let size_i = (win_size.w.round() as i32, win_size.h.round() as i32);
++        let width_changed = (size_i.0 - self.last_sampled_size.0).abs() >= 2;
++        if width_changed {
++            self.dirty_latched = true;
++            self.stable_streak = 0;
++        }
++
++        // 1. Harvest completed PBO from the previous frame.
++        if let Some(pbo) = self.pending_pbo.take() {
++            let _ = pbo.submitted_at;
++            if let Ok(bytes) = renderer.map_texture(&pbo.mapping) {
++                let res = solve_pill_from_rgba_strip(
++                    bytes,
++                    pbo.sample_w,
++                    pbo.sample_h,
++                    pbo.win_w,
++                    pbo.allow_avoidance,
++                    self.has_sampled_once.then_some(self.target_offset_x),
++                    self.has_sampled_once.then_some(self.is_light_bg),
++                );
++                let light_changed = self.has_sampled_once && res.is_light_bg != self.is_light_bg;
++                let offset_changed =
++                    self.has_sampled_once && (res.offset_x - self.target_offset_x).abs() >= 1.5;
++                self.is_light_bg = res.is_light_bg;
++
++                if !self.has_sampled_once {
++                    self.has_sampled_once = true;
++                    self.target_offset_x = res.offset_x;
++                    self.settled_offset_x = res.offset_x;
++                    self.offset_anim = None;
++                    self.stable_streak = 1;
++                } else if offset_changed {
++                    self.stable_streak = 0;
++                    let from = self.current_offset_x(pbo.win_w);
++                    self.target_offset_x = res.offset_x;
++                    self.settled_offset_x = res.offset_x;
++                    let spring = Spring {
++                        from,
++                        to: res.offset_x,
++                        initial_velocity: 0.0,
++                        params: SpringParams::new(1.0, 380.0, 0.25),
++                    };
++                    self.offset_anim = Some(Animation::spring(clock.clone(), spring));
++                } else if light_changed {
++                    self.stable_streak = 0;
++                } else {
++                    self.stable_streak = self.stable_streak.saturating_add(1).min(16);
++                }
++            }
++        }
++
++        // 2. Submit a new async PBO sample when dirty, settled, and past adaptive cooldown.
++        if !self.dirty_latched || in_transition || win_size.w < 180.0 || win_size.h < 48.0 {
++            if win_size.w < 180.0 {
++                self.dirty_latched = false;
++                self.target_offset_x = 0.0;
++                self.settled_offset_x = 0.0;
++                self.offset_anim = None;
++            }
++            return;
++        }
++
++        let width_jumped = (size_i.0 - self.last_sampled_size.0).abs() >= 8;
++        let cooldown = compute_adaptive_cooldown(
++            allow_avoidance,
++            self.has_sampled_once,
++            width_jumped,
++            self.stable_streak,
++        );
++        if let Some(prev_t) = self.last_sample_at {
++            let elapsed = now.saturating_sub(prev_t);
++            if elapsed < cooldown {
++                record_deferred_wakeup(cooldown - elapsed);
++                return;
++            }
++        }
++
++        self.dirty_latched = false;
++        self.last_sample_at = Some(now);
++        self.last_sampled_size = size_i;
++
++        let sample_scale = Scale::from(SAMPLE_SCALE);
++        let sample_w = ((win_size.w * SAMPLE_SCALE).round() as i32).clamp(48, 1600);
++        let sample_h = ((STRIP_SAMPLE_LOGICAL_H * SAMPLE_SCALE).round() as i32).max(12);
++        let phys_size = Size::<i32, Physical>::from((sample_w, sample_h));
++
++        let mut elems = build_elements(renderer, sample_scale);
++        elems.retain(|e| {
++            let g = e.geometry(sample_scale);
++            g.loc.y < sample_h && g.loc.y + g.size.h > 0
++        });
++        if elems.is_empty() {
++            return;
++        }
++
++        if let Ok(mapping) = render_and_download_into(
++            renderer,
++            &mut self.cached_tex,
++            phys_size,
++            sample_scale,
++            Transform::Normal,
++            Fourcc::Abgr8888,
++            elems.into_iter().rev(),
++        ) {
++            self.pending_pbo = Some(PendingPillPbo {
++                mapping,
++                sample_w: sample_w as usize,
++                sample_h: sample_h as usize,
++                win_w: win_size.w,
++                allow_avoidance,
++                submitted_at: now,
++            });
++        }
++    }
++
++    pub fn render_elements(
++        &mut self,
++        cx: f64,
++        top_y: f64,
++        scale_x: f32,
++        pill_alpha: f32,
++        win_alpha: f32,
++    ) -> (BorderRenderElement, BorderRenderElement) {
++        let ty = top_y + PILL_VISUAL_TOP_OFFSET;
++        let core_size = Size::from((PILL_VISUAL_W, PILL_VISUAL_H));
++        let halo_size = Size::from((PILL_VISUAL_W + 2.0, PILL_VISUAL_H + 2.0));
++        let (core_col, core_mul, halo_col, halo_mul) = if self.is_light_bg {
++            (
++                Color::new_unpremul(0.14, 0.17, 0.24, 1.0),
++                0.68,
++                Color::new_unpremul(1.0, 1.0, 1.0, 1.0),
++                0.30,
++            )
++        } else {
++            (
++                Color::new_unpremul(0.95, 0.97, 1.0, 1.0),
++                0.86,
++                Color::new_unpremul(0.06, 0.08, 0.14, 1.0),
++                0.20,
++            )
++        };
++
++        self.core_elem.update(
++            core_size,
++            Rectangle::from_size(core_size),
++            GradientInterpolation::default(),
++            core_col,
++            core_col,
++            0.0,
++            Rectangle::from_size(core_size),
++            0.0,
++            CornerRadius::from((PILL_VISUAL_H * 0.5) as f32),
++            scale_x,
++            pill_alpha * core_mul * win_alpha,
++        );
++        self.halo_elem.update(
++            halo_size,
++            Rectangle::from_size(halo_size),
++            GradientInterpolation::default(),
++            halo_col,
++            halo_col,
++            0.0,
++            Rectangle::from_size(halo_size),
++            0.0,
++            CornerRadius::from(((PILL_VISUAL_H + 2.0) * 0.5) as f32),
++            scale_x,
++            pill_alpha * halo_mul * win_alpha,
++        );
++
++        let core = self
++            .core_elem
++            .clone()
++            .with_location(Point::from((cx - PILL_VISUAL_W * 0.5, ty)));
++        let halo = self
++            .halo_elem
++            .clone()
++            .with_location(Point::from((cx - (PILL_VISUAL_W + 2.0) * 0.5, ty - 1.0)));
++        (core, halo)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn make_strip(sample_w: usize, sample_h: usize, bg: [u8; 3]) -> Vec<u8> {
++        let mut buf = vec![0u8; sample_w * sample_h * 4];
++        for px in buf.chunks_exact_mut(4) {
++            px[0] = bg[0];
++            px[1] = bg[1];
++            px[2] = bg[2];
++            px[3] = 255;
++        }
++        buf
++    }
++
++    fn paint_clutter(
++        buf: &mut [u8],
++        sample_w: usize,
++        sample_h: usize,
++        x0_logical: f64,
++        x1_logical: f64,
++        fg: [u8; 3],
++    ) {
++        let sx0 = ((x0_logical * 0.5).floor() as usize).min(sample_w);
++        let sx1 = ((x1_logical * 0.5).ceil() as usize).min(sample_w);
++        for sy in 6..(sample_h - 5) {
++            for sx in sx0..sx1 {
++                if (sx + sy) % 2 == 0 {
++                    let o = (sy * sample_w + sx) * 4;
++                    buf[o] = fg[0];
++                    buf[o + 1] = fg[1];
++                    buf[o + 2] = fg[2];
++                }
++            }
++        }
++    }
++
++    fn paint_flat_box_with_border(
++        buf: &mut [u8],
++        sample_w: usize,
++        sample_h: usize,
++        x0_logical: f64,
++        x1_logical: f64,
++        fill: [u8; 3],
++        border: [u8; 3],
++    ) {
++        let sx0 = ((x0_logical * 0.5).floor() as usize).min(sample_w - 1);
++        let sx1 = ((x1_logical * 0.5).ceil() as usize).min(sample_w);
++        for sy in 3..(sample_h - 4) {
++            for sx in sx0..sx1 {
++                let o = (sy * sample_w + sx) * 4;
++                let is_edge = sx == sx0 || sx + 1 == sx1 || sy == 3 || sy + 5 == sample_h;
++                let c = if is_edge { border } else { fill };
++                buf[o] = c[0];
++                buf[o + 1] = c[1];
++                buf[o + 2] = c[2];
++            }
++        }
++    }
++
++    #[test]
++    fn empty_header_stays_strictly_centered_and_detects_luminance() {
++        let win_w = 1376.0;
++        let sw = 688;
++        let sh = 20;
++        let light_buf = make_strip(sw, sh, [242, 244, 248]);
++        let r1 = solve_pill_from_rgba_strip(&light_buf, sw, sh, win_w, true, None, None);
++        assert_eq!(r1.offset_x, 0.0);
++        assert!(r1.is_light_bg);
++
++        let dark_buf = make_strip(sw, sh, [28, 30, 38]);
++        let r2 = solve_pill_from_rgba_strip(&dark_buf, sw, sh, win_w, true, None, None);
++        assert_eq!(r2.offset_x, 0.0);
++        assert!(!r2.is_light_bg);
++    }
++
++    #[test]
++    fn firefox_two_tabs_on_50pct_split_shifts_right_into_empty_drag_area() {
++        let win_w = 682.0; // mid = 341.0
++        let sw = 341;
++        let sh = 20;
++        let mut buf = make_strip(sw, sh, [230, 231, 236]);
++        paint_clutter(&mut buf, sw, sh, 0.0, 504.0, [40, 42, 48]);
++        paint_clutter(&mut buf, sw, sh, 584.0, 600.0, [60, 62, 70]);
++        paint_clutter(&mut buf, sw, sh, 648.0, 682.0, [60, 62, 70]);
++
++        let res = solve_pill_from_rgba_strip(&buf, sw, sh, win_w, true, None, None);
++        let final_cx = win_w * 0.5 + res.offset_x;
++        assert!(
++            final_cx >= 524.0 && final_cx <= 564.0,
++            "expected pill inside [504..584] empty drag span, got cx={final_cx}"
++        );
++        assert!(res.is_light_bg);
++    }
++
++    #[test]
++    fn libadwaita_centered_switcher_shifts_to_adjacent_header_space() {
++        let win_w = 960.0; // mid = 480.0
++        let sw = 480;
++        let sh = 20;
++        let mut buf = make_strip(sw, sh, [36, 36, 42]);
++        paint_clutter(&mut buf, sw, sh, 12.0, 110.0, [220, 220, 230]);
++        paint_clutter(&mut buf, sw, sh, 360.0, 600.0, [220, 220, 230]);
++        paint_clutter(&mut buf, sw, sh, 860.0, 950.0, [220, 220, 230]);
++
++        let res = solve_pill_from_rgba_strip(&buf, sw, sh, win_w, true, None, None);
++        let final_cx = win_w * 0.5 + res.offset_x;
++        let clear_left = final_cx >= 134.0 && final_cx <= 336.0;
++        let clear_right = final_cx >= 624.0 && final_cx <= 836.0;
++        assert!(
++            clear_left || clear_right,
++            "expected pill to avoid [360..600] switcher, got cx={final_cx}"
++        );
++        assert!(!res.is_light_bg);
++    }
++
++    #[test]
++    fn centered_white_search_input_box_is_not_mistaken_for_empty_header() {
++        let win_w = 1000.0; // mid = 500.0
++        let sw = 500;
++        let sh = 20;
++        let mut buf = make_strip(sw, sh, [228, 229, 234]);
++        paint_flat_box_with_border(&mut buf, sw, sh, 350.0, 650.0, [255, 255, 255], [180, 182, 190]);
++
++        let res = solve_pill_from_rgba_strip(&buf, sw, sh, win_w, true, None, None);
++        let final_cx = win_w * 0.5 + res.offset_x;
++        assert!(
++            final_cx <= 330.0 || final_cx >= 670.0,
++            "expected pill outside [350..650] search box, got cx={final_cx}"
++        );
++    }
++
++    #[test]
++    fn terminal_exemption_locks_horizontal_center_while_keeping_contrast() {
++        let win_w = 682.0;
++        let sw = 341;
++        let sh = 20;
++        let mut buf = make_strip(sw, sh, [18, 20, 26]);
++        paint_clutter(&mut buf, sw, sh, 0.0, 460.0, [210, 220, 230]);
++
++        let res = solve_pill_from_rgba_strip(&buf, sw, sh, win_w, false, None, None);
++        assert_eq!(res.offset_x, 0.0);
++        assert!(!res.is_light_bg);
++    }
++
++    #[test]
++    fn hit_box_separates_touch_and_pointer_vertically() {
++        let cx = 500.0;
++        let top = 48.0;
++        assert!(!hit_test_pill(Point::from((500.0, 66.0)), cx, top, false));
++        assert!(!hit_test_pill(Point::from((500.0, 66.0)), cx, top, true));
++        assert!(hit_test_pill(Point::from((500.0, 53.0)), cx, top, false));
++        assert!(hit_test_pill(Point::from((500.0, 53.0)), cx, top, true));
++        assert!(hit_test_pill(Point::from((500.0, 40.0)), cx, top, false));
++        assert!(!hit_test_pill(Point::from((500.0, 40.0)), cx, top, true));
++    }
++
++    #[test]
++    fn adaptive_cooldown_backs_off_steady_noise_and_exempt_apps() {
++        assert_eq!(compute_adaptive_cooldown(true, false, false, 0), Duration::ZERO);
++        assert_eq!(compute_adaptive_cooldown(true, true, true, 8), Duration::ZERO);
++        assert_eq!(
++            compute_adaptive_cooldown(false, true, false, 0),
++            Duration::from_millis(EXEMPT_COOLDOWN_MS)
++        );
++        assert_eq!(
++            compute_adaptive_cooldown(true, true, false, 1),
++            Duration::from_millis(ACTIVE_COOLDOWN_MS)
++        );
++        assert_eq!(
++            compute_adaptive_cooldown(true, true, false, 2),
++            Duration::from_millis(WARM_COOLDOWN_MS)
++        );
++        assert_eq!(
++            compute_adaptive_cooldown(true, true, false, 4),
++            Duration::from_millis(STEADY_COOLDOWN_MS)
++        );
++    }
++}
+diff --git a/src/layout/tile.rs b/src/layout/tile.rs
+index b8d9eb4..6bf4e36 100755
+--- a/src/layout/tile.rs
++++ b/src/layout/tile.rs
+@@ -1,4 +1,5 @@
+ use core::f64;
++use std::cell::RefCell;
+ use std::rc::Rc;
+ 
+ use niri_config::utils::MergeWith as _;
+@@ -107,6 +108,9 @@ pub struct Tile<W: LayoutElement> {
+     /// Extra damage for clipped surface corner radius changes.
+     rounded_corner_damage: RoundedCornerDamage,
+ 
++    /// TB520FU: Smart top-pill button avoidance & dark/light adaptive contrast state.
++    smart_pill: RefCell<super::smart_pill::SmartPillTracker>,
++
+     /// The view size for the tile's workspace.
+     ///
+     /// Used as the fullscreen target size.
+@@ -212,6 +216,7 @@ impl<W: LayoutElement> Tile<W> {
+             interactive_move_offset: Point::from((0., 0.)),
+             unmap_snapshot: None,
+             rounded_corner_damage: Default::default(),
++            smart_pill: RefCell::new(super::smart_pill::SmartPillTracker::new()),
+             view_size,
+             scale,
+             clock,
+@@ -443,10 +448,18 @@ impl<W: LayoutElement> Tile<W> {
+                 self.alpha_animation = None;
+             }
+         }
++
++        self.smart_pill.get_mut().advance_animations();
+     }
+ 
+     pub fn are_animations_ongoing(&self) -> bool {
+-        self.are_transitions_ongoing() || self.window.rules().baba_is_float == Some(true)
++        self.are_transitions_ongoing()
++            || self.smart_pill.borrow().needs_frame()
++            || self.window.rules().baba_is_float == Some(true)
++    }
++
++    pub(super) fn pill_center_x(&self, win_left: f64, win_width: f64) -> f64 {
++        win_left + win_width * 0.5 + self.smart_pill.borrow().current_offset_x(win_width)
+     }
+ 
+     pub fn are_transitions_ongoing(&self) -> bool {
+@@ -1089,49 +1102,74 @@ impl<W: LayoutElement> Tile<W> {
+             &mut |elem| push(elem.into()),
+         );
+ 
+-        // TB520FU: subtle top-center frosted pill handle on live Output (omitted from screenshots/screencasts).
++        // TB520FU: smart-avoided, dark/light-adaptive pill handle on live Output (omitted from captures unless debug).
+         if pill_alpha > 0.01
+-            && ctx.target == RenderTarget::Output
++            && (ctx.target == RenderTarget::Output
++                || super::smart_pill::debug_show_pill_in_capture())
+             && fullscreen_progress < 0.05
+             && BorderRenderElement::has_shader(ctx.renderer)
+             && animated_window_size.w >= 96.
+         {
+-            let cx = area.loc.x + area.size.w * 0.5;
+-            let ty = area.loc.y + 4.5;
+-            let core_size = Size::from((36., 4.5));
+-            let halo_size = Size::from((38., 6.5));
+-            let core_col = Color::new_unpremul(0.95, 0.97, 1., 1.);
+-            let halo_col = Color::new_unpremul(0.08, 0.10, 0.16, 1.);
+-            let core = BorderRenderElement::new(
+-                core_size,
+-                Rectangle::from_size(core_size),
+-                GradientInterpolation::default(),
+-                core_col,
+-                core_col,
+-                0.,
+-                Rectangle::from_size(core_size),
+-                0.,
+-                CornerRadius::from(2.25),
+-                scale.x as f32,
+-                pill_alpha * 0.86 * win_alpha,
+-            )
+-            .with_location(Point::from((cx - 18., ty)));
+-            push(core.into());
++            let in_transition = self.are_transitions_ongoing();
++            let allow_avoidance = self.window.allows_smart_pill_avoidance();
++            let top_dirty = self.window.poll_top_strip_dirty();
++            let content_scale = self.window.content_scale();
++            let is_rescaled = (content_scale - 1.0).abs() >= 1e-5;
++            {
++                let gles_ctx = ctx.as_gles();
++                self.smart_pill.borrow_mut().update_with_gles(
++                    gles_ctx.renderer,
++                    &self.clock,
++                    animated_window_size,
++                    allow_avoidance,
++                    in_transition,
++                    top_dirty,
++                    |gles, sample_scale| {
++                        let mut raw_elems: Vec<TileRenderElement<GlesRenderer>> = Vec::new();
++                        let sample_ctx = RenderCtx {
++                            renderer: gles,
++                            target: RenderTarget::Output,
++                            xray: None,
++                        };
++                        self.window.render_normal(
++                            sample_ctx,
++                            Point::from((0., 0.)),
++                            sample_scale,
++                            1.0,
++                            &mut |elem| match elem {
++                                LayoutElementRenderElement::Wayland(w_elem) => {
++                                    if is_rescaled {
++                                        raw_elems.push(
++                                            RescaleRenderElement::from_element(
++                                                w_elem,
++                                                Point::from((0, 0)),
++                                                content_scale,
++                                            )
++                                            .into(),
++                                        );
++                                    } else {
++                                        raw_elems.push(
++                                            LayoutElementRenderElement::Wayland(w_elem).into(),
++                                        );
++                                    }
++                                }
++                                other => raw_elems.push(other.into()),
++                            },
++                        );
++                        raw_elems
++                    },
++                );
++            }
+ 
+-            let halo = BorderRenderElement::new(
+-                halo_size,
+-                Rectangle::from_size(halo_size),
+-                GradientInterpolation::default(),
+-                halo_col,
+-                halo_col,
+-                0.,
+-                Rectangle::from_size(halo_size),
+-                0.,
+-                CornerRadius::from(3.25),
++            let cx = self.pill_center_x(area.loc.x, area.size.w);
++            let (core, halo) = self.smart_pill.borrow_mut().render_elements(
++                cx,
++                area.loc.y,
+                 scale.x as f32,
+-                pill_alpha * 0.16 * win_alpha,
+-            )
+-            .with_location(Point::from((cx - 19., ty - 1.)));
++                pill_alpha,
++                win_alpha,
++            );
++            push(core.into());
+             push(halo.into());
+         }
+ 
+diff --git a/src/layout/workspace.rs b/src/layout/workspace.rs
+index 6e2c017..4eb3011 100755
+--- a/src/layout/workspace.rs
++++ b/src/layout/workspace.rs
+@@ -1795,6 +1795,7 @@ impl<W: LayoutElement> Workspace<W> {
+     pub fn touch_window_hit(
+         &self,
+         pos: Point<f64, Logical>,
++        is_pointer: bool,
+     ) -> Option<WorkspaceTouchHit<&W, W::Id>> {
+         // 1. Visible floating windows in front-to-back z-order.
+         if self.is_floating_visible() {
+@@ -1809,10 +1810,10 @@ impl<W: LayoutElement> Workspace<W> {
+                 let top = win_loc.y;
+                 let bottom = win_loc.y + win_size.h;
+ 
+-                // Top-center pill handle (`72 x 31 px`).
++                // Smart-avoided top pill handle.
+                 if win_size.w >= 96. {
+-                    let cx = left + win_size.w * 0.5;
+-                    if (pos.x - cx).abs() <= 36. && pos.y >= top - 11. && pos.y <= top + 20. {
++                    let cx = tile.pill_center_x(left, win_size.w);
++                    if super::smart_pill::hit_test_pill(pos, cx, top, is_pointer) {
+                         return Some(WorkspaceTouchHit::TopPill {
+                             window: tile.window(),
+                             pill_anchor_in_ws: Point::from((cx, top)),
+@@ -1872,7 +1873,7 @@ impl<W: LayoutElement> Workspace<W> {
+         }
+ 
+         // 2. Top-center pill handle on visible scrolling tiles.
+-        if let Some((win, anchor)) = self.scrolling.pill_hit_under(pos) {
++        if let Some((win, anchor)) = self.scrolling.pill_hit_under(pos, is_pointer) {
+             return Some(WorkspaceTouchHit::TopPill {
+                 window: win,
+                 pill_anchor_in_ws: anchor,
+diff --git a/src/niri.rs b/src/niri.rs
+index 19df9f5..9457936 100755
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -4949,6 +4949,21 @@ impl Niri {
+ 
+             // Render.
+             res = backend.render(self, output, target_presentation_time);
++            if self.layout.are_animations_ongoing(Some(output)) {
++                if let Some(st) = self.output_state.get_mut(output) {
++                    st.unfinished_animations_remain = true;
++                }
++            }
++            if let Some(delay) = crate::layout::smart_pill::take_deferred_pill_wakeup() {
++                let _ = self.event_loop.insert_source(
++                    Timer::from_duration(delay),
++                    move |_, _, state| {
++                        crate::layout::smart_pill::mark_pill_timer_fired();
++                        state.niri.queue_redraw_all();
++                        TimeoutAction::Drop
++                    },
++                );
++            }
+         }
+ 
+         let is_locked = self.is_locked();
+diff --git a/src/render_helpers/mod.rs b/src/render_helpers/mod.rs
+index 3fdb76f..ce73bc9 100755
+--- a/src/render_helpers/mod.rs
++++ b/src/render_helpers/mod.rs
+@@ -231,6 +231,36 @@ pub fn render_to_texture(
+     Ok((texture, sync_point))
+ }
+ 
++pub fn render_and_download_into(
++    renderer: &mut GlesRenderer,
++    cached_tex: &mut Option<(GlesTexture, Size<i32, Physical>)>,
++    size: Size<i32, Physical>,
++    scale: Scale<f64>,
++    transform: Transform,
++    fourcc: Fourcc,
++    elements: impl Iterator<Item = impl RenderElement<GlesRenderer>>,
++) -> anyhow::Result<GlesMapping> {
++    let _span = tracy_client::span!();
++
++    let need_alloc = match cached_tex {
++        Some((_, sz)) => *sz != size,
++        None => true,
++    };
++    if need_alloc {
++        let tex = create_texture(renderer, size, fourcc).context("error creating texture")?;
++        *cached_tex = Some((tex, size));
++    }
++    let (texture, _) = cached_tex.as_mut().unwrap();
++    let mut target = renderer
++        .bind(texture)
++        .context("error binding texture")?;
++
++    let _sync = render_elements(renderer, &mut target, size, scale, transform, elements)
++        .context("error rendering")?;
++
++    copy_framebuffer(renderer, &target, fourcc).context("error copying framebuffer")
++}
++
+ pub fn render_and_download(
+     renderer: &mut GlesRenderer,
+     size: Size<i32, Physical>,
+diff --git a/src/window/mapped.rs b/src/window/mapped.rs
+index 53c27b2..f2c998a 100755
+--- a/src/window/mapped.rs
++++ b/src/window/mapped.rs
+@@ -12,7 +12,12 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+ use smithay::reexports::wayland_server::Resource as _;
+ use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size, Transform};
+-use smithay::wayland::compositor::{remove_pre_commit_hook, with_states, HookId, SurfaceData};
++use smithay::backend::renderer::utils::{CommitCounter, RendererSurfaceStateUserData};
++use smithay::reexports::wayland_server::backend::ObjectId;
++use smithay::wayland::compositor::{
++    remove_pre_commit_hook, with_states, with_surface_tree_downward, HookId, SurfaceData,
++    TraversalAction,
++};
+ use smithay::wayland::seat::WaylandFocus;
+ use smithay::wayland::shell::xdg::{
+     SurfaceCachedState, ToplevelCachedState, ToplevelConfigure, ToplevelSurface,
+@@ -202,6 +207,9 @@ pub struct Mapped {
+ 
+     /// Set when `scaled_target_size` or `scaled_sizing_mode` changed synchronously.
+     scaled_dirty: bool,
++
++    /// Per-surface commit counters for zero-overhead top-strip (`y < 44px`) damage gating.
++    pill_seen_commits: RefCell<Vec<(ObjectId, CommitCounter)>>,
+ }
+ 
+ niri_render_elements! {
+@@ -320,6 +328,7 @@ impl Mapped {
+             scaled_target_size: None,
+             scaled_sizing_mode: SizingMode::Normal,
+             scaled_dirty: false,
++            pill_seen_commits: RefCell::new(Vec::new()),
+         };
+ 
+         let initial_mode = rv.sizing_mode();
+@@ -707,6 +716,105 @@ impl LayoutElement for Mapped {
+         self.compute_content_scale()
+     }
+ 
++    fn allows_smart_pill_avoidance(&self) -> bool {
++        with_toplevel_role(self.toplevel(), |role| {
++            let Some(app_id) = role.app_id.as_deref() else {
++                return true;
++            };
++            let lower = app_id.to_ascii_lowercase();
++            !matches!(
++                lower.as_str(),
++                "foot"
++                    | "footclient"
++                    | "org.codeberg.dnkl.foot"
++                    | "alacritty"
++                    | "kitty"
++                    | "org.wezfurlong.wezterm"
++                    | "wezterm"
++                    | "mpv"
++                    | "io.mpv.mpv"
++                    | "vlc"
++            )
++        })
++    }
++
++    fn poll_top_strip_dirty(&self) -> bool {
++        let s = self.compute_content_scale().max(0.1);
++        let strip_h_unscaled = 44.0 / s;
++        let root_off = Point::from((0.0, 0.0)) - self.window.geometry().loc.to_f64();
++        let surface = self.toplevel().wl_surface();
++        let mut dirty = false;
++        let mut seen = self.pill_seen_commits.borrow_mut();
++        if seen.len() > 24 {
++            seen.clear();
++        }
++
++        with_surface_tree_downward(
++            surface,
++            root_off,
++            |_, states, loc| {
++                let mut loc = *loc;
++                if let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() {
++                    if let Some(view) = data.lock().unwrap().view() {
++                        loc += view.offset.to_f64();
++                        return TraversalAction::DoChildren(loc);
++                    }
++                }
++                TraversalAction::SkipChildren
++            },
++            |surf, states, loc| {
++                let mut loc = *loc;
++                let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
++                    return;
++                };
++                let guard = data.lock().unwrap();
++                let Some(view) = guard.view() else {
++                    return;
++                };
++                loc += view.offset.to_f64();
++                if loc.y >= strip_h_unscaled || loc.y + f64::from(view.dst.h) <= 0.0 {
++                    return;
++                }
++
++                let id = surf.id();
++                let cur = guard.current_commit();
++                let prev = seen.iter().find(|(oid, _)| *oid == id).map(|(_, c)| *c);
++                if prev == Some(cur) {
++                    return;
++                }
++
++                let dmg = guard.damage_since(prev);
++                if let Some(slot) = seen.iter_mut().find(|(oid, _)| *oid == id) {
++                    slot.1 = cur;
++                } else {
++                    seen.push((id, cur));
++                }
++
++                let buf_scale = f64::from(guard.buffer_scale().max(1));
++                let ratio_y = if view.dst.h > 0 && view.src.size.h > 0.0 {
++                    (view.src.size.h * buf_scale) / f64::from(view.dst.h)
++                } else {
++                    buf_scale
++                };
++                let src_y_off = view.src.loc.y * buf_scale;
++                let limit_buf_y =
++                    (src_y_off + (strip_h_unscaled - loc.y).max(0.0) * ratio_y).ceil() as i32;
++
++                let hit_top = if guard.buffer_transform() == Transform::Normal {
++                    dmg.iter().any(|r| r.loc.y < limit_buf_y)
++                } else {
++                    !dmg.is_empty()
++                };
++                if hit_top {
++                    dirty = true;
++                }
++            },
++            |_, _, _| true,
++        );
++
++        dirty
++    }
++
+     fn is_in_input_region(&self, point: Point<f64, Logical>) -> bool {
+         let s = self.compute_content_scale();
+         let unscaled = point.downscale(s);

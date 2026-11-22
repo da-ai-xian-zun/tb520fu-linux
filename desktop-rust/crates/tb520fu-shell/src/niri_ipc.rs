@@ -65,6 +65,47 @@ impl NiriSnapshot {
         self.windows.iter().find(|w| w.is_focused)
     }
 
+    /// Returns `true` when a Waydroid window is currently focused or visible side-by-side (`<= 1`
+    /// column away from the focused column) on an active workspace.
+    pub fn is_waydroid_visible(&self) -> bool {
+        let is_wd = |app_id: &str| {
+            let low = app_id.trim().to_ascii_lowercase();
+            low.starts_with("waydroid") || low.contains(".waydroid")
+        };
+        for w in &self.windows {
+            if !is_wd(&w.app_id) {
+                continue;
+            }
+            if w.is_focused {
+                return true;
+            }
+            let Some(ws_id) = w.workspace_id else {
+                continue;
+            };
+            let on_active_ws = self
+                .workspaces
+                .iter()
+                .any(|ws| ws.id == ws_id && (ws.is_active || ws.is_focused));
+            if !on_active_ws {
+                continue;
+            }
+            if w.is_floating {
+                return true;
+            }
+            let focused_col = self
+                .windows
+                .iter()
+                .find(|fw| fw.workspace_id == Some(ws_id) && fw.is_focused)
+                .and_then(|fw| fw.col_index);
+            match (w.col_index, focused_col) {
+                (Some(wc), Some(fc)) if wc.abs_diff(fc) <= 1 => return true,
+                (Some(wc), None) if wc <= 1 => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
     pub fn primary_output_name(&self) -> &str {
         self.workspaces
             .iter()
@@ -186,39 +227,7 @@ impl NiriSnapshot {
     }
 }
 
-fn find_socket_path() -> Option<String> {
-    if let Ok(s) = std::env::var("NIRI_SOCKET") {
-        if !s.is_empty() && std::path::Path::new(&s).exists() {
-            return Some(s);
-        }
-    }
-    let uid = unsafe { libc::getuid() };
-    let dir = format!("/run/user/{uid}");
-    let entries = std::fs::read_dir(dir).ok()?;
-    for e in entries.flatten() {
-        let name = e.file_name();
-        let s = name.to_string_lossy();
-        if s.starts_with("niri.") && s.ends_with(".sock") {
-            return Some(e.path().to_string_lossy().into_owned());
-        }
-    }
-    None
-}
-
-/// Send a single JSON request line to `$NIRI_SOCKET` and return the reply line (blocking; worker-only).
-pub fn send_niri_request(json_line: &str) -> Option<String> {
-    let sock = find_socket_path()?;
-    let mut stream = UnixStream::connect(sock).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(600)));
-    let mut line = json_line.trim().to_string();
-    line.push('\n');
-    stream.write_all(line.as_bytes()).ok()?;
-    let mut reader = BufReader::new(stream);
-    let mut reply = String::new();
-    reader.read_line(&mut reply).ok()?;
-    Some(reply)
-}
+pub use tb520fu_sys::niri_cfg::{find_niri_socket as find_socket_path, send_niri_request};
 
 enum NiriAsyncCmd {
     Json(String),
@@ -457,9 +466,15 @@ pub fn apply_split_preset_for_window(snap: &NiriSnapshot, win_id: u64, pct: f64)
 }
 
 /// Double-tap gutter reset: restore balanced `50%` column width and `50%` stack height.
-pub fn reset_50_50() {
-    set_column_width_pct(50.0);
+pub fn reset_50_50_scaled(aspect_locked: bool, sw: f64, sh: f64) {
+    let pct = tb520fu_sys::config::effective_preset_pct(50, aspect_locked, sw, sh);
+    set_column_width_pct(pct);
     set_window_height_pct(None, 50.0);
+}
+
+#[allow(dead_code)]
+pub fn reset_50_50() {
+    reset_50_50_scaled(true, 1472.0, 920.0);
 }
 
 pub fn spawn_command(argv: &[String]) {
@@ -558,8 +573,9 @@ pub fn power_on_monitors() {
 }
 
 /// Portrait Policy A: expand active columns to full width in portrait, restore `50%` split on landscape return.
-pub fn apply_portrait_policy(is_portrait: bool) {
-    let pct = if is_portrait { 100.0 } else { 50.0 };
+pub fn apply_portrait_policy(is_portrait: bool, aspect_locked: bool, sw: f64, sh: f64) {
+    let base = if is_portrait { 100 } else { 50 };
+    let pct = tb520fu_sys::config::effective_preset_pct(base, aspect_locked, sw, sh);
     set_column_width_pct(pct);
 }
 
@@ -827,11 +843,20 @@ pub fn spawn_niri_listener(shared: Arc<Mutex<NiriSnapshot>>, wakeup_fd: Option<i
 
                 let mut reader = BufReader::new(stream);
                 let mut line = String::new();
+                let mut last_wd_vis: Option<bool> = None;
                 while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
-                    let (changed, need_dp) = {
+                    let (changed, need_dp, wd_vis) = {
                         let mut st = shared.lock().unwrap();
-                        handle_event_line(&mut st, line.trim())
+                        let (ch, nd) = handle_event_line(&mut st, line.trim());
+                        let wv = if ch { Some(st.is_waydroid_visible()) } else { None };
+                        (ch, nd, wv)
                     };
+                    if let Some(vis) = wd_vis {
+                        if last_wd_vis != Some(vis) {
+                            last_wd_vis = Some(vis);
+                            crate::sys_state::set_waydroid_active(vis);
+                        }
+                    }
                     if need_dp {
                         let dp = query_external_dp();
                         shared.lock().unwrap().external_dp = dp;

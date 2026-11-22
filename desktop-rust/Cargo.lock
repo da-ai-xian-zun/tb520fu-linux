@@ -4197,7 +4197,7 @@ dependencies = [
 
 [[package]]
 name = "tb520fu-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -4208,13 +4208,14 @@ dependencies = [
 
 [[package]]
 name = "tb520fu-osk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cosmic-text",
  "libc",
  "libloading",
  "serde",
  "serde_json",
+ "tb520fu-sys",
  "tb520fu-ui",
  "tiny-skia 0.11.4",
  "tokio",
@@ -4224,7 +4225,7 @@ dependencies = [
 
 [[package]]
 name = "tb520fu-settings"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "png 0.17.16",
@@ -4238,7 +4239,7 @@ dependencies = [
 
 [[package]]
 name = "tb520fu-shell"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cosmic-text",
  "libc",
@@ -4247,6 +4248,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tb520fu-osk",
+ "tb520fu-sys",
  "tb520fu-ui",
  "tiny-skia 0.11.4",
  "tokio",
@@ -4255,19 +4257,21 @@ dependencies = [
 
 [[package]]
 name = "tb520fu-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "libloading",
  "serde",
  "serde_json",
  "tokio",
+ "toml",
+ "toml_edit",
  "zbus",
 ]
 
 [[package]]
 name = "tb520fu-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ash",
  "cosmic-text",
@@ -4484,6 +4488,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

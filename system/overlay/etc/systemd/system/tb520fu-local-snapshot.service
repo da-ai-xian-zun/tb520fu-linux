@@ -1,0 +1,9 @@
+[Unit]
+Description=TB520FU local read-only btrfs snapshot (@daily/@home)
+ConditionPathExists=/dev/disk/by-partlabel/linux
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tb520fu-local-snapshot
+IOSchedulingClass=idle
+Nice=10

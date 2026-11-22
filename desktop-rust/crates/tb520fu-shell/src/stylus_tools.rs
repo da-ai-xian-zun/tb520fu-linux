@@ -8,12 +8,13 @@ use cosmic_text::Align;
 use tb520fu_ui::canvas::{Canvas, RectF};
 use tb520fu_ui::color::{Palette, Rgba};
 use tb520fu_ui::haptics::{HapticEngine, HapticKind};
+use tb520fu_ui::spring::Spring1D;
 use tb520fu_ui::svg_icons::IconSet;
 use tb520fu_ui::text::{FontWeight, TextEngine};
 use tb520fu_ui::widgets::BitmapIcon;
 
 use crate::niri_ipc::{
-    apply_split_preset_for_window, center_window_id, focus_trailing_empty_workspace,
+    apply_split_preset_for_window, center_window_id, close_window, focus_trailing_empty_workspace,
     move_window_to_tiling_id, NiriSnapshot,
 };
 use crate::statusbar::BAR_HEIGHT;
@@ -73,10 +74,11 @@ enum ToolHit {
     OrbAnnot,
     OrbNote,
     OrbNewWs,
-    // Window Top-Pill Liquid Glass Capsule
+    // Window Top-Pill Liquid Glass Capsule (2-Row: Presets + Center/Close)
     WinSplitPreset { win_id: u64, pct: u8 },
     WinMoveToTiling(u64),
     WinCenter(u64),
+    WinClose(u64),
     // Annotation Toolbar
     AnnotColor(usize),
     AnnotWidth(usize),
@@ -113,12 +115,18 @@ enum GutterDrag {
 pub struct CompanionTools {
     // 1. Live Media Controller Popup
     pub island_open: bool,
+    pub island_reveal: Spring1D,
+    cached_media_title: String,
+    cached_media_artist: String,
+    cached_media_playing: bool,
     island_rect: RectF,
 
     // 2. Quick Note Pad
     pub note_open: bool,
     pub note_focused: bool,
     pub note_text: String,
+    pub note_ime_preedit: String,
+    pub note_caret_rect: Option<(i32, i32, i32, i32)>,
     pub note_pos: (f32, f32),
 
     // 3. Screenshot + Stylus Annotation
@@ -146,6 +154,8 @@ pub struct CompanionTools {
     note_header_rect: RectF,
     annot_bar_rect: RectF,
     last_screen_w: f32,
+    last_screen_h: f32,
+    last_aspect_locked: bool,
     drag: GutterDrag,
 }
 
@@ -160,10 +170,16 @@ impl CompanionTools {
         let note_text = fs::read_to_string(Self::note_path()).unwrap_or_default();
         Self {
             island_open: false,
+            island_reveal: Spring1D::normalized(0.0, 22.0, 1.0),
+            cached_media_title: String::new(),
+            cached_media_artist: String::new(),
+            cached_media_playing: false,
             island_rect: RectF::default(),
             note_open: false,
             note_focused: false,
             note_text,
+            note_ime_preedit: String::new(),
+            note_caret_rect: None,
             note_pos: (1060.0, 88.0),
             annot_open: false,
             annot_bg: None,
@@ -182,6 +198,8 @@ impl CompanionTools {
             note_header_rect: RectF::default(),
             annot_bar_rect: RectF::default(),
             last_screen_w: 1472.0,
+            last_screen_h: 920.0,
+            last_aspect_locked: true,
             drag: GutterDrag::None,
         }
     }
@@ -231,18 +249,46 @@ impl CompanionTools {
         self.island_open = false;
     }
 
+    pub fn sync_island(&mut self, sys: &SysSnapshot) {
+        let has_media = !sys.media_title.is_empty() || sys.media_playing;
+        if !has_media {
+            self.island_open = false;
+        } else {
+            self.cached_media_title = if sys.media_title.is_empty() {
+                "正在播放".into()
+            } else {
+                sys.media_title.clone()
+            };
+            self.cached_media_artist = sys.media_artist.clone();
+            self.cached_media_playing = sys.media_playing;
+        }
+        self.island_reveal
+            .set_target(if self.island_open && has_media { 1.0 } else { 0.0 });
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.island_reveal.is_animating()
+    }
+
     pub fn has_visible_layer(&self, prefs: &ShellPrefs, _niri: &NiriSnapshot) -> bool {
         self.annot_open
             || self.win_menu.is_some()
             || self.island_open
+            || self.island_reveal.pos > 0.004
             || self.note_open
             || prefs.live_captions
             || prefs.pen_orb
             || prefs.pen_corners
     }
 
-    pub fn tick(&mut self, _dt: f32, prefs: &ShellPrefs) -> bool {
-        let mut rd = false;
+    pub fn tick(&mut self, dt: f32, sys: &SysSnapshot, prefs: &ShellPrefs) -> bool {
+        self.sync_island(sys);
+        let mut rd = self.island_reveal.step(dt);
+        if self.island_reveal.pos <= 0.002 && self.island_reveal.target == 0.0 && !self.island_open {
+            self.cached_media_title.clear();
+            self.cached_media_artist.clear();
+            self.cached_media_playing = false;
+        }
         if prefs.live_captions
             && self
                 .last_caption_poll
@@ -283,10 +329,15 @@ impl CompanionTools {
         let sw = canvas.logical_width();
         let sh = canvas.logical_height();
         self.last_screen_w = sw.max(1.0);
+        self.last_screen_h = sh.max(1.0);
+        self.last_aspect_locked = prefs.aspect_locked_presets;
 
         let has_media = !sys.media_title.is_empty() || sys.media_playing;
-        if !has_media {
-            self.island_open = false;
+        if self.island_open && has_media && self.island_reveal.pos == 0.0 && self.island_reveal.target == 0.0 {
+            self.sync_island(sys);
+            self.island_reveal.snap(1.0);
+        } else {
+            self.sync_island(sys);
         }
 
         // Auto-close window menu if target window closed or Overview opened
@@ -309,37 +360,38 @@ impl CompanionTools {
         canvas.clear(Rgba::TRANSPARENT);
         let mut regions: Vec<RectF> = Vec::with_capacity(12);
 
-        // 1. Window Top-Pill Liquid Glass Capsule (anchored below tapped `36x4.5` pill)
+        // 1. Window Top-Pill 2-Row Liquid Glass Capsule (Row 1: Width Presets; Row 2: Center + Close)
         if let Some(wm) = self.win_menu {
             let win_opt = niri.windows.iter().find(|w| w.id == wm.win_id);
             let is_floating = win_opt.map(|w| w.is_floating).unwrap_or(wm.is_floating);
             let presets = prefs.normalized_width_presets();
-            let pad_x = 9.0_f32;
+            let pad_x = 10.0_f32;
+            let pad_y = 9.0_f32;
             let pill_h = 34.0_f32;
-            let mh = 50.0_f32; // >= MIN_BLUR_SIDE (40.0) so Niri Dual-Kawase rounded blur engages
-            let pill_w = 50.0_f32;
-            let pill_gap = 5.0_f32;
-            let sep_span = 17.0_f32;
-            let center_w = 56.0_f32;
-            let mw = if is_floating {
-                pad_x * 2.0 + 78.0 + 6.0 + 58.0
-            } else {
-                let n = presets.len() as f32;
-                pad_x * 2.0 + n * pill_w + (n - 1.0).max(0.0) * pill_gap + sep_span + center_w
-            };
+            let row_gap = 7.0_f32;
+            let pill_gap = 6.0_f32;
+            let n = presets.len().max(2) as f32;
+            let min_inner_w = if is_floating { 216.0_f32 } else { 184.0_f32 };
+            let raw_row1_w = n * 52.0 + (n - 1.0) * pill_gap;
+            let inner_w = raw_row1_w.max(min_inner_w);
+            let pill_w = (inner_w - (n - 1.0) * pill_gap) / n;
+            let mw = pad_x * 2.0 + inner_w;
+            let mh = pad_y * 2.0 + pill_h * 2.0 + row_gap; // 93.0 >= MIN_BLUR_SIDE (40.0)
+            let rad = 22.0_f32;
+
             let mx = (wm.cx - mw * 0.5).clamp(14.0, (sw - mw - 14.0).max(14.0));
             let my = (wm.ty + 14.0).clamp((BAR_HEIGHT as f32) + 8.0, (sh - mh - 18.0).max(60.0));
             let card = RectF::new(mx, my, mw, mh);
             self.win_menu_rect = card;
 
             let monet = tb520fu_ui::vk_renderer::active_wallpaper_monet();
-            canvas.draw_glass_shadow(card, 25.0, 16.0, 5.0, if pal.light { 0.18 } else { 0.30 });
+            canvas.draw_glass_shadow(card, rad, 16.0, 5.0, if pal.light { 0.18 } else { 0.30 });
             if pal.glass {
                 let (glass_tint, glass_rim, sheen) = if pal.light {
                     (
                         Rgba::rgb(244, 247, 255)
                             .lerp(monet.accent, 0.14)
-                            .with_alpha(0.54),
+                            .with_alpha(0.56),
                         Rgba::rgba_f(255, 255, 255, 0.82),
                         0.065,
                     )
@@ -347,14 +399,14 @@ impl CompanionTools {
                     (
                         Rgba::rgb(64, 72, 92)
                             .lerp(monet.accent, 0.18)
-                            .with_alpha(0.46),
+                            .with_alpha(0.48),
                         Rgba::WHITE.lerp(monet.accent, 0.22).with_alpha(0.38),
                         0.085,
                     )
                 };
                 canvas.fill_glass_corners_styled(
                     card,
-                    [25.0; 4],
+                    [rad; 4],
                     pal,
                     glass_tint,
                     glass_rim,
@@ -362,120 +414,135 @@ impl CompanionTools {
                     1.0,
                 );
             } else {
-                canvas.fill_round_rect(card, 25.0, pal.card);
-                canvas.stroke_round_rect(card, 25.0, 1.0, pal.hair);
+                canvas.fill_round_rect(card, rad, pal.card);
+                canvas.stroke_round_rect(card, rad, 1.0, pal.hair);
             }
             regions.push(card);
 
             let pill_well = if !pal.glass {
                 pal.chip
             } else if pal.light {
-                Rgba::rgba_f(255, 255, 255, 0.48)
+                Rgba::rgba_f(255, 255, 255, 0.50)
             } else {
-                Rgba::rgba_f(18, 24, 38, 0.34)
+                Rgba::rgba_f(18, 24, 38, 0.36)
             };
             let pill_rim = if !pal.glass {
                 Rgba::TRANSPARENT
             } else if pal.light {
-                Rgba::rgba_f(255, 255, 255, 0.64)
+                Rgba::rgba_f(255, 255, 255, 0.66)
             } else {
                 Rgba::rgba_f(255, 255, 255, 0.18)
             };
-            let row_y = my + (mh - pill_h) * 0.5;
 
-            if is_floating {
-                let mut bx = mx + pad_x;
-                for (lbl, bw, hit) in [
-                    ("贴回分栏", 78.0_f32, ToolHit::WinMoveToTiling(wm.win_id)),
-                    ("居中", 58.0_f32, ToolHit::WinCenter(wm.win_id)),
-                ] {
-                    let br = RectF::new(bx, row_y, bw, pill_h);
+            // Row 1: Proportional Column Width Presets (`[ 33% ] [ 50% ] [ 67% ] [ 100% ]`)
+            let row1_y = my + pad_y;
+            let cur_prop = win_opt
+                .filter(|w| !w.is_floating)
+                .map(|w| ((w.tile_width as f32 + 12.0) / (sw - 12.0).max(1.0)).clamp(0.15, 1.0));
+            let active_idx = cur_prop.and_then(|cp| {
+                presets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &p)| {
+                        let rf = (prefs.effective_preset_proportion(p, sw as f64, sh as f64) / 100.0)
+                            as f32;
+                        (i, (cp - rf).abs())
+                    })
+                    .filter(|&(_, diff)| diff <= 0.035)
+                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .map(|(i, _)| i)
+            });
+
+            let mut bx = mx + pad_x;
+            for (bi, &pct) in presets.iter().enumerate() {
+                let br = RectF::new(bx, row1_y, pill_w, pill_h);
+                let active = active_idx == Some(bi);
+                if active {
+                    canvas.fill_round_rect(br, 17.0, pal.acc.with_alpha(0.92));
+                    canvas.stroke_round_rect(br, 17.0, 1.0, Rgba::rgba_f(255, 255, 255, 0.34));
+                } else {
                     canvas.fill_round_rect(br, 17.0, pill_well);
                     if pill_rim.a > 0 {
                         canvas.stroke_round_rect(br, 17.0, 1.0, pill_rim);
                     }
+                }
+                let lbl = format!("{pct}%");
+                text.draw_in_rect(
+                    canvas,
+                    &lbl,
+                    br,
+                    12.8,
+                    FontWeight::SemiBold,
+                    if active { Rgba::WHITE } else { pal.ink },
+                    Align::Center,
+                );
+                self.hits.push((
+                    br,
+                    ToolHit::WinSplitPreset {
+                        win_id: wm.win_id,
+                        pct,
+                    },
+                ));
+                bx += pill_w + pill_gap;
+            }
+
+            // Row 2: `[ 居中 ] [ 关闭 ]` (plus `[ 贴回分栏 ]` when currently floating)
+            let row2_y = row1_y + pill_h + row_gap;
+            let close_bg = if pal.light {
+                Rgba::hex(0xef4444).with_alpha(0.14)
+            } else {
+                Rgba::hex(0xef4444).with_alpha(0.24)
+            };
+            let close_rim = Rgba::hex(0xef4444).with_alpha(if pal.light { 0.32 } else { 0.42 });
+            let close_fg = if pal.light {
+                Rgba::hex(0xdc2626)
+            } else {
+                Rgba::hex(0xfca5a5)
+            };
+
+            if is_floating {
+                let w3 = (inner_w - 2.0 * pill_gap) / 3.0;
+                let tile_r = RectF::new(mx + pad_x, row2_y, w3, pill_h);
+                let center_r = RectF::new(tile_r.x + w3 + pill_gap, row2_y, w3, pill_h);
+                let close_r = RectF::new(center_r.x + w3 + pill_gap, row2_y, w3, pill_h);
+
+                for (r, lbl, hit) in [
+                    (tile_r, "贴回", ToolHit::WinMoveToTiling(wm.win_id)),
+                    (center_r, "居中", ToolHit::WinCenter(wm.win_id)),
+                ] {
+                    canvas.fill_round_rect(r, 17.0, pill_well);
+                    if pill_rim.a > 0 {
+                        canvas.stroke_round_rect(r, 17.0, 1.0, pill_rim);
+                    }
                     text.draw_in_rect(
                         canvas,
                         lbl,
-                        br,
+                        r,
                         12.8,
                         FontWeight::SemiBold,
                         pal.ink,
                         Align::Center,
                     );
-                    self.hits.push((br, hit));
-                    bx += bw + 6.0;
-                }
-            } else {
-                let cur_prop = win_opt
-                    .filter(|w| !w.is_floating)
-                    .map(|w| ((w.tile_width as f32 + 12.0) / (sw - 12.0).max(1.0)).clamp(0.15, 1.0));
-                let active_idx = cur_prop.and_then(|cp| {
-                    presets
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &p)| {
-                            let rf = (ShellPrefs::preset_pct_to_proportion(p) / 100.0) as f32;
-                            (i, (cp - rf).abs())
-                        })
-                        .filter(|&(_, diff)| diff <= 0.035)
-                        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                        .map(|(i, _)| i)
-                });
-
-                let mut bx = mx + pad_x;
-                for (bi, &pct) in presets.iter().enumerate() {
-                    let br = RectF::new(bx, row_y, pill_w, pill_h);
-                    let active = active_idx == Some(bi);
-                    if active {
-                        canvas.fill_round_rect(br, 17.0, pal.acc.with_alpha(0.92));
-                        canvas.stroke_round_rect(
-                            br,
-                            17.0,
-                            1.0,
-                            Rgba::rgba_f(255, 255, 255, 0.34),
-                        );
-                    } else {
-                        canvas.fill_round_rect(br, 17.0, pill_well);
-                        if pill_rim.a > 0 {
-                            canvas.stroke_round_rect(br, 17.0, 1.0, pill_rim);
-                        }
-                    }
-                    let lbl = format!("{pct}%");
-                    text.draw_in_rect(
-                        canvas,
-                        &lbl,
-                        br,
-                        12.8,
-                        FontWeight::SemiBold,
-                        if active { Rgba::WHITE } else { pal.ink },
-                        Align::Center,
-                    );
-                    self.hits.push((
-                        br,
-                        ToolHit::WinSplitPreset {
-                            win_id: wm.win_id,
-                            pct,
-                        },
-                    ));
-                    bx += pill_w + pill_gap;
+                    self.hits.push((r, hit));
                 }
 
-                let sep_x = bx - pill_gap + (sep_span - 1.0) * 0.5;
-                canvas.fill_rect(
-                    RectF::new(
-                        sep_x,
-                        my + (mh - 20.0) * 0.5,
-                        1.0,
-                        20.0,
-                    ),
-                    if pal.light {
-                        Rgba::rgba_f(0, 0, 0, 0.12)
-                    } else {
-                        Rgba::rgba_f(255, 255, 255, 0.22)
-                    },
+                canvas.fill_round_rect(close_r, 17.0, close_bg);
+                canvas.stroke_round_rect(close_r, 17.0, 1.0, close_rim);
+                text.draw_in_rect(
+                    canvas,
+                    "关闭",
+                    close_r,
+                    12.8,
+                    FontWeight::SemiBold,
+                    close_fg,
+                    Align::Center,
                 );
-                let center_r = RectF::new(bx - pill_gap + sep_span, row_y, center_w, pill_h);
+                self.hits.push((close_r, ToolHit::WinClose(wm.win_id)));
+            } else {
+                let w2 = (inner_w - pill_gap) * 0.5;
+                let center_r = RectF::new(mx + pad_x, row2_y, w2, pill_h);
+                let close_r = RectF::new(center_r.x + w2 + pill_gap, row2_y, w2, pill_h);
+
                 canvas.fill_round_rect(center_r, 17.0, pill_well);
                 if pill_rim.a > 0 {
                     canvas.stroke_round_rect(center_r, 17.0, 1.0, pill_rim);
@@ -490,18 +557,57 @@ impl CompanionTools {
                     Align::Center,
                 );
                 self.hits.push((center_r, ToolHit::WinCenter(wm.win_id)));
+
+                canvas.fill_round_rect(close_r, 17.0, close_bg);
+                canvas.stroke_round_rect(close_r, 17.0, 1.0, close_rim);
+                icons.draw(
+                    canvas,
+                    "close",
+                    RectF::new(
+                        close_r.x + close_r.w * 0.5 - 24.0,
+                        close_r.y + (pill_h - 14.0) * 0.5,
+                        14.0,
+                        14.0,
+                    ),
+                    close_fg,
+                    2.1,
+                );
+                text.draw_in_rect(
+                    canvas,
+                    "关闭",
+                    RectF::new(close_r.x + close_r.w * 0.5 - 6.0, close_r.y, 38.0, pill_h),
+                    12.8,
+                    FontWeight::SemiBold,
+                    close_fg,
+                    Align::Left,
+                );
+                self.hits.push((close_r, ToolHit::WinClose(wm.win_id)));
             }
         }
 
-        // 2. Luminous Monet Liquid Glass Media Controller Card (only when media is active — zero timer!)
-        if self.island_open && has_media {
-            let iw = 372.0_f32;
-            let ih = 76.0_f32;
-            let card = RectF::new((sw - iw) * 0.5, (BAR_HEIGHT as f32) + 8.0, iw, ih);
-            self.island_rect = card;
+        // 2. Luminous Monet Liquid Glass Media Controller Card (smoothly scales & fades on open/close)
+        let ir = self.island_reveal.pos.clamp(0.0, 1.0);
+        if ir > 0.004 {
+            let ease = 1.0 - (1.0 - ir).powi(2);
+            let alpha = (ir * ir * (3.0 - 2.0 * ir)).clamp(0.0, 1.0);
+            let iw = 248.0_f32 + 124.0_f32 * ease; // >= MIN_BLUR_SIDE (40.0) throughout close
+            let ih = 52.0_f32 + 24.0_f32 * ease;   // >= MIN_BLUR_SIDE (40.0) throughout close
+            let rad = (ih * 0.342).clamp(18.0, 26.0);
+            let iy = (BAR_HEIGHT as f32) - 6.0 + 14.0 * ease;
+            let card = RectF::new((sw - iw) * 0.5, iy, iw, ih);
+            let interactive_island = self.island_open && has_media;
+            if interactive_island {
+                self.island_rect = card;
+            }
 
             let monet = tb520fu_ui::vk_renderer::active_wallpaper_monet();
-            canvas.draw_glass_shadow(card, 26.0, 18.0, 5.0, if pal.light { 0.18 } else { 0.30 });
+            canvas.draw_glass_shadow(
+                card,
+                rad,
+                18.0 * ease.max(0.45),
+                5.0 * ease,
+                (if pal.light { 0.18 } else { 0.30 }) * alpha,
+            );
             if pal.glass {
                 let (glass_tint, glass_rim, sheen) = if pal.light {
                     (
@@ -522,127 +628,167 @@ impl CompanionTools {
                 };
                 canvas.fill_glass_corners_styled(
                     card,
-                    [26.0; 4],
+                    [rad; 4],
                     pal,
                     glass_tint,
                     glass_rim,
                     sheen,
-                    1.0,
+                    alpha,
                 );
             } else {
-                canvas.fill_round_rect(card, 26.0, pal.card);
-                canvas.stroke_round_rect(card, 26.0, 1.0, pal.hair);
+                canvas.fill_round_rect(card, rad, pal.card.with_alpha(alpha));
+                canvas.stroke_round_rect(card, rad, 1.0, pal.hair.with_alpha(alpha));
             }
-            regions.push(RectF::new(0.0, 0.0, sw, sh));
+            if interactive_island {
+                regions.push(RectF::new(0.0, 0.0, sw, sh));
+            }
 
-            let art_r = RectF::new(card.x + 14.0, card.y + (ih - 48.0) * 0.5, 48.0, 48.0);
-            canvas.fill_v_gradient(
-                art_r,
-                15.0,
-                Rgba::hex(0x6366f1),
-                Rgba::hex(0xec4899),
-            );
-            canvas.fill_radial_glow(
-                art_r,
-                15.0,
-                art_r.x + art_r.w * 0.85,
-                art_r.y + art_r.h * 0.88,
-                art_r.w * 0.85,
-                Rgba::hex(0xfb923c).with_alpha(0.70),
-            );
-            icons.draw(
-                canvas,
-                "music",
-                art_r.inset(13.5, 13.5),
-                Rgba::WHITE.with_alpha(0.95),
-                1.95,
-            );
+            let content_alpha = (((ir - 0.14) / 0.86).clamp(0.0, 1.0) * alpha).clamp(0.0, 1.0);
+            if content_alpha > 0.01 {
+                canvas.set_clip_round_rect(Some((card.inset(2.0, 1.0), [rad; 4])));
 
-            let m_title = if sys.media_title.is_empty() {
-                "正在播放"
-            } else {
-                sys.media_title.as_str()
-            };
-            let m_sub = if sys.media_artist.is_empty() {
-                if sys.media_playing {
+                let art_sz = 36.0_f32 + 12.0_f32 * ease;
+                let art_rad = art_sz * 0.3125;
+                let art_pad_x = 10.0 + 4.0 * ease;
+                let art_r = RectF::new(card.x + art_pad_x, card.y + (ih - art_sz) * 0.5, art_sz, art_sz);
+                canvas.fill_v_gradient(
+                    art_r,
+                    art_rad,
+                    Rgba::hex(0x6366f1).with_alpha(content_alpha),
+                    Rgba::hex(0xec4899).with_alpha(content_alpha),
+                );
+                canvas.fill_radial_glow(
+                    art_r,
+                    art_rad,
+                    art_r.x + art_r.w * 0.85,
+                    art_r.y + art_r.h * 0.88,
+                    art_r.w * 0.85,
+                    Rgba::hex(0xfb923c).with_alpha(0.70 * content_alpha),
+                );
+                let ic_inset = art_sz * 0.28;
+                icons.draw(
+                    canvas,
+                    "music",
+                    art_r.inset(ic_inset, ic_inset),
+                    Rgba::WHITE.with_alpha(0.95 * content_alpha),
+                    1.95,
+                );
+
+                let is_playing = if has_media {
+                    sys.media_playing
+                } else {
+                    self.cached_media_playing
+                };
+                let m_title = if !sys.media_title.is_empty() {
+                    sys.media_title.as_str()
+                } else if !self.cached_media_title.is_empty() {
+                    self.cached_media_title.as_str()
+                } else {
+                    "正在播放"
+                };
+                let m_sub = if !sys.media_artist.is_empty() {
+                    sys.media_artist.as_str()
+                } else if !self.cached_media_artist.is_empty() {
+                    self.cached_media_artist.as_str()
+                } else if is_playing {
                     "正在播放"
                 } else {
                     "已暂停"
-                }
-            } else {
-                sys.media_artist.as_str()
-            };
-            let text_x = art_r.x + art_r.w + 12.0;
-            let text_w = (card.w - (text_x - card.x) - 134.0).max(60.0);
-            text.draw_in_rect(
-                canvas,
-                m_title,
-                RectF::new(text_x, card.y + 17.0, text_w, 22.0),
-                14.0,
-                FontWeight::SemiBold,
-                pal.ink,
-                Align::Left,
-            );
-            text.draw_in_rect(
-                canvas,
-                m_sub,
-                RectF::new(text_x, card.y + 40.0, text_w, 18.0),
-                12.2,
-                FontWeight::Normal,
-                pal.ink2,
-                Align::Left,
-            );
+                };
 
-            let pill_well = if !pal.glass {
-                pal.chip
-            } else if pal.light {
-                Rgba::rgba_f(255, 255, 255, 0.48)
-            } else {
-                Rgba::rgba_f(18, 24, 38, 0.34)
-            };
-            let pill_rim = if !pal.glass {
-                Rgba::TRANSPARENT
-            } else if pal.light {
-                Rgba::rgba_f(255, 255, 255, 0.64)
-            } else {
-                Rgba::rgba_f(255, 255, 255, 0.18)
-            };
+                let bsz_main = 30.0_f32 + 8.0_f32 * ease;
+                let bsz_sub = 26.0_f32 + 8.0_f32 * ease;
+                let btn_gap = 4.0 + 1.0 * ease;
+                let btns_total_w = bsz_sub * 2.0 + bsz_main + btn_gap * 2.0;
+                let btns_right_pad = 10.0 + 4.0 * ease;
+                let btns_x0 = card.x + card.w - btns_right_pad - btns_total_w;
 
-            let mut bx = card.x + card.w - 126.0;
-            for (ic, hit, is_main) in [
-                ("skip_prev", ToolHit::IslandPrev, false),
-                (
-                    if sys.media_playing { "pause" } else { "play" },
-                    ToolHit::IslandPlayPause,
-                    true,
-                ),
-                ("skip_next", ToolHit::IslandNext, false),
-            ] {
-                let bsz = if is_main { 38.0_f32 } else { 34.0_f32 };
-                let br = RectF::new(bx, card.y + (ih - bsz) * 0.5, bsz, bsz);
-                if is_main {
-                    canvas.fill_round_rect(br, bsz * 0.5, pal.acc.with_alpha(0.92));
-                    canvas.stroke_round_rect(
-                        br,
-                        bsz * 0.5,
-                        1.0,
-                        Rgba::rgba_f(255, 255, 255, 0.32),
+                let text_x = art_r.x + art_r.w + 10.0 + 2.0 * ease;
+                let text_w = (btns_x0 - 8.0 - text_x).max(0.0);
+                if text_w > 24.0 {
+                    let cy_mid = card.y + ih * 0.5;
+                    text.draw_ellipsized(
+                        canvas,
+                        m_title,
+                        RectF::new(text_x, cy_mid - 20.0, text_w, 21.0),
+                        14.0,
+                        FontWeight::SemiBold,
+                        pal.ink.with_alpha(content_alpha),
+                        Align::Left,
                     );
-                } else {
-                    canvas.fill_round_rect(br, bsz * 0.5, pill_well);
-                    if pill_rim.a > 0 {
-                        canvas.stroke_round_rect(br, bsz * 0.5, 1.0, pill_rim);
-                    }
+                    text.draw_ellipsized(
+                        canvas,
+                        m_sub,
+                        RectF::new(text_x, cy_mid + 2.0, text_w, 18.0),
+                        12.2,
+                        FontWeight::Normal,
+                        pal.ink2.with_alpha(content_alpha),
+                        Align::Left,
+                    );
                 }
-                icons.draw(
-                    canvas,
-                    ic,
-                    br.inset(if is_main { 10.0 } else { 8.5 }, if is_main { 10.0 } else { 8.5 }),
-                    if is_main { Rgba::WHITE } else { pal.ink },
-                    1.95,
-                );
-                self.hits.push((br, hit));
-                bx += bsz + 5.0;
+
+                let pill_well = if !pal.glass {
+                    pal.chip
+                } else if pal.light {
+                    Rgba::rgba_f(255, 255, 255, 0.48)
+                } else {
+                    Rgba::rgba_f(18, 24, 38, 0.34)
+                }
+                .with_alpha(content_alpha);
+                let pill_rim = if !pal.glass {
+                    Rgba::TRANSPARENT
+                } else if pal.light {
+                    Rgba::rgba_f(255, 255, 255, 0.64)
+                } else {
+                    Rgba::rgba_f(255, 255, 255, 0.18)
+                }
+                .with_alpha(content_alpha);
+
+                let mut bx = btns_x0;
+                for (ic, hit, is_main) in [
+                    ("skip_prev", ToolHit::IslandPrev, false),
+                    (
+                        if is_playing { "pause" } else { "play" },
+                        ToolHit::IslandPlayPause,
+                        true,
+                    ),
+                    ("skip_next", ToolHit::IslandNext, false),
+                ] {
+                    let bsz = if is_main { bsz_main } else { bsz_sub };
+                    let br = RectF::new(bx, card.y + (ih - bsz) * 0.5, bsz, bsz);
+                    if is_main {
+                        canvas.fill_round_rect(
+                            br,
+                            bsz * 0.5,
+                            pal.acc.with_alpha(0.92 * content_alpha),
+                        );
+                        canvas.stroke_round_rect(
+                            br,
+                            bsz * 0.5,
+                            1.0,
+                            Rgba::rgba_f(255, 255, 255, 0.32 * content_alpha),
+                        );
+                    } else {
+                        canvas.fill_round_rect(br, bsz * 0.5, pill_well);
+                        if pill_rim.a > 0 {
+                            canvas.stroke_round_rect(br, bsz * 0.5, 1.0, pill_rim);
+                        }
+                    }
+                    let btn_inset = bsz * 0.258;
+                    icons.draw(
+                        canvas,
+                        ic,
+                        br.inset(btn_inset, btn_inset),
+                        (if is_main { Rgba::WHITE } else { pal.ink }).with_alpha(content_alpha),
+                        1.95,
+                    );
+                    if interactive_island {
+                        self.hits.push((br, hit));
+                    }
+                    bx += bsz + btn_gap;
+                }
+
+                canvas.set_clip_round_rect(None);
             }
         }
 
@@ -723,24 +869,33 @@ impl CompanionTools {
                 if self.note_focused { 1.4 } else { 1.0 },
                 if self.note_focused { pal.acc } else { pal.hair },
             );
-            let disp = if self.note_text.is_empty() && !self.note_focused {
+            let combined = if self.note_ime_preedit.is_empty() {
+                self.note_text.clone()
+            } else {
+                format!("{}{}", self.note_text, self.note_ime_preedit)
+            };
+            let disp = if combined.is_empty() && !self.note_focused {
                 "轻触记录便签…".to_string()
             } else if self.note_focused {
-                format!("{}|", self.note_text)
+                format!("{combined}|")
             } else {
-                self.note_text.clone()
+                combined.clone()
             };
-            let note_ink = if self.note_text.is_empty() && !self.note_focused {
+            let note_ink = if combined.is_empty() && !self.note_focused {
                 pal.ink2
             } else {
                 pal.ink
             };
             let inner_note = body_r.inset(12.0, 10.0);
+            let mut last_line_y = inner_note.y;
+            let mut last_line_str = "";
             for (li, line) in disp.split('\n').take(7).enumerate() {
                 let ly = inner_note.y + (li as f32) * 21.0;
                 if ly + 18.0 > inner_note.y + inner_note.h + 4.0 {
                     break;
                 }
+                last_line_y = ly;
+                last_line_str = line;
                 text.draw_in_rect(
                     canvas,
                     line,
@@ -750,6 +905,15 @@ impl CompanionTools {
                     note_ink,
                     Align::Left,
                 );
+            }
+            if self.note_focused {
+                let line_no_bar = last_line_str.strip_suffix('|').unwrap_or(last_line_str);
+                let (lw, _) =
+                    text.measure(line_no_bar, 13.8, FontWeight::Normal, canvas.scale);
+                let cx = (inner_note.x + lw).min(inner_note.x + inner_note.w - 4.0).round() as i32;
+                self.note_caret_rect = Some((cx, last_line_y.round() as i32, 2, 20));
+            } else {
+                self.note_caret_rect = None;
             }
             self.hits.push((body_r, ToolHit::NoteFocusInput));
         }
@@ -1174,7 +1338,12 @@ impl CompanionTools {
             }
             ToolHit::WinSplitPreset { win_id, pct } => {
                 self.win_menu = None;
-                let prop = ShellPrefs::preset_pct_to_proportion(pct);
+                let prop = tb520fu_sys::config::effective_preset_pct(
+                    pct,
+                    self.last_aspect_locked,
+                    self.last_screen_w as f64,
+                    self.last_screen_h as f64,
+                );
                 apply_split_preset_for_window(niri, win_id, prop);
             }
             ToolHit::WinMoveToTiling(win_id) => {
@@ -1184,6 +1353,10 @@ impl CompanionTools {
             ToolHit::WinCenter(win_id) => {
                 self.win_menu = None;
                 center_window_id(win_id);
+            }
+            ToolHit::WinClose(win_id) => {
+                self.win_menu = None;
+                close_window(win_id);
             }
             ToolHit::AnnotColor(ci) => {
                 self.annot_color_idx = ci;
@@ -1250,4 +1423,56 @@ fn save_annotated_canvas(canvas: &Canvas) {
     );
     let _ = canvas.save_png(&fname);
     // Close annotation overlay after saving
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tb520fu_ui::color::Skin;
+
+    #[test]
+    fn island_pop_smoothly_retracts_on_dismiss_while_immediately_releasing_input() {
+        let mut tools = CompanionTools::new();
+        let mut canvas = Canvas::new(2944, 1840, 2.0);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let pal = Palette::for_skin(Skin::GlassLight);
+        let niri = NiriSnapshot::default();
+        let prefs = ShellPrefs::default();
+        let mut sys = SysSnapshot::default();
+        sys.media_playing = true;
+        sys.media_title = "做文具的得力，也出M.2固态硬盘".into();
+
+        tools.island_open = true;
+        tools.sync_island(&sys);
+        tools.island_reveal.snap(1.0);
+        let open_regions = tools.render(&mut canvas, &icons, &mut text, &pal, &sys, &niri, &prefs);
+        assert_eq!(open_regions.len(), 1, "open IslandPop captures outside tap");
+        assert!(!canvas.blur_rects.is_empty());
+
+        // Dismiss IslandPop: input region must release immediately, while visual card smoothly retracts!
+        tools.island_open = false;
+        for _ in 0..8 {
+            assert!(tools.tick(1.0 / 120.0, &sys, &prefs));
+        }
+        assert!(tools.has_visible_layer(&prefs, &niri));
+        let closing_regions =
+            tools.render(&mut canvas, &icons, &mut text, &pal, &sys, &niri, &prefs);
+        assert!(
+            closing_regions.is_empty(),
+            "closing IslandPop must pass clicks straight through immediately"
+        );
+        assert!(
+            !canvas.blur_rects.is_empty(),
+            "blur rect must remain >= MIN_BLUR_SIDE without popping off mid-close"
+        );
+        let br = canvas.blur_rects[0].rect;
+        assert!(br.w > 248.0 && br.w < 372.0, "expected shrinking width, got {}", br.w);
+        assert!(br.h >= 52.0 && br.h < 76.0, "expected shrinking height >= 52px, got {}", br.h);
+
+        for _ in 0..100 {
+            tools.tick(1.0 / 120.0, &sys, &prefs);
+        }
+        assert!(!tools.has_visible_layer(&prefs, &niri));
+    }
 }

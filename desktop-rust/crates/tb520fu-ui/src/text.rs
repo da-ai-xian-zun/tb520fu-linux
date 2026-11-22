@@ -284,6 +284,75 @@ impl TextEngine {
         (run.max_line_w / scale, (run.total_h / scale).max(px_size))
     }
 
+    /// Truncate `text` with `…` by actual shaped pixel width so the returned string fits `<= max_w`.
+    pub fn ellipsize(
+        &mut self,
+        text: &str,
+        max_w: f32,
+        px_size: f32,
+        weight: FontWeight,
+        scale: f32,
+    ) -> (String, f32) {
+        let single_line: String = text
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        let trimmed = single_line.trim();
+        if trimmed.is_empty() || max_w <= 2.0 || px_size <= 0.0 {
+            return (String::new(), 0.0);
+        }
+        let (full_w, _) = self.measure(trimmed, px_size, weight, scale);
+        if full_w <= max_w {
+            return (trimmed.to_string(), full_w);
+        }
+        let (ell_w, _) = self.measure("…", px_size, weight, scale);
+        if max_w <= ell_w {
+            return ("…".to_string(), ell_w);
+        }
+
+        let char_ends: Vec<usize> = trimmed
+            .char_indices()
+            .map(|(i, c)| i + c.len_utf8())
+            .collect();
+        let mut lo = 0usize;
+        let mut hi = char_ends.len().saturating_sub(1);
+        let mut best = ("…".to_string(), ell_w);
+
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let prefix = trimmed[..char_ends[mid - 1]].trim_end();
+            let candidate = format!("{prefix}…");
+            let (cw, _) = self.measure(&candidate, px_size, weight, scale);
+            if cw <= max_w {
+                best = (candidate, cw);
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        best
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_ellipsized(
+        &mut self,
+        canvas: &mut Canvas,
+        text: &str,
+        bounds: RectF,
+        px_size: f32,
+        weight: FontWeight,
+        color: Rgba,
+        h_align: Align,
+    ) {
+        if text.is_empty() || color.a == 0 || bounds.w <= 2.0 || bounds.h <= 0.0 || px_size <= 0.0 {
+            return;
+        }
+        let (fitted, _) = self.ellipsize(text, bounds.w, px_size, weight, canvas.scale);
+        if !fitted.is_empty() {
+            self.draw_in_rect(canvas, &fitted, bounds, px_size, weight, color, h_align);
+        }
+    }
+
     pub fn draw_in_rect(
         &mut self,
         canvas: &mut Canvas,
@@ -459,7 +528,7 @@ impl TextEngine {
                 continue;
             }
             if let Some((xmin, xmax)) = x_bounds {
-                if gx + gw < xmin || gx > xmax {
+                if gx < xmin - 1.0 || gx + gw > xmax + 1.0 {
                     continue;
                 }
             }

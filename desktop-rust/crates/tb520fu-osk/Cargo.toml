@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 tb520fu-ui = { path = "../tb520fu-ui" }
+tb520fu-sys = { path = "../tb520fu-sys" }
 libc.workspace = true
 tiny-skia.workspace = true
 cosmic-text.workspace = true

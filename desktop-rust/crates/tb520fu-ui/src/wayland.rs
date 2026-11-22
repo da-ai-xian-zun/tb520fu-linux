@@ -20,6 +20,12 @@ use wayland_protocols::ext::background_effect::v1::client::{
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
 };
+use wayland_protocols::wp::idle_inhibit::zv1::client::{
+    zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1,
+};
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3, zwp_text_input_v3,
+};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
@@ -166,8 +172,27 @@ pub enum UiEvent {
         evdev_code: u32,
         pressed: bool,
     },
+    /// `zwp_text_input_v3` active preedit string (or `None` when cleared).
+    ImePreedit {
+        text: Option<String>,
+        cursor_begin: i32,
+        cursor_end: i32,
+    },
+    /// `zwp_text_input_v3` committed UTF-8 text from the input method (e.g. `fcitx5` Pinyin).
+    ImeCommit(String),
+    /// `zwp_text_input_v3` surrounding text deletion request (bytes before/after caret).
+    ImeDeleteSurrounding {
+        before_length: u32,
+        after_length: u32,
+    },
     SessionLocked,
     SessionLockFinished,
+    LockSurfaceAdded {
+        surface: SurfaceId,
+    },
+    LockSurfaceRemoved {
+        surface: SurfaceId,
+    },
 }
 
 struct ShmSlot {
@@ -337,7 +362,18 @@ pub struct WlState {
     frac_mgr: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     bg_effect_mgr: Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
     lock_mgr: Option<ext_session_lock_manager_v1::ExtSessionLockManagerV1>,
+    idle_inhibit_mgr: Option<zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1>,
+    idle_inhibitors: HashMap<SurfaceId, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1>,
     vk_mgr: Option<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
+    text_input_mgr: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+    text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    text_input_focused: bool,
+    text_input_enabled: bool,
+    text_input_password: bool,
+    text_input_cursor_rect: Option<(i32, i32, i32, i32)>,
+    pending_ime_preedit: Option<(Option<String>, i32, i32)>,
+    pending_ime_commit: Option<String>,
+    pending_ime_delete: Option<(u32, u32)>,
     cursor_shape_mgr: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     cursor_shape_dev: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     seat: Option<wl_seat::WlSeat>,
@@ -347,6 +383,7 @@ pub struct WlState {
     vk: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
     vk_mods: u32,
     session_lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
+    lock_output_surfaces: HashMap<u32, SurfaceId>,
     outputs: Vec<OutputInfo>,
 
     surfaces: HashMap<SurfaceId, ManagedSurface>,
@@ -380,7 +417,18 @@ impl WaylandApp {
             frac_mgr: None,
             bg_effect_mgr: None,
             lock_mgr: None,
+            idle_inhibit_mgr: None,
+            idle_inhibitors: HashMap::new(),
             vk_mgr: None,
+            text_input_mgr: None,
+            text_input: None,
+            text_input_focused: false,
+            text_input_enabled: false,
+            text_input_password: false,
+            text_input_cursor_rect: None,
+            pending_ime_preedit: None,
+            pending_ime_commit: None,
+            pending_ime_delete: None,
             cursor_shape_mgr: None,
             cursor_shape_dev: None,
             seat: None,
@@ -390,6 +438,7 @@ impl WaylandApp {
             vk: None,
             vk_mods: 0,
             session_lock: None,
+            lock_output_surfaces: HashMap::new(),
             outputs: Vec::new(),
             surfaces: HashMap::new(),
             wl_id_to_surf: HashMap::new(),
@@ -480,6 +529,95 @@ impl WaylandApp {
 
     pub fn flush(&self) {
         let _ = self.conn.flush();
+    }
+
+    /// Ensure `zwp_text_input_v3` is created for `wl_seat` and enable IME input on the currently
+    /// focused Wayland surface (allowing `fcitx5` Pinyin / physical keyboard Chinese input inside
+    /// `tb520fu-shell`'s own text boxes, with caret-following coordinates).
+    pub fn text_input_enable(&mut self, cursor_rect: Option<(i32, i32, i32, i32)>, password: bool) {
+        if self.state.text_input.is_none() {
+            if let (Some(mgr), Some(seat)) = (&self.state.text_input_mgr, &self.state.seat) {
+                self.state.text_input = Some(mgr.get_text_input(seat, &self.qh, ()));
+            }
+        }
+        let Some(ti) = &self.state.text_input else {
+            self.state.text_input_enabled = true;
+            self.state.text_input_password = password;
+            self.state.text_input_cursor_rect = cursor_rect;
+            return;
+        };
+        ti.enable();
+        if password {
+            ti.set_content_type(
+                zwp_text_input_v3::ContentHint::SensitiveData,
+                zwp_text_input_v3::ContentPurpose::Password,
+            );
+        } else {
+            ti.set_content_type(
+                zwp_text_input_v3::ContentHint::None,
+                zwp_text_input_v3::ContentPurpose::Normal,
+            );
+        }
+        if let Some((x, y, w, h)) = cursor_rect {
+            ti.set_cursor_rectangle(x, y, w.max(1), h.max(1));
+        }
+        ti.commit();
+        self.state.text_input_enabled = true;
+        self.state.text_input_password = password;
+        self.state.text_input_cursor_rect = cursor_rect;
+        let _ = self.conn.flush();
+    }
+
+    /// Update the surface-local caret rectangle of the active `zwp_text_input_v3` session.
+    pub fn text_input_set_cursor_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        if !self.state.text_input_enabled {
+            return;
+        }
+        let next = Some((x, y, w.max(1), h.max(1)));
+        if self.state.text_input_cursor_rect == next {
+            return;
+        }
+        self.state.text_input_cursor_rect = next;
+        if let Some(ti) = &self.state.text_input {
+            ti.set_cursor_rectangle(x, y, w.max(1), h.max(1));
+            ti.commit();
+            let _ = self.conn.flush();
+        }
+    }
+
+    /// Disable the active `zwp_text_input_v3` session cleanly.
+    pub fn text_input_disable(&mut self) {
+        if !self.state.text_input_enabled {
+            return;
+        }
+        if let Some(ti) = &self.state.text_input {
+            ti.disable();
+            ti.commit();
+            let _ = self.conn.flush();
+        }
+        self.state.text_input_enabled = false;
+        self.state.text_input_password = false;
+        self.state.text_input_cursor_rect = None;
+    }
+
+    /// Enable or disable Wayland `zwp_idle_inhibitor_v1` on a mapped surface (e.g. `tb520fu-bar`),
+    /// inhibiting `ext-idle-notify-v1` (`swayidle` lock & suspend) cleanly while active.
+    pub fn set_surface_idle_inhibit(&mut self, id: SurfaceId, inhibit: bool) {
+        if inhibit {
+            if self.state.idle_inhibitors.contains_key(&id) {
+                return;
+            }
+            if let (Some(mgr), Some(ms)) =
+                (&self.state.idle_inhibit_mgr, self.state.surfaces.get(&id))
+            {
+                let obj = mgr.create_inhibitor(&ms.wl_surface, &self.qh, ());
+                self.state.idle_inhibitors.insert(id, obj);
+                let _ = self.conn.flush();
+            }
+        } else if let Some(obj) = self.state.idle_inhibitors.remove(&id) {
+            obj.destroy();
+            let _ = self.conn.flush();
+        }
     }
 
     pub fn outputs(&self) -> &[OutputInfo] {
@@ -591,22 +729,7 @@ impl WaylandApp {
     }
 
     pub fn destroy_surface(&mut self, id: SurfaceId) {
-        if let Some(vk_mtx) = VkRenderer::global() {
-            vk_mtx.lock().unwrap().destroy_wsi_surface(id);
-        }
-        if let Some(ms) = self.state.surfaces.remove(&id) {
-            self.state.wl_id_to_surf.remove(&ms.wl_surface.id().protocol_id());
-            if let Some(fs) = ms.frac_scale {
-                fs.destroy();
-            }
-            if let Some(vp) = ms.viewport {
-                vp.destroy();
-            }
-            match ms.role {
-                RoleObj::Layer(ls) => ls.destroy(),
-                RoleObj::Lock(ls) => ls.destroy(),
-            }
-            ms.wl_surface.destroy();
+        if self.state.destroy_surface_inner(id) {
             let _ = self.conn.flush();
         }
     }
@@ -998,67 +1121,30 @@ impl WaylandApp {
 
     pub fn lock_session(&mut self) -> Result<Vec<SurfaceId>, String> {
         if self.state.session_lock.is_some() {
-            return Ok(Vec::new());
+            return Ok(self.state.lock_output_surfaces.values().copied().collect());
         }
         let mgr = self
             .state
             .lock_mgr
             .as_ref()
             .ok_or("compositor does not advertise ext_session_lock_manager_v1")?;
-        let comp = self.state.compositor.as_ref().ok_or("missing wl_compositor")?;
-        let shm = self.state.shm.as_ref().ok_or("missing wl_shm")?;
+        if self.state.compositor.is_none() {
+            return Err("missing wl_compositor".into());
+        }
+        if self.state.shm.is_none() {
+            return Err("missing wl_shm".into());
+        }
 
         let lock = mgr.lock(&self.qh, ());
+        self.state.session_lock = Some(lock);
         let mut ids = Vec::new();
         let outputs = self.state.outputs.clone();
         for out in &outputs {
-            let id = self.state.next_id;
-            self.state.next_id += 1;
-            let wl_surface = comp.create_surface(&self.qh, id);
-            self.state
-                .wl_id_to_surf
-                .insert(wl_surface.id().protocol_id(), id);
-            let lock_surf = lock.get_lock_surface(&wl_surface, &out.output, &self.qh, id);
-            let viewport = self
+            let id = self
                 .state
-                .viewporter
-                .as_ref()
-                .map(|vp| vp.get_viewport(&wl_surface, &self.qh, ()));
-            let frac_scale = self
-                .state
-                .frac_mgr
-                .as_ref()
-                .map(|fm| fm.get_fractional_scale(&wl_surface, &self.qh, id));
-
-            let s0 = ShmSlot::new(shm, &self.qh, id, 0, 1024 * 1024).map_err(|e| e.to_string())?;
-            let s1 = ShmSlot::new(shm, &self.qh, id, 1, 1024 * 1024).map_err(|e| e.to_string())?;
-            self.state.surfaces.insert(
-                id,
-                ManagedSurface {
-                    wl_surface,
-                    role: RoleObj::Lock(lock_surf),
-                    layer_cfg: None,
-                    viewport,
-                    frac_scale,
-                    logical_w: 0,
-                    logical_h: 0,
-                    scale_120: 120,
-                    configured: false,
-                    mapped: false,
-                    bg_effect: None,
-                    blur_sig: 0,
-                    input_sig: 0,
-                    frame_pending: false,
-                    frame_sent_at: None,
-                    unmapped_at: None,
-                    wsi_failed: false,
-                    keep_swapchain: false,
-                    slots: [s0, s1],
-                },
-            );
+                .attach_lock_surface_for_output(&out.output, out.global_name, &self.qh)?;
             ids.push(id);
         }
-        self.state.session_lock = Some(lock);
         let _ = self.conn.flush();
         Ok(ids)
     }
@@ -1067,8 +1153,31 @@ impl WaylandApp {
         if let Some(lock) = self.state.session_lock.take() {
             lock.unlock_and_destroy();
         }
-        for &id in lock_surfaces {
-            self.destroy_surface(id);
+        let mut to_destroy: Vec<SurfaceId> = lock_surfaces.to_vec();
+        for (_, sid) in self.state.lock_output_surfaces.drain() {
+            if !to_destroy.contains(&sid) {
+                to_destroy.push(sid);
+            }
+        }
+        for id in to_destroy {
+            self.state.destroy_surface_inner(id);
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// Tear down a defunct/finished `ext_session_lock_v1` per protocol spec (`destroy()`, not `unlock_and_destroy()`).
+    pub fn abort_session_lock(&mut self, lock_surfaces: &[SurfaceId]) {
+        if let Some(lock) = self.state.session_lock.take() {
+            lock.destroy();
+        }
+        let mut to_destroy: Vec<SurfaceId> = lock_surfaces.to_vec();
+        for (_, sid) in self.state.lock_output_surfaces.drain() {
+            if !to_destroy.contains(&sid) {
+                to_destroy.push(sid);
+            }
+        }
+        for id in to_destroy {
+            self.state.destroy_surface_inner(id);
         }
         let _ = self.conn.flush();
     }
@@ -1216,8 +1325,21 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
                 "ext_session_lock_manager_v1" => {
                     state.lock_mgr = Some(registry.bind(name, version.min(1), qh, ()));
                 }
+                "zwp_idle_inhibit_manager_v1" => {
+                    state.idle_inhibit_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
                 "zwp_virtual_keyboard_manager_v1" => {
                     state.vk_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwp_text_input_manager_v3" => {
+                    let mgr: zwp_text_input_manager_v3::ZwpTextInputManagerV3 =
+                        registry.bind(name, version.min(1), qh, ());
+                    if let Some(seat) = &state.seat {
+                        if state.text_input.is_none() {
+                            state.text_input = Some(mgr.get_text_input(seat, qh, ()));
+                        }
+                    }
+                    state.text_input_mgr = Some(mgr);
                 }
                 "wp_cursor_shape_manager_v1" => {
                     let mgr: wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 =
@@ -1231,23 +1353,42 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
                 }
                 "wl_seat" => {
                     if state.seat.is_none() {
-                        state.seat = Some(registry.bind(name, version.min(8), qh, ()));
+                        let seat: wl_seat::WlSeat = registry.bind(name, version.min(8), qh, ());
+                        if let Some(mgr) = &state.text_input_mgr {
+                            if state.text_input.is_none() {
+                                state.text_input = Some(mgr.get_text_input(&seat, qh, ()));
+                            }
+                        }
+                        state.seat = Some(seat);
                     }
                 }
                 "wl_output" => {
-                    let idx = state.outputs.len();
-                    let output = registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, idx);
+                    // Use the immutable Wayland registry `global_name` as userdata (never vector index,
+                    // which shifts and corrupts output names when monitors are hot-unplugged).
+                    let output =
+                        registry.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, name);
                     state.outputs.push(OutputInfo {
                         global_name: name,
-                        output,
-                        name: format!("output-{idx}"),
+                        output: output.clone(),
+                        name: format!("output-{name}"),
                     });
+                    // If a monitor is hot-plugged while the session is locked, immediately attach a
+                    // lock surface so the newly connected display can never expose an unlocked desktop.
+                    if state.session_lock.is_some() {
+                        if let Ok(id) = state.attach_lock_surface_for_output(&output, name, qh) {
+                            state.events.push(UiEvent::LockSurfaceAdded { surface: id });
+                        }
+                    }
                 }
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
                 if let Some(pos) = state.outputs.iter().position(|o| o.global_name == name) {
                     let removed = state.outputs.remove(pos);
+                    if let Some(sid) = state.lock_output_surfaces.remove(&name) {
+                        state.destroy_surface_inner(sid);
+                        state.events.push(UiEvent::LockSurfaceRemoved { surface: sid });
+                    }
                     removed.output.release();
                 }
             }
@@ -1256,17 +1397,103 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
     }
 }
 
-impl Dispatch<wl_output::WlOutput, usize> for WlState {
+impl WlState {
+    fn destroy_surface_inner(&mut self, id: SurfaceId) -> bool {
+        if let Some(vk_mtx) = VkRenderer::global() {
+            vk_mtx.lock().unwrap().destroy_wsi_surface(id);
+        }
+        if let Some(ms) = self.surfaces.remove(&id) {
+            self.wl_id_to_surf.remove(&ms.wl_surface.id().protocol_id());
+            if let Some(fx) = ms.bg_effect {
+                fx.destroy();
+            }
+            if let Some(fs) = ms.frac_scale {
+                fs.destroy();
+            }
+            if let Some(vp) = ms.viewport {
+                vp.destroy();
+            }
+            match ms.role {
+                RoleObj::Layer(ls) => ls.destroy(),
+                RoleObj::Lock(ls) => ls.destroy(),
+            }
+            ms.wl_surface.destroy();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn attach_lock_surface_for_output(
+        &mut self,
+        output: &wl_output::WlOutput,
+        output_global_name: u32,
+        qh: &QueueHandle<Self>,
+    ) -> Result<SurfaceId, String> {
+        let lock = self
+            .session_lock
+            .as_ref()
+            .ok_or("no active session_lock")?;
+        let comp = self.compositor.as_ref().ok_or("missing wl_compositor")?;
+        let shm = self.shm.as_ref().ok_or("missing wl_shm")?;
+
+        let id = self.next_id;
+        self.next_id += 1;
+        let wl_surface = comp.create_surface(qh, id);
+        self.wl_id_to_surf
+            .insert(wl_surface.id().protocol_id(), id);
+        let lock_surf = lock.get_lock_surface(&wl_surface, output, qh, id);
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|vp| vp.get_viewport(&wl_surface, qh, ()));
+        let frac_scale = self
+            .frac_mgr
+            .as_ref()
+            .map(|fm| fm.get_fractional_scale(&wl_surface, qh, id));
+
+        let s0 = ShmSlot::new(shm, qh, id, 0, 1024 * 1024).map_err(|e| e.to_string())?;
+        let s1 = ShmSlot::new(shm, qh, id, 1, 1024 * 1024).map_err(|e| e.to_string())?;
+        self.surfaces.insert(
+            id,
+            ManagedSurface {
+                wl_surface,
+                role: RoleObj::Lock(lock_surf),
+                layer_cfg: None,
+                viewport,
+                frac_scale,
+                logical_w: 0,
+                logical_h: 0,
+                scale_120: 120,
+                configured: false,
+                mapped: false,
+                bg_effect: None,
+                blur_sig: 0,
+                input_sig: 0,
+                frame_pending: false,
+                frame_sent_at: None,
+                unmapped_at: None,
+                wsi_failed: false,
+                keep_swapchain: false,
+                slots: [s0, s1],
+            },
+        );
+        self.lock_output_surfaces.insert(output_global_name, id);
+        Ok(id)
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, u32> for WlState {
     fn event(
         state: &mut Self,
         _proxy: &wl_output::WlOutput,
         event: wl_output::Event,
-        idx: &usize,
+        global_name: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_output::Event::Name { name } = event {
-            if let Some(o) = state.outputs.get_mut(*idx) {
+            if let Some(o) = state.outputs.iter_mut().find(|o| o.global_name == *global_name) {
                 o.name = name;
             }
         }
@@ -1758,6 +1985,98 @@ noop_dispatch!(wp_viewporter::WpViewporter, ());
 noop_dispatch!(wp_viewport::WpViewport, ());
 noop_dispatch!(wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ());
 noop_dispatch!(ext_session_lock_manager_v1::ExtSessionLockManagerV1, ());
+noop_dispatch!(zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, ());
+noop_dispatch!(zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1, ());
+impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WlState {
+    fn event(
+        state: &mut Self,
+        ti: &zwp_text_input_v3::ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { .. } => {
+                state.text_input_focused = true;
+                if state.text_input_enabled {
+                    ti.enable();
+                    if state.text_input_password {
+                        ti.set_content_type(
+                            zwp_text_input_v3::ContentHint::SensitiveData,
+                            zwp_text_input_v3::ContentPurpose::Password,
+                        );
+                    } else {
+                        ti.set_content_type(
+                            zwp_text_input_v3::ContentHint::None,
+                            zwp_text_input_v3::ContentPurpose::Normal,
+                        );
+                    }
+                    if let Some((x, y, w, h)) = state.text_input_cursor_rect {
+                        ti.set_cursor_rectangle(x, y, w.max(1), h.max(1));
+                    }
+                    ti.commit();
+                }
+            }
+            zwp_text_input_v3::Event::Leave { .. } => {
+                state.text_input_focused = false;
+                state.pending_ime_preedit = None;
+                state.pending_ime_commit = None;
+                state.pending_ime_delete = None;
+                state.events.push(UiEvent::ImePreedit {
+                    text: None,
+                    cursor_begin: 0,
+                    cursor_end: 0,
+                });
+            }
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                state.pending_ime_preedit = Some((text, cursor_begin, cursor_end));
+            }
+            zwp_text_input_v3::Event::CommitString { text } => {
+                if let Some(t) = text {
+                    state.pending_ime_commit = Some(t);
+                }
+            }
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                state.pending_ime_delete = Some((before_length, after_length));
+            }
+            zwp_text_input_v3::Event::Done { .. } => {
+                if let Some((before_length, after_length)) = state.pending_ime_delete.take() {
+                    state.events.push(UiEvent::ImeDeleteSurrounding {
+                        before_length,
+                        after_length,
+                    });
+                }
+                if let Some(commit) = state.pending_ime_commit.take() {
+                    state.events.push(UiEvent::ImeCommit(commit));
+                }
+                if let Some((text, cursor_begin, cursor_end)) = state.pending_ime_preedit.take() {
+                    state.events.push(UiEvent::ImePreedit {
+                        text,
+                        cursor_begin,
+                        cursor_end,
+                    });
+                } else {
+                    state.events.push(UiEvent::ImePreedit {
+                        text: None,
+                        cursor_begin: 0,
+                        cursor_end: 0,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+noop_dispatch!(zwp_text_input_manager_v3::ZwpTextInputManagerV3, ());
 noop_dispatch!(zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, ());
 noop_dispatch!(zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1, ());
 noop_dispatch!(wp_cursor_shape_manager_v1::WpCursorShapeManagerV1, ());

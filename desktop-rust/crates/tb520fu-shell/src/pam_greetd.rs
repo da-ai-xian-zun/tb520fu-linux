@@ -11,7 +11,13 @@ use serde::{Deserialize, Serialize};
 const PAM_SUCCESS: libc::c_int = 0;
 const PAM_CONV_ERR: libc::c_int = 19;
 const PAM_PROMPT_ECHO_OFF: libc::c_int = 1;
-const PAM_PROMPT_ECHO_ON: libc::c_int = 2;
+
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
 
 #[repr(C)]
 struct PamHandle {
@@ -64,12 +70,15 @@ unsafe extern "C" fn pam_conv_cb(
             continue;
         }
         let style = (*m_ptr).msg_style;
-        if style == PAM_PROMPT_ECHO_OFF || style == PAM_PROMPT_ECHO_ON {
+        // Never send secret password bytes to ECHO_ON (visible) prompts.
+        if style == PAM_PROMPT_ECHO_OFF {
             let dup = libc::strdup(pw_cstr.as_ptr());
             if dup.is_null() {
                 for j in 0..i {
                     let prev = (*arr.add(j)).resp;
                     if !prev.is_null() {
+                        let n = libc::strlen(prev);
+                        zeroize_bytes(std::slice::from_raw_parts_mut(prev as *mut u8, n));
                         libc::free(prev as *mut libc::c_void);
                     }
                 }
@@ -85,14 +94,14 @@ unsafe extern "C" fn pam_conv_cb(
     PAM_SUCCESS
 }
 
-/// Authenticate `username` + `password` against standard Linux PAM (`login` stack -> `pam_unix.so` / `unix_chkpwd`).
-/// Works unprivileged for the currently logged-in user (`debian`) on Debian 13!
+/// Authenticate `username` + `password` against standard Linux PAM (`login` stack -> `pam_unix.so` / `unix_chkpwd`),
+/// followed by `pam_acct_mgmt` account validity verification.
 pub fn verify_pam_password(username: &str, password: &str) -> Result<(), String> {
     let c_service = CString::new("login").map_err(|e| e.to_string())?;
     let c_user = CString::new(username).map_err(|e| e.to_string())?;
     let c_pass = CString::new(password).map_err(|_| "密码包含非法空字符".to_string())?;
 
-    unsafe {
+    let res = unsafe {
         let lib = libloading::Library::new("libpam.so.0")
             .or_else(|_| libloading::Library::new("/lib/aarch64-linux-gnu/libpam.so.0"))
             .or_else(|_| libloading::Library::new("/lib/x86_64-linux-gnu/libpam.so.0"))
@@ -113,6 +122,8 @@ pub fn verify_pam_password(username: &str, password: &str) -> Result<(), String>
             lib.get(b"pam_start\0").map_err(|e| e.to_string())?;
         let pam_authenticate: libloading::Symbol<PamAuthFn> =
             lib.get(b"pam_authenticate\0").map_err(|e| e.to_string())?;
+        let pam_acct_mgmt: libloading::Symbol<PamAuthFn> =
+            lib.get(b"pam_acct_mgmt\0").map_err(|e| e.to_string())?;
         let pam_end: libloading::Symbol<PamEndFn> =
             lib.get(b"pam_end\0").map_err(|e| e.to_string())?;
         let pam_strerror: Option<libloading::Symbol<PamStrerrFn>> = lib.get(b"pam_strerror\0").ok();
@@ -124,38 +135,43 @@ pub fn verify_pam_password(username: &str, password: &str) -> Result<(), String>
         let mut pamh: *mut PamHandle = std::ptr::null_mut();
         let rc_start = pam_start(c_service.as_ptr(), c_user.as_ptr(), &conv, &mut pamh);
         if rc_start != PAM_SUCCESS || pamh.is_null() {
-            return Err(format!("PAM 初始化失败 ({rc_start})"));
-        }
-
-        let rc_auth = pam_authenticate(pamh, 0);
-        let err_msg = if rc_auth != PAM_SUCCESS {
-            let detail = pam_strerror
-                .as_ref()
-                .map(|f| f(pamh, rc_auth))
-                .filter(|p| !p.is_null())
-                .map(|p| CStr::from_ptr(p).to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("code {rc_auth}"));
-            Some(detail)
+            Err(format!("PAM 初始化失败 ({rc_start})"))
         } else {
-            None
-        };
-        let _ = pam_end(pamh, rc_auth);
+            let rc_auth = pam_authenticate(pamh, 0);
+            let rc_final = if rc_auth == PAM_SUCCESS {
+                pam_acct_mgmt(pamh, 0)
+            } else {
+                rc_auth
+            };
+            let err_msg = if rc_final != PAM_SUCCESS {
+                let detail = pam_strerror
+                    .as_ref()
+                    .map(|f| f(pamh, rc_final))
+                    .filter(|p| !p.is_null())
+                    .map(|p| CStr::from_ptr(p).to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("code {rc_final}"));
+                Some(detail)
+            } else {
+                None
+            };
+            let _ = pam_end(pamh, rc_final);
 
-        if let Some(_detail) = err_msg {
-            Err("密码错误，请重试".into())
-        } else {
-            Ok(())
+            if let Some(_detail) = err_msg {
+                Err("密码错误，请重试".into())
+            } else {
+                Ok(())
+            }
         }
-    }
+    };
+
+    let mut pw_bytes = c_pass.into_bytes_with_nul();
+    zeroize_bytes(&mut pw_bytes);
+    res
 }
 
-/// Detect current desktop username (`USER` / `LOGNAME` / `getpwuid`).
+/// Detect current desktop username from kernel UID (`getpwuid(getuid())`) FIRST,
+/// never trusting `$USER` over the real process UID for PAM session locking.
 pub fn current_username() -> String {
-    if let Ok(u) = std::env::var("USER") {
-        if !u.trim().is_empty() && u != "_greetd" {
-            return u;
-        }
-    }
     unsafe {
         let pw = libc::getpwuid(libc::getuid());
         if !pw.is_null() && !(*pw).pw_name.is_null() {
@@ -163,6 +179,11 @@ pub fn current_username() -> String {
             if !s.is_empty() && s != "_greetd" {
                 return s;
             }
+        }
+    }
+    if let Ok(u) = std::env::var("USER") {
+        if !u.trim().is_empty() && u != "_greetd" {
+            return u;
         }
     }
     "debian".into()
@@ -246,8 +267,9 @@ pub fn greetd_login(
             GreetdResp::AuthMessage {
                 auth_message_type, ..
             } => {
+                // Only transmit the secret password to `"secret"` prompts; never leak it into `"visible"` prompts.
                 let answer = match auth_message_type.as_str() {
-                    "secret" | "visible" => Some(password),
+                    "secret" => Some(password),
                     _ => None,
                 };
                 resp = greetd_send(

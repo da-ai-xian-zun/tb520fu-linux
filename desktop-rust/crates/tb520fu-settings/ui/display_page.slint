@@ -111,6 +111,8 @@ export component DisplayPage inherits VerticalLayout {
     in property <bool> high-refresh: true;
     in property <bool> auto-rotate: true;
     in property <string> presets-label: "33% · 50% · 67% · 100%";
+    in property <bool> aspect-locked-presets: true;
+    in property <int> center-col-idx: 0;
     in property <int> scale-idx: 2;
     in property <string> scale-value-text: "2.00×";
     in property <string> logical-res-text: "1472×920";
@@ -135,6 +137,8 @@ export component DisplayPage inherits VerticalLayout {
     callback toggle-high-refresh(bool);
     callback toggle-auto-rotate(bool);
     callback open-presets-picker();
+    callback toggle-aspect-locked(bool);
+    callback change-center-col(int);
     callback change-scale(int);
     callback toggle-ext-enabled(bool);
     callback open-ext-mode-picker();
@@ -380,6 +384,20 @@ export component DisplayPage inherits VerticalLayout {
                 title: "分栏宽度预设";
                 value-text: root.presets-label;
                 open-picker => { root.open-presets-picker(); }
+            }
+            Divider {}
+            SwitchRow {
+                title: "窗口等比缩放";
+                subtitle: "扣除顶栏高度后保持 16:10 屏幕比例，各分栏档位同步缩放";
+                checked: root.aspect-locked-presets;
+                toggled(v) => { root.toggle-aspect-locked(v); }
+            }
+            Divider {}
+            InlineSegRow {
+                title: "单列窗口对齐";
+                labels: ["靠左", "溢出居中", "始终居中"];
+                selected: root.center-col-idx;
+                changed(i) => { root.change-center-col(i); }
             }
             Divider {}
             VerticalLayout {

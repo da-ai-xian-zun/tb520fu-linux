@@ -1,0 +1,234 @@
+--- a/src/input/touch_gate.rs
++++ b/src/input/touch_gate.rs
+@@ -22,6 +22,8 @@
+ const TAP_SLOP_LOGICAL_PX: f64 = 14.0;
+ const TAP_MAX_DURATION: Duration = Duration::from_millis(550);
+ 
++const CARET_FLAG_VALID: u64 = 1 << 0;
++
+ #[repr(C, align(64))]
+ struct TouchGateRaw {
+     magic: AtomicU64,
+@@ -30,7 +32,10 @@
+     flags: AtomicU64,
+     last_hw_key_ns: AtomicU64,
+     heartbeat_ns: AtomicU64,
+-    _reserved: [AtomicU64; 2],
++    /// Packed output-relative logical IME caret rect: x(i16) | y(i16)<<16 | w(u16)<<32 | h(u16)<<48.
++    ime_caret_xywh: AtomicU64,
++    /// `(seq << 8) | flags` (bit 0 = CARET_FLAG_VALID).
++    ime_caret_meta: AtomicU64,
+ }
+ 
+ struct ShmHandle {
+@@ -75,6 +80,9 @@
+ pub struct TouchGateWriter {
+     shm: Option<ShmHandle>,
+     start_points: HashMap<TouchSlot, Point<f64, Logical>>,
++    pen_start: Option<Point<f64, Logical>>,
++    last_caret: Option<(i32, i32, i32, i32)>,
++    caret_seq: u64,
+ }
+ 
+ impl Default for TouchGateWriter {
+@@ -83,12 +91,17 @@
+         if let Some(ref h) = shm {
+             let now = monotonic_ns();
+             let r = unsafe { h.ptr.as_ref() };
++            r.ime_caret_xywh.store(0, Ordering::Relaxed);
++            r.ime_caret_meta.store(0, Ordering::Relaxed);
+             r.heartbeat_ns.store(now, Ordering::Release);
+             r.magic.store(MAGIC, Ordering::Release);
+         }
+         Self {
+             shm,
+             start_points: HashMap::new(),
++            pen_start: None,
++            last_caret: None,
++            caret_seq: 0,
+         }
+     }
+ }
+@@ -207,4 +220,77 @@
+         r.heartbeat_ns.store(now, Ordering::Release);
+         r.magic.store(MAGIC, Ordering::Release);
+     }
++
++    pub fn on_pen_tip_down(&mut self, pos: Point<f64, Logical>, on_layer: bool) {
++        self.pen_start = Some(pos);
++        let Some(r) = self.raw() else {
++            return;
++        };
++        let now = monotonic_ns();
++        let mut flags = FLAG_IS_TAP | (1u64 << 8);
++        if on_layer {
++            flags |= FLAG_ON_LAYER;
++        }
++        r.flags.store(flags, Ordering::Relaxed);
++        r.down_ns.store(now, Ordering::Release);
++        r.heartbeat_ns.store(now, Ordering::Release);
++        r.magic.store(MAGIC, Ordering::Release);
++    }
++
++    pub fn on_pen_tip_motion(&mut self, pos: Point<f64, Logical>) {
++        if let Some(start) = self.pen_start {
++            let dx = pos.x - start.x;
++            let dy = pos.y - start.y;
++            if dx * dx + dy * dy >= TAP_SLOP_LOGICAL_PX * TAP_SLOP_LOGICAL_PX {
++                self.mark_not_tap(1);
++            }
++        }
++    }
++
++    pub fn on_pen_tip_up(&mut self) {
++        if self.pen_start.take().is_none() {
++            return;
++        }
++        let Some(r) = self.raw() else {
++            return;
++        };
++        let now = monotonic_ns();
++        let down = r.down_ns.load(Ordering::Acquire);
++        if now.saturating_sub(down) > TAP_MAX_DURATION.as_nanos() as u64 {
++            let prev = r.flags.load(Ordering::Relaxed);
++            r.flags.store(prev & !FLAG_IS_TAP, Ordering::Release);
++        }
++        r.up_ns.store(now, Ordering::Release);
++        r.heartbeat_ns.store(now, Ordering::Release);
++        r.magic.store(MAGIC, Ordering::Release);
++    }
++
++    pub fn update_ime_caret(&mut self, rect: Option<(i32, i32, i32, i32)>) {
++        if self.last_caret == rect {
++            return;
++        }
++        self.last_caret = rect;
++        let seq = self.caret_seq.wrapping_add(1).max(1);
++        self.caret_seq = seq;
++        let Some(r) = self.raw() else {
++            return;
++        };
++        match rect {
++            Some((x, y, w, h)) => {
++                let x16 = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u64;
++                let y16 = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u64;
++                let w16 = w.clamp(0, u16::MAX as i32) as u16 as u64;
++                let h16 = h.clamp(0, u16::MAX as i32) as u16 as u64;
++                let packed = x16 | (y16 << 16) | (w16 << 32) | (h16 << 48);
++                r.ime_caret_xywh.store(packed, Ordering::Relaxed);
++                r.ime_caret_meta
++                    .store((seq << 8) | CARET_FLAG_VALID, Ordering::Release);
++            }
++            None => {
++                r.ime_caret_meta.store(seq << 8, Ordering::Release);
++            }
++        }
++        r.heartbeat_ns.store(monotonic_ns(), Ordering::Release);
++        r.magic.store(MAGIC, Ordering::Release);
++    }
+ }
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -3647,6 +3647,7 @@
+ 
+             self.niri.pointer_visibility = PointerVisibility::Visible;
+             self.niri.tablet_cursor_location = Some(pos);
++            self.niri.touch_gate.on_pen_tip_motion(pos);
+         }
+ 
+         // Redraw to update the cursor position.
+@@ -3671,6 +3672,9 @@
+ 
+                 if let Some(pos) = self.niri.tablet_cursor_location {
+                     let under = self.niri.contents_under(pos);
++                    self.niri
++                        .touch_gate
++                        .on_pen_tip_down(pos, under.layer.is_some());
+ 
+                     if self.niri.screenshot_ui.is_open() {
+                         let mod_key = self.backend.mod_key(&self.niri.config.borrow());
+@@ -3749,6 +3753,7 @@
+                 }
+             }
+             TabletToolTipState::Up => {
++                self.niri.touch_gate.on_pen_tip_up();
+                 if let Some(capture) = self.niri.screenshot_ui.pointer_up(None) {
+                     if capture {
+                         self.confirm_screenshot(true);
+--- a/src/niri.rs
++++ b/src/niri.rs
+@@ -780,6 +780,7 @@
+         // it's good to advance every now and then so the workspace clean-up and animations don't
+         // build up (the 1 second frame callback timer will call this line).
+         self.niri.advance_animations();
++        self.niri.update_ime_caret_shm();
+ 
+         self.niri.redraw_queued_outputs(&mut self.backend);
+ 
+@@ -4380,6 +4381,66 @@
+         }
+     }
+ 
++    /// TB520FU: publish active `zwp_text_input_v3` caret rectangle in output-relative logical
++    /// coordinates to `/run/user/$UID/tb520fu-touch-gate` so `tb520fu-shell`'s frosted-glass
++    /// Pinyin candidate bar follows the text caret smoothly at 120 Hz.
++    pub fn update_ime_caret_shm(&mut self) {
++        use smithay::wayland::compositor::{get_parent, SubsurfaceCachedState};
++        use smithay::wayland::input_method::InputMethodSeat;
++        use smithay::wayland::text_input::TextInputSeat;
++
++        if !self.seat.text_input().has_active_text_input() {
++            self.touch_gate.update_ime_caret(None);
++            return;
++        }
++        let Some(focus) = self.seat.text_input().focus() else {
++            self.touch_gate.update_ime_caret(None);
++            return;
++        };
++        let rect = self.seat.input_method().text_input_rectangle();
++        if rect.loc.x == 0 && rect.loc.y == 0 && rect.size.w <= 0 && rect.size.h <= 0 {
++            self.touch_gate.update_ime_caret(None);
++            return;
++        }
++
++        // Walk subsurface chain (e.g. Chromium/Firefox/Electron) to root wl_surface + offset.
++        let mut root = focus.clone();
++        let mut sub_off = Point::<i32, Logical>::from((0, 0));
++        while let Some(parent) = get_parent(&root) {
++            let loc = with_states(&root, |states| {
++                states.cached_state.get::<SubsurfaceCachedState>().current().location
++            });
++            sub_off += loc;
++            root = parent;
++        }
++
++        let mut resolved: Option<(i32, i32, i32, i32)> = None;
++        if let Some(ws) = self.layout.active_workspace() {
++            for (tile, render_pos, _visible) in ws.tiles_with_render_positions() {
++                if tile.window().toplevel().wl_surface() == &root {
++                    let origin = render_pos + tile.buf_loc();
++                    let cx = (origin.x + f64::from(sub_off.x + rect.loc.x)).round() as i32;
++                    let cy = (origin.y + f64::from(sub_off.y + rect.loc.y)).round() as i32;
++                    resolved = Some((cx, cy, rect.size.w.max(1), rect.size.h.max(1)));
++                    break;
++                }
++            }
++        }
++        if resolved.is_none() {
++            if let Some(out) = self.layout.active_output() {
++                let map = layer_map_for_output(out);
++                if let Some(ls) = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL) {
++                    if let Some(geo) = map.layer_geometry(ls) {
++                        let cx = geo.loc.x + sub_off.x + rect.loc.x;
++                        let cy = geo.loc.y + sub_off.y + rect.loc.y;
++                        resolved = Some((cx, cy, rect.size.w.max(1), rect.size.h.max(1)));
++                    }
++                }
++            }
++        }
++        self.touch_gate.update_ime_caret(resolved);
++    }
++
+     pub fn advance_animations(&mut self) {
+         let _span = tracy_client::span!("Niri::advance_animations");
+ 

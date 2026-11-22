@@ -1,11 +1,21 @@
-// Allow active local users in the `sudo` group to manage timezone, NTP,
-// locale, and static hostname from `tb520fu-settings` without a polkit agent.
+// Allow active local users in the `sudo` group to manage explicit timezone, NTP,
+// locale, hostname, and NetworkManager Wi-Fi actions from `tb520fu-settings` /
+// `tb520fu-shell` without a polkit agent (no prefix wildcards, no root nmcli).
 polkit.addRule(function(action, subject) {
-    if ((action.id.indexOf("org.freedesktop.timedate1.") === 0 ||
-         action.id.indexOf("org.freedesktop.locale1.") === 0 ||
-         action.id === "org.freedesktop.hostname1.set-static-hostname" ||
-         action.id === "org.freedesktop.hostname1.set-Pretty-hostname" ||
-         action.id === "org.freedesktop.hostname1.set-hostname") &&
+    var allowed = [
+        "org.freedesktop.timedate1.set-timezone",
+        "org.freedesktop.timedate1.set-ntp",
+        "org.freedesktop.locale1.set-locale",
+        "org.freedesktop.hostname1.set-static-hostname",
+        "org.freedesktop.hostname1.set-machine-info",
+        "org.freedesktop.hostname1.set-hostname",
+        "org.freedesktop.NetworkManager.enable-disable-wifi",
+        "org.freedesktop.NetworkManager.wifi.scan",
+        "org.freedesktop.NetworkManager.network-control",
+        "org.freedesktop.NetworkManager.settings.modify.system",
+        "org.freedesktop.NetworkManager.settings.modify.own"
+    ];
+    if (allowed.indexOf(action.id) !== -1 &&
         subject.active && subject.local && subject.isInGroup("sudo")) {
         return polkit.Result.YES;
     }

@@ -7,10 +7,11 @@
 # On the TB520FU the Wi-Fi MAC is the Bluetooth address + 1.
 #
 # Bluetooth address, written into the device tree at kernel build time
-# (tools/kernel/set-bdaddr.sh). Leave empty to keep the placeholder; the controller
+# (set-bdaddr.sh). Leave empty to keep the placeholder; the controller
 # then shows up unconfigured and needs `btmgmt public-addr` by hand.
 BT_ADDR=
-# Wi-Fi MAC, written into the systemd .link file when the system overlay is installed
-# (tools/deploy-daily/deploy-daily.sh). Leave empty to let the driver pick a random
-# address on every boot.
+# Wi-Fi MAC, written into the systemd .link file when the system overlay is installed.
+# Leave empty to let the driver pick a random address on every boot.
 WIFI_MAC=
+# Path to AOSP AVB testkey_rsa4096.pem used by build_uboot.sh to sign boot_a.
+AVB_KEY=

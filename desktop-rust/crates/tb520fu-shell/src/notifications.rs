@@ -42,6 +42,7 @@ pub enum ShellBusEvent {
     StartStandby,
     ToggleControlCenter,
     ToggleNotifications,
+    DismissOverlays,
     StartAnnot,
     ToggleQuickNote,
     OpenWindowMenu {
@@ -64,6 +65,7 @@ pub enum ShellBusEvent {
         key: String,
         value_json: String,
     },
+    ConfigReloaded(Box<tb520fu_sys::config::UnifiedConfig>),
     SystemResumed,
 }
 
@@ -176,11 +178,9 @@ impl ShellCtrlIface {
         self.wake();
     }
 
-    #[zbus(name = "Unlock")]
-    fn unlock(&self) {
-        let _ = self.tx.send(ShellBusEvent::UnlockRequested);
-        self.wake();
-    }
+    // NOTE: No `Unlock` method on the unprivileged user session bus — unlocking
+    // must only occur via PAM authentication or privileged system-bus
+    // `org.freedesktop.login1.Session.Unlock` (`decode_logind_signal`).
 
     #[zbus(name = "StartStandby")]
     fn start_standby(&self) {

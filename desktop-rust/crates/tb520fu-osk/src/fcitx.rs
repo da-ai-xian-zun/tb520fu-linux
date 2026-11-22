@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zbus::Connection;
 
@@ -9,6 +9,39 @@ use crate::kbd_watch::KbdState;
 use crate::layouts::Lang;
 
 const MAX_CANDIDATES: usize = 240;
+
+/// Events arriving from `fcitx5`'s `kimpanel` UI addon (physical keyboard Chinese Pinyin / IME).
+#[derive(Debug, Clone)]
+pub enum KimpanelEvent {
+    ShowPreedit(bool),
+    ShowAux(bool),
+    ShowLookupTable(bool),
+    Preedit {
+        text: String,
+        attr: String,
+    },
+    PreeditCaret(i32),
+    Aux {
+        text: String,
+        attr: String,
+    },
+    LookupTable {
+        labels: Vec<String>,
+        candidates: Vec<String>,
+        has_prev: bool,
+        has_next: bool,
+        cursor: i32,
+        layout: i32,
+    },
+    LookupCursor(i32),
+    SpotRect {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
+    Enable(bool),
+}
 
 /// Events arriving from `fcitx5` or D-Bus callers -> Main Wayland UI loop.
 #[derive(Debug, Clone)]
@@ -24,7 +57,8 @@ pub enum FcitxEvent {
         cursor: i32,
     },
     LangChanged(Lang),
-    FallbackPasteCommit(String),
+    /// Physical-keyboard IME candidate/preedit updates delivered via `org.kde.impanel2` / `kimpanel`.
+    Kimpanel(KimpanelEvent),
     /// D-Bus `fyi.tb520fu.Osk.prime` caller asks to (re-)prime fcitx5 on-screen mode.
     PrimeRequested,
     /// D-Bus `fyi.tb520fu.Osk.reload_prefs` caller asks OSK to reload `~/.config/tb520fu/osk.json`.
@@ -38,6 +72,10 @@ pub enum FcitxCmd {
     CommitString(String),
     SelectCandidate(i32),
     Page { next: bool },
+    /// Touch/pointer selection on the floating physical-keyboard `kimpanel` candidate bar.
+    KimpanelSelect(i32),
+    /// Touch/pointer pagination on the floating physical-keyboard `kimpanel` candidate bar.
+    KimpanelPage { next: bool },
     SetLang(Lang),
     EnterOnScreenMode,
     RequestHide,
@@ -46,6 +84,24 @@ pub enum FcitxCmd {
     /// Triggered at startup, on keyboard detach / tablet-mode fold, and on fcitx5
     /// restart (settings-app DESIGN.md step 0).
     PrimeOnScreenMode,
+}
+
+#[derive(Clone)]
+struct UiNotifier {
+    tx: mpsc::Sender<FcitxEvent>,
+    wakeup_fd: Option<i32>,
+}
+
+impl UiNotifier {
+    fn send(&self, ev: FcitxEvent) {
+        let _ = self.tx.send(ev);
+        if let Some(fd) = self.wakeup_fd {
+            let one: u64 = 1;
+            unsafe {
+                let _ = libc::write(fd, &one as *const u64 as *const libc::c_void, 8);
+            }
+        }
+    }
 }
 
 fn now_ms32() -> u32 {
@@ -106,7 +162,7 @@ pub fn lookup_evdev_code(name: &str) -> Option<u32> {
 }
 
 struct ImPanelIface {
-    ev_tx: mpsc::Sender<FcitxEvent>,
+    ui: UiNotifier,
     /// While set, fcitx5's show/hide echoes are our own mode-priming round trip
     /// and must not pop (or hide) the keyboard UI.
     priming: Arc<AtomicBool>,
@@ -119,7 +175,7 @@ impl ImPanelIface {
         if self.priming.load(Ordering::Relaxed) {
             return;
         }
-        let _ = self.ev_tx.send(FcitxEvent::ShowRequested { forced: false });
+        self.ui.send(FcitxEvent::ShowRequested { forced: false });
     }
 
     #[zbus(name = "HideVirtualKeyboard")]
@@ -127,7 +183,7 @@ impl ImPanelIface {
         if self.priming.load(Ordering::Relaxed) {
             return;
         }
-        let _ = self.ev_tx.send(FcitxEvent::HideRequested { forced: false });
+        self.ui.send(FcitxEvent::HideRequested { forced: false });
     }
 
     #[zbus(name = "UpdateCandidateArea")]
@@ -142,7 +198,7 @@ impl ImPanelIface {
         if candidates.len() > MAX_CANDIDATES {
             candidates.truncate(MAX_CANDIDATES);
         }
-        let _ = self.ev_tx.send(FcitxEvent::CandidatesChanged {
+        self.ui.send(FcitxEvent::CandidatesChanged {
             list: candidates,
             has_prev,
             has_next,
@@ -152,7 +208,7 @@ impl ImPanelIface {
 
     #[zbus(name = "UpdatePreeditArea")]
     fn update_preedit_area(&self, preedit: String) {
-        let _ = self.ev_tx.send(FcitxEvent::PreeditChanged(preedit));
+        self.ui.send(FcitxEvent::PreeditChanged(preedit));
     }
 
     #[zbus(name = "UpdatePreeditCaret")]
@@ -161,7 +217,7 @@ impl ImPanelIface {
     #[zbus(name = "NotifyIMActivated")]
     fn notify_im_activated(&self, unique_name: String) {
         let lang = im_to_lang(&unique_name);
-        let _ = self.ev_tx.send(FcitxEvent::LangChanged(lang));
+        self.ui.send(FcitxEvent::LangChanged(lang));
     }
 
     #[zbus(name = "NotifyIMDeactivated")]
@@ -171,42 +227,95 @@ impl ImPanelIface {
     fn notify_im_list_changed(&self) {}
 }
 
+/// KDE Kimpanel v2 D-Bus receiver (`org.kde.impanel2` at `/org/kde/impanel`).
+/// Captures physical-keyboard Pinyin candidate tables & spot rects from `fcitx5`'s `kimpanel`
+/// addon so `tb520fu-shell` can render its OriginOS frosted-glass candidate bar at the caret
+/// (and automatically suppresses `fcitx5`'s unthemed `classicui` popup).
+struct Kimpanel2Iface {
+    ui: UiNotifier,
+}
+
+#[zbus::interface(name = "org.kde.impanel2")]
+impl Kimpanel2Iface {
+    #[zbus(name = "SetSpotRect")]
+    fn set_spot_rect(&self, x: i32, y: i32, w: i32, h: i32) {
+        self.ui.send(FcitxEvent::Kimpanel(KimpanelEvent::SpotRect { x, y, w, h }));
+    }
+
+    #[zbus(name = "SetRelativeSpotRect")]
+    fn set_relative_spot_rect(&self, x: i32, y: i32, w: i32, h: i32) {
+        let _ = (x, y, w, h);
+    }
+
+    #[zbus(name = "SetRelativeSpotRectV2")]
+    fn set_relative_spot_rect_v2(&self, x: i32, y: i32, w: i32, h: i32, scale: f64) {
+        let _ = (x, y, w, h, scale);
+    }
+
+    #[zbus(name = "SetLookupTable")]
+    fn set_lookup_table(
+        &self,
+        mut labels: Vec<String>,
+        mut texts: Vec<String>,
+        _attrs: Vec<String>,
+        has_prev: bool,
+        has_next: bool,
+        cursor: i32,
+        layout: i32,
+    ) {
+        if texts.len() > MAX_CANDIDATES {
+            texts.truncate(MAX_CANDIDATES);
+        }
+        if labels.len() > texts.len() {
+            labels.truncate(texts.len());
+        }
+        self.ui.send(FcitxEvent::Kimpanel(KimpanelEvent::LookupTable {
+            labels,
+            candidates: texts,
+            has_prev,
+            has_next,
+            cursor,
+            layout,
+        }));
+    }
+}
+
 struct OskCtrlIface {
-    ev_tx: mpsc::Sender<FcitxEvent>,
+    ui: UiNotifier,
 }
 
 #[zbus::interface(name = "fyi.tb520fu.Osk")]
 impl OskCtrlIface {
     #[zbus(name = "show")]
     fn show(&self) {
-        let _ = self.ev_tx.send(FcitxEvent::ShowRequested { forced: true });
+        self.ui.send(FcitxEvent::ShowRequested { forced: true });
     }
 
     #[zbus(name = "hide")]
     fn hide(&self) {
-        let _ = self.ev_tx.send(FcitxEvent::HideRequested { forced: true });
+        self.ui.send(FcitxEvent::HideRequested { forced: true });
     }
 
     #[zbus(name = "toggle")]
     fn toggle(&self) {
-        let _ = self.ev_tx.send(FcitxEvent::ToggleRequested);
+        self.ui.send(FcitxEvent::ToggleRequested);
     }
 
     /// Re-prime fcitx5 on-screen keyboard mode (no-op when a physical keyboard is
     /// attached and not folded). Exposed for testing and for the control center.
     #[zbus(name = "prime")]
     fn prime(&self) {
-        let _ = self.ev_tx.send(FcitxEvent::PrimeRequested);
+        self.ui.send(FcitxEvent::PrimeRequested);
     }
 
     #[zbus(name = "reload_prefs")]
     fn reload_prefs(&self) {
-        let _ = self.ev_tx.send(FcitxEvent::ReloadPrefs);
+        self.ui.send(FcitxEvent::ReloadPrefs);
     }
 }
 
 struct PuriOskIface {
-    ev_tx: mpsc::Sender<FcitxEvent>,
+    ui: UiNotifier,
 }
 
 #[zbus::interface(name = "sm.puri.OSK0")]
@@ -214,9 +323,9 @@ impl PuriOskIface {
     #[zbus(name = "SetVisible")]
     fn set_visible(&self, visible: bool) {
         if visible {
-            let _ = self.ev_tx.send(FcitxEvent::ShowRequested { forced: true });
+            self.ui.send(FcitxEvent::ShowRequested { forced: true });
         } else {
-            let _ = self.ev_tx.send(FcitxEvent::HideRequested { forced: true });
+            self.ui.send(FcitxEvent::HideRequested { forced: true });
         }
     }
 }
@@ -249,64 +358,149 @@ pub fn spawn_fcitx_bridge(
     let watcher_tx = cmd_tx.clone();
     let initial_prime_tx = cmd_tx.clone();
 
-    // Wrap sender so every D-Bus event wakes the main poll() loop immediately!
-    let ev_tx = ev_tx_raw.clone();
+    let ui = UiNotifier {
+        tx: ev_tx_raw,
+        wakeup_fd,
+    };
     std::thread::Builder::new()
-        .name("tb520fu-osk-dbus".into())
+        .name("tb520fu-ime-dbus".into())
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
             rt.block_on(async move {
-                let notify_ui = || {
-                    if let Some(fd) = wakeup_fd {
-                        let one: u64 = 1;
-                        unsafe {
-                            let _ = libc::write(fd, &one as *const u64 as *const libc::c_void, 8);
-                        }
-                    }
-                };
-
                 let Ok(conn) = Connection::session().await else {
                     eprintln!("tb520fu-osk: session D-Bus unavailable");
                     return;
                 };
 
-                // Export impanel, control, and sm.puri.OSK0 compatibility objects
-                let (proxy_tx, proxy_rx) = mpsc::channel::<FcitxEvent>();
+                // Export VirtualKeyboard, Kimpanel2 (physical keyboard Pinyin), OSK control, and sm.puri.OSK0
                 let _ = conn
                     .object_server()
-                    .at("/org/fcitx/virtualkeyboard/impanel", ImPanelIface { ev_tx: proxy_tx.clone(), priming: priming.clone() })
+                    .at(
+                        "/org/fcitx/virtualkeyboard/impanel",
+                        ImPanelIface {
+                            ui: ui.clone(),
+                            priming: priming.clone(),
+                        },
+                    )
                     .await;
                 let _ = conn
                     .object_server()
-                    .at("/Osk", OskCtrlIface { ev_tx: proxy_tx.clone() })
+                    .at("/org/kde/impanel", Kimpanel2Iface { ui: ui.clone() })
                     .await;
                 let _ = conn
                     .object_server()
-                    .at("/sm/puri/OSK0", PuriOskIface { ev_tx: proxy_tx })
+                    .at("/Osk", OskCtrlIface { ui: ui.clone() })
                     .await;
-
-                // Forward events from object_server -> main UI channel + eventfd wakeup
-                let ev_forward = ev_tx.clone();
-                std::thread::spawn(move || {
-                    let mut mode_echo_until: Option<Instant> = None;
-                    let _ = &mut mode_echo_until;
-                    while let Ok(ev) = proxy_rx.recv() {
-                        let _ = ev_forward.send(ev);
-                        if let Some(fd) = wakeup_fd {
-                            let one: u64 = 1;
-                            unsafe {
-                                let _ = libc::write(fd, &one as *const u64 as *const libc::c_void, 8);
-                            }
-                        }
-                    }
-                });
+                let _ = conn
+                    .object_server()
+                    .at("/sm/puri/OSK0", PuriOskIface { ui: ui.clone() })
+                    .await;
 
                 let _ = conn.request_name("org.fcitx.Fcitx5.VirtualKeyboard").await;
+                let _ = conn.request_name("org.kde.impanel").await;
                 let _ = conn.request_name("fyi.tb520fu.Osk").await;
                 let _ = conn.request_name("sm.puri.OSK0").await;
+
+                // Announce Kimpanel v1 + v2 readiness so fcitx5 switches active UI to kimpanel!
+                announce_kimpanel_created(&conn).await;
+
+                // Subscribe to `org.kde.kimpanel.inputmethod` signals emitted by fcitx5
+                {
+                    let conn_k = conn.clone();
+                    let ui_k = ui.clone();
+                    tokio::spawn(async move {
+                        let Ok(rule) = zbus::MatchRule::builder()
+                            .msg_type(zbus::message::Type::Signal)
+                            .interface("org.kde.kimpanel.inputmethod")
+                            .map(|b| b.build())
+                        else {
+                            return;
+                        };
+                        let Ok(mut stream) =
+                            zbus::MessageStream::for_match_rule(rule, &conn_k, Some(32)).await
+                        else {
+                            return;
+                        };
+                        while let Some(msg) = next_bus_msg(&mut stream).await {
+                            let hdr = msg.header();
+                            let Some(member) = hdr.member() else {
+                                continue;
+                            };
+                            match member.as_str() {
+                                "ShowPreedit" => {
+                                    if let Ok(v) = msg.body().deserialize::<bool>() {
+                                        ui_k.send(FcitxEvent::Kimpanel(KimpanelEvent::ShowPreedit(v)));
+                                    }
+                                }
+                                "ShowAux" => {
+                                    if let Ok(v) = msg.body().deserialize::<bool>() {
+                                        ui_k.send(FcitxEvent::Kimpanel(KimpanelEvent::ShowAux(v)));
+                                    }
+                                }
+                                "ShowLookupTable" => {
+                                    if let Ok(v) = msg.body().deserialize::<bool>() {
+                                        ui_k.send(FcitxEvent::Kimpanel(
+                                            KimpanelEvent::ShowLookupTable(v),
+                                        ));
+                                    }
+                                }
+                                "UpdatePreeditText" => {
+                                    if let Ok((text, attr)) =
+                                        msg.body().deserialize::<(String, String)>()
+                                    {
+                                        ui_k.send(FcitxEvent::Kimpanel(KimpanelEvent::Preedit {
+                                            text,
+                                            attr,
+                                        }));
+                                    }
+                                }
+                                "UpdatePreeditCaret" => {
+                                    if let Ok(pos) = msg.body().deserialize::<i32>() {
+                                        ui_k.send(FcitxEvent::Kimpanel(
+                                            KimpanelEvent::PreeditCaret(pos),
+                                        ));
+                                    }
+                                }
+                                "UpdateAux" => {
+                                    if let Ok((text, attr)) =
+                                        msg.body().deserialize::<(String, String)>()
+                                    {
+                                        ui_k.send(FcitxEvent::Kimpanel(KimpanelEvent::Aux {
+                                            text,
+                                            attr,
+                                        }));
+                                    }
+                                }
+                                "UpdateLookupTableCursor" => {
+                                    if let Ok(pos) = msg.body().deserialize::<i32>() {
+                                        ui_k.send(FcitxEvent::Kimpanel(
+                                            KimpanelEvent::LookupCursor(pos),
+                                        ));
+                                    }
+                                }
+                                "UpdateSpotLocation" => {
+                                    if let Ok((x, y)) = msg.body().deserialize::<(i32, i32)>() {
+                                        ui_k.send(FcitxEvent::Kimpanel(KimpanelEvent::SpotRect {
+                                            x,
+                                            y,
+                                            w: 1,
+                                            h: 22,
+                                        }));
+                                    }
+                                }
+                                "Enable" => {
+                                    if let Ok(v) = msg.body().deserialize::<bool>() {
+                                        ui_k.send(FcitxEvent::Kimpanel(KimpanelEvent::Enable(v)));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
 
                 // Detect preferred Chinese IM ("rime" vs "pinyin") and current IM
                 let mut zh_im = detect_chinese_im(&conn).await;
@@ -325,14 +519,13 @@ pub fn spawn_fcitx_bridge(
                             if !cur.starts_with("keyboard-") && cur != "mozc" {
                                 zh_im = cur.clone();
                             }
-                            let _ = ev_tx.send(FcitxEvent::LangChanged(im_to_lang(&cur)));
-                            notify_ui();
+                            ui.send(FcitxEvent::LangChanged(im_to_lang(&cur)));
                         }
                     }
                 }
 
                 // fcitx5 resets InputMethodMode to PhysicalKeyboard on every (re)start.
-                // Watch its bus name and re-prime whenever a new owner appears.
+                // Watch its bus name, re-announce kimpanel, and re-prime OSK mode if detached/folded.
                 {
                     let conn_w = conn.clone();
                     tokio::spawn(async move {
@@ -354,16 +547,14 @@ pub fn spawn_fcitx_bridge(
                                 msg.body().deserialize::<(String, String, String)>()
                             {
                                 if name == "org.fcitx.Fcitx5" && !new.is_empty() {
-                                    // Give fcitx5 a moment to load its UI addons.
-                                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                                    tokio::time::sleep(Duration::from_millis(800)).await;
+                                    announce_kimpanel_created(&conn_w).await;
                                     let _ = watcher_tx.send(FcitxCmd::PrimeOnScreenMode);
                                 }
                             }
                         }
                     });
                 }
-                // Initial prime: covers "keyboard already detached / folded at boot"
-                // and "fcitx5 started before us". No-op when it is not needed.
                 let _ = initial_prime_tx.send(FcitxCmd::PrimeOnScreenMode);
 
                 while let Some(cmd) = cmd_rx.recv().await {
@@ -408,7 +599,7 @@ pub fn spawn_fcitx_bridge(
                             if s.is_empty() {
                                 continue;
                             }
-                            // 1. Try fcitx5 OskCommit1 addon (/y700osk) first
+                            // 1. Direct fcitx5 OskCommit1 addon (/y700osk) — never touches user clipboard!
                             let addon_ok = conn
                                 .call_method(
                                     Some("org.fcitx.Fcitx5"),
@@ -429,10 +620,10 @@ pub fn spawn_fcitx_bridge(
                                     process_key_with_retry(&conn, b as u32, 0, 0, true).await;
                                 }
                             } else {
-                                // 3. Fallback for CJK symbols / Emoji / Clipboard when addon not yet installed:
-                                // copy via wl-copy and ask UI thread to inject Ctrl+V via zwp_virtual_keyboard_v1!
-                                let _ = ev_tx.send(FcitxEvent::FallbackPasteCommit(s));
-                                notify_ui();
+                                // Never silently clobber the user's clipboard with wl-copy + Ctrl+V!
+                                eprintln!(
+                                    "tb520fu-osk: CommitString skipped non-ASCII (liby700osk.so unavailable or no focused IC)"
+                                );
                             }
                         }
                         FcitxCmd::SelectCandidate(idx) => {
@@ -478,6 +669,33 @@ pub fn spawn_fcitx_bridge(
                                 )
                                 .await;
                         }
+                        FcitxCmd::KimpanelSelect(idx) => {
+                            let _ = conn
+                                .emit_signal(
+                                    None::<&str>,
+                                    "/org/kde/impanel",
+                                    "org.kde.impanel",
+                                    "SelectCandidate",
+                                    &(idx,),
+                                )
+                                .await;
+                        }
+                        FcitxCmd::KimpanelPage { next } => {
+                            let member = if next {
+                                "LookupTablePageDown"
+                            } else {
+                                "LookupTablePageUp"
+                            };
+                            let _ = conn
+                                .emit_signal(
+                                    None::<&str>,
+                                    "/org/kde/impanel",
+                                    "org.kde.impanel",
+                                    member,
+                                    &(),
+                                )
+                                .await;
+                        }
                         FcitxCmd::SetLang(lang) => {
                             if lang == Lang::Zh {
                                 zh_im = detect_chinese_im(&conn).await;
@@ -499,12 +717,32 @@ pub fn spawn_fcitx_bridge(
                         }
                     }
                 }
-                let _ = Duration::from_millis(1);
             });
         })
         .ok();
 
     (cmd_tx, ev_rx)
+}
+
+async fn announce_kimpanel_created(conn: &Connection) {
+    let _ = conn
+        .emit_signal(
+            None::<&str>,
+            "/org/kde/impanel",
+            "org.kde.impanel",
+            "PanelCreated",
+            &(),
+        )
+        .await;
+    let _ = conn
+        .emit_signal(
+            None::<&str>,
+            "/org/kde/impanel",
+            "org.kde.impanel2",
+            "PanelCreated2",
+            &(),
+        )
+        .await;
 }
 
 /// Drive fcitx5 into `InputMethodMode::OnScreenKeyboard` without changing the OSK

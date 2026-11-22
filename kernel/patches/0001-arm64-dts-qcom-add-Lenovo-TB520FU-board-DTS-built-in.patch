@@ -1,0 +1,5469 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TB520FU Port <tb520fu@local>
+Date: Sun, 22 Nov 2026 07:15:49 -0500
+Subject: [PATCH 01/11] arm64: dts: qcom: add Lenovo TB520FU board DTS,
+ built-in FDT and boot marks
+
+Board DTS for Lenovo Yoga Pad Pro 12.7 (TB520FU, SM8650) with dynamic
+hardware BWMON CPU-DDR interconnects, 4-tier EAS CPU capacities, Adreno 750
+undervolted OPP table, panel VDD/VCI rails, and cleaned up audio/regulators.
+---
+ arch/arm64/Kconfig                            |   50 +
+ arch/arm64/boot/dts/qcom/Makefile             |    2 +
+ .../boot/dts/qcom/sm8650-lenovo-tb321fu.dts   | 1854 ++++++++++
+ .../boot/dts/qcom/sm8650-lenovo-tb520fu.dts   | 3104 +++++++++++++++++
+ arch/arm64/kernel/Makefile                    |    4 +
+ arch/arm64/kernel/boot_marks.c                |  108 +
+ arch/arm64/kernel/builtin_fdt.S               |   23 +
+ arch/arm64/kernel/setup.c                     |   97 +-
+ include/linux/boot_marks.h                    |   26 +
+ init/main.c                                   |    8 +
+ 10 files changed, 5274 insertions(+), 2 deletions(-)
+ create mode 100644 arch/arm64/boot/dts/qcom/sm8650-lenovo-tb321fu.dts
+ create mode 100644 arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts
+ create mode 100644 arch/arm64/kernel/boot_marks.c
+ create mode 100644 arch/arm64/kernel/builtin_fdt.S
+ create mode 100644 include/linux/boot_marks.h
+
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index cab741a69..f015b2c15 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -2503,6 +2503,56 @@ config ARM64_CONTPTE
+ 	  bit, for any mappings that meet the size and alignment requirements.
+ 	  This reduces TLB pressure and improves performance.
+ 
++config ARM64_BUILTIN_FDT
++	bool "Carry a devicetree inside the kernel image"
++	depends on OF
++	help
++	  Use a devicetree built into the kernel instead of the one the
++	  bootloader passes in x0, keeping only /memory from the bootloader's
++	  tree so the real RAM map and its carve-outs are still honoured.
++
++	  This exists for boards whose bootloader cannot be made to hand over
++	  a usable devicetree: Android boot image headers v3 and later have no
++	  room for one, and the vendor tree that arrives instead describes a
++	  downstream kernel. Saying yes here removes that dependency entirely.
++
++	  If unsure, say N.
++
++config ARM64_BUILTIN_FDT_NAME
++	string "Built-in devicetree (path under arch/arm64/boot/dts/)"
++	depends on ARM64_BUILTIN_FDT
++	default "qcom/kaanapali-lenovo-baldur.dtb"
++
++config BOOT_MARKS
++	bool "Paint boot progress marks into the bootloader's framebuffer"
++	help
++	  Paint a column of small blocks into the framebuffer the bootloader
++	  left scanning out, one block per stage of early boot, from the top
++	  of setup_arch() to the exec of /init, and a red one on panic.
++
++	  This is for boards with no serial console, where a kernel that
++	  hangs before any display driver binds otherwise leaves the splash
++	  image up and nothing else. The number of blocks shows how far it
++	  got. It needs a video-mode panel (one that re-reads the buffer
++	  every frame) and the buffer's physical address and line length.
++
++	  If unsure, say N.
++
++config BOOT_MARKS_FB_BASE
++	hex "Physical address of the scanned-out framebuffer"
++	depends on BOOT_MARKS
++	default 0xfc800000
++
++config BOOT_MARKS_FB_STRIDE
++	int "Framebuffer line length in bytes"
++	depends on BOOT_MARKS
++	default 7616
++
++config BOOT_MARKS_X
++	int "Left edge of the column of marks, in pixels"
++	depends on BOOT_MARKS
++	default 1824
++
+ endmenu # "Kernel Features"
+ 
+ menu "Boot options"
+diff --git a/arch/arm64/boot/dts/qcom/Makefile b/arch/arm64/boot/dts/qcom/Makefile
+index 1c86e7e98..ab3764cce 100644
+--- a/arch/arm64/boot/dts/qcom/Makefile
++++ b/arch/arm64/boot/dts/qcom/Makefile
+@@ -395,6 +395,8 @@ dtb-$(CONFIG_ARCH_QCOM)	+= sm8550-qrd.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8550-samsung-q5q.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8550-sony-xperia-yodo-pdx234.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8650-ayaneo-pocket-s2.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= sm8650-lenovo-tb321fu.dtb
++dtb-$(CONFIG_ARCH_QCOM) += sm8650-lenovo-tb520fu.dtb
+ 
+ sm8650-hdk-display-card-dtbs	:= sm8650-hdk.dtb sm8650-hdk-display-card.dtbo
+ sm8650-hdk-display-card-rear-camera-card-dtbs	:= sm8650-hdk.dtb sm8650-hdk-display-card.dtbo sm8650-hdk-rear-camera-card.dtbo
+diff --git a/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb321fu.dts b/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb321fu.dts
+new file mode 100644
+index 000000000..29a22770c
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb321fu.dts
+@@ -0,0 +1,1854 @@
++// SPDX-License-Identifier: BSD-3-Clause
++/*
++ * Copyright (c) 2023, Linaro Limited
++ */
++
++/dts-v1/;
++
++#include <dt-bindings/leds/common.h>
++#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
++#include <dt-bindings/phy/phy.h>
++#include "sm8650.dtsi"
++#include "pm8550.dtsi"
++#include "pm8550b.dtsi"
++#define PMK8550VE_SID 8
++#include "pm8550ve.dtsi"
++#include "pm8550vs.dtsi"
++#include "pmk8550.dtsi"
++
++/delete-node/ &rmtfs_mem;
++/delete-node/ &hwfence_shbuf;
++/delete-node/ &remoteproc_mpss;
++/delete-node/ &qlink_logging_mem;
++/delete-node/ &mpss_dsm_mem;
++/delete-node/ &mpss_dsm_mem_2;
++/delete-node/ &mpss_mem;
++/delete-node/ &q6_mpss_dtb_mem;
++
++/ {
++	model = "Lenovo Legion Y700 (2025) / TB321FU";
++	compatible = "lenovo,tb321fu", "qcom,sm8650";
++
++	aliases {
++		serial0 = &uart15;
++		serial1 = &uart14;
++	};
++
++	chosen {
++		stdout-path = "serial0:115200n8";
++	};
++
++	gpio-keys {
++		compatible = "gpio-keys";
++
++		pinctrl-0 = <&volume_up_n>;
++		pinctrl-names = "default";
++
++		key-volume-up {
++			label = "Volume Up";
++			linux,code = <KEY_VOLUMEUP>;
++			gpios = <&pm8550_gpios 6 GPIO_ACTIVE_LOW>;
++			debounce-interval = <15>;
++			linux,can-disable;
++			wakeup-source;
++		};
++	};
++
++		pmic-glink {
++				compatible = "qcom,sm8650-pmic-glink",
++					     "qcom,sm8550-pmic-glink",
++					     "qcom,pmic-glink";
++				#address-cells = <1>;
++				#size-cells = <0>;
++				c2-select-gpios = <&tlmm 58 GPIO_ACTIVE_HIGH>;
++				secondary-audio-detect-gpios = <&tlmm 29 GPIO_ACTIVE_HIGH>;
++
++				connector@0 {
++					compatible = "usb-c-connector";
++					reg = <0>;
++
++			power-role = "dual";
++			data-role = "dual";
++			self-powered;
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++
++					pmic_glink_hs_in: endpoint {
++						remote-endpoint = <&usb_1_dwc3_hs>;
++					};
++				};
++
++				port@1 {
++					reg = <1>;
++
++					pmic_glink_ss_in: endpoint {
++						remote-endpoint = <&redriver_ss_out>;
++					};
++				};
++
++				port@2 {
++					reg = <2>;
++					#address-cells = <1>;
++					#size-cells = <0>;
++
++					pmic_glink_sbu: endpoint@0 {
++						reg = <0>;
++						remote-endpoint = <&fsa4480_sbu_mux>;
++					};
++
++					pmic_glink_sbu_codec: endpoint@1 {
++						reg = <1>;
++						remote-endpoint = <&wcd_codec_headset_in>;
++					};
++					};
++				};
++			};
++
++			connector@1 {
++				compatible = "usb-c-connector";
++				reg = <1>;
++
++				power-role = "dual";
++				data-role = "dual";
++				self-powered;
++
++				ports {
++					#address-cells = <1>;
++					#size-cells = <0>;
++
++					port@1 {
++						reg = <1>;
++
++						pmic_glink_ss1_in: endpoint {
++							remote-endpoint = <&redriver_ss1_out>;
++						};
++					};
++
++					port@2 {
++						reg = <2>;
++						#address-cells = <1>;
++						#size-cells = <0>;
++
++						pmic_glink_sbu1: endpoint@0 {
++							reg = <0>;
++							remote-endpoint = <&fsa4480_sub_sbu_mux>;
++						};
++
++						pmic_glink_sbu1_codec: endpoint@1 {
++							reg = <1>;
++							remote-endpoint = <&wcd_codec_headset_in1>;
++						};
++					};
++				};
++			};
++		};
++
++	sound {
++		compatible = "qcom,sm8650-sndcard", "qcom,sm8450-sndcard";
++		model = "Lenovo-Y700-TB321FU";
++		pinctrl-names = "default", "sleep";
++			pinctrl-0 = <&tdm1_clk_active>, <&tdm1_ws_active>,
++				    <&tdm1_din_active>, <&tdm1_dout_active>;
++			pinctrl-1 = <&tdm1_clk_sleep>, <&tdm1_ws_sleep>,
++				    <&tdm1_din_sleep>, <&tdm1_dout_sleep>;
++		audio-routing = "IN1_HPHL", "HPHL_OUT",
++				"IN2_HPHR", "HPHR_OUT",
++				"AMIC1", "MIC BIAS1",
++				"AMIC2", "MIC BIAS2",
++				"AMIC3", "MIC BIAS3",
++				"AMIC4", "MIC BIAS3",
++				"AMIC5", "MIC BIAS4",
++				"TX SWR_INPUT0", "ADC1_OUTPUT",
++				"TX SWR_INPUT1", "ADC2_OUTPUT",
++				"TX SWR_INPUT2", "ADC3_OUTPUT",
++				"TX SWR_INPUT3", "ADC4_OUTPUT";
++
++		wcd-playback-dai-link {
++			link-name = "WCD Playback";
++
++			cpu {
++				sound-dai = <&q6apmbedai RX_CODEC_DMA_RX_0>;
++			};
++
++			codec {
++				sound-dai = <&wcd939x 0>, <&swr1 0>, <&lpass_rxmacro 0>;
++			};
++
++			platform {
++				sound-dai = <&q6apm>;
++			};
++		};
++
++		wcd-capture-dai-link {
++			link-name = "WCD Capture";
++
++			cpu {
++				sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
++			};
++
++			codec {
++				sound-dai = <&wcd939x 1>, <&swr2 0>, <&lpass_txmacro 0>;
++			};
++
++			platform {
++				sound-dai = <&q6apm>;
++			};
++		};
++
++		aw-spk-dai-link {
++			link-name = "AW882xx Playback";
++
++			cpu {
++				sound-dai = <&q6apmbedai SECONDARY_TDM_RX_0>;
++			};
++
++			codec {
++				sound-dai = <&left_spkr_aw>, <&right_spkr_aw>;
++			};
++
++			platform {
++				sound-dai = <&q6apm>;
++			};
++		};
++	};
++
++	vph_pwr: vph-pwr-regulator {
++		compatible = "regulator-fixed";
++
++		regulator-name = "vph_pwr";
++		regulator-min-microvolt = <3700000>;
++		regulator-max-microvolt = <3700000>;
++
++		regulator-always-on;
++		regulator-boot-on;
++	};
++
++
++	panel_iovdd: regulator-panel-iovdd {
++		compatible = "regulator-fixed";
++		regulator-name = "panel_iovdd";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		gpio = <&pm8550ve_gpios 8 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
++
++	panel_enp: regulator-panel-enp {
++		compatible = "regulator-fixed";
++		regulator-name = "panel_enp";
++		gpio = <&tlmm 72 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
++
++	panel_enn: regulator-panel-enn {
++		compatible = "regulator-fixed";
++		regulator-name = "panel_enn";
++		gpio = <&tlmm 73 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
++
++	wcd939x: audio-codec {
++		compatible = "qcom,wcd9395-codec", "qcom,wcd9390-codec";
++
++		pinctrl-0 = <&wcd_default>;
++		pinctrl-names = "default";
++
++		qcom,micbias1-microvolt = <1800000>;
++		qcom,micbias2-microvolt = <1800000>;
++		qcom,micbias3-microvolt = <1800000>;
++		qcom,micbias4-microvolt = <1800000>;
++		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
++		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
++		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
++		qcom,rx-device = <&wcd_rx>;
++		qcom,tx-device = <&wcd_tx>;
++
++		reset-gpios = <&tlmm 107 GPIO_ACTIVE_LOW>;
++
++	vdd-buck-supply = <&vreg_l15b_1p8>;
++	vdd-rxtx-supply = <&vreg_l15b_1p8>;
++	vdd-io-supply = <&vreg_l15b_1p8>;
++	vdd-mic-bias-supply = <&vreg_bob1>;
++
++		#sound-dai-cells = <1>;
++
++		mode-switch;
++		orientation-switch;
++
++			port {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				wcd_codec_headset_in: endpoint@0 {
++					reg = <0>;
++					remote-endpoint = <&pmic_glink_sbu_codec>;
++				};
++
++				wcd_codec_headset_in1: endpoint@1 {
++					reg = <1>;
++					remote-endpoint = <&pmic_glink_sbu1_codec>;
++				};
++			};
++	};
++
++	wcn7850-pmu {
++		compatible = "qcom,wcn7850-pmu";
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&wlan_en>, <&bt_default>, <&wlan_sw_ctrl_default>;
++
++		wlan-enable-gpios = <&tlmm 16 GPIO_ACTIVE_HIGH>;
++		bt-enable-gpios = <&tlmm 17 GPIO_ACTIVE_HIGH>;
++
++		vdd-supply = <&vreg_s4i_0p85>;
++		vddio-supply = <&vreg_l15b_1p8>;
++		vddio1p2-supply = <&vreg_l3c_1p2>;
++		vddaon-supply = <&vreg_s2c_0p8>;
++		vdddig-supply = <&vreg_s3c_0p9>;
++		vddrfa1p2-supply = <&vreg_s1c_1p2>;
++		vddrfa1p8-supply = <&vreg_s6c_1p8>;
++
++		clocks = <&rpmhcc RPMH_RF_CLK1>;
++
++		regulators {
++			vreg_pmu_rfa_cmn: ldo0 {
++				regulator-name = "vreg_pmu_rfa_cmn";
++			};
++
++			vreg_pmu_aon_0p59: ldo1 {
++				regulator-name = "vreg_pmu_aon_0p59";
++			};
++
++			vreg_pmu_wlcx_0p8: ldo2 {
++				regulator-name = "vreg_pmu_wlcx_0p8";
++			};
++
++			vreg_pmu_wlmx_0p85: ldo3 {
++				regulator-name = "vreg_pmu_wlmx_0p85";
++			};
++
++			vreg_pmu_btcmx_0p85: ldo4 {
++				regulator-name = "vreg_pmu_btcmx_0p85";
++			};
++
++			vreg_pmu_rfa_0p8: ldo5 {
++				regulator-name = "vreg_pmu_rfa_0p8";
++			};
++
++			vreg_pmu_rfa_1p2: ldo6 {
++				regulator-name = "vreg_pmu_rfa_1p2";
++			};
++
++			vreg_pmu_rfa_1p8: ldo7 {
++				regulator-name = "vreg_pmu_rfa_1p8";
++			};
++
++			vreg_pmu_pcie_0p9: ldo8 {
++				regulator-name = "vreg_pmu_pcie_0p9";
++			};
++
++			vreg_pmu_pcie_1p8: ldo9 {
++				regulator-name = "vreg_pmu_pcie_1p8";
++			};
++		};
++	};
++};
++
++&reserved_memory {
++	ramoops@a2000000 {
++		compatible = "ramoops";
++		reg = <0x0 0xa2000000 0x0 0x400000>;
++		console-size = <0x200000>;
++		pmsg-size = <0x200000>;
++		no-map;
++	};
++};
++
++&apps_rsc {
++	regulators-0 {
++		compatible = "qcom,pm8550-rpmh-regulators";
++
++		vdd-bob1-supply = <&vph_pwr>;
++		vdd-bob2-supply = <&vph_pwr>;
++		vdd-l1-l4-l10-supply = <&vreg_s6c_1p8>;
++		vdd-l2-l13-l14-supply = <&vreg_bob1>;
++		vdd-l3-supply = <&vreg_s1c_1p2>;
++		vdd-l5-l16-supply = <&vreg_bob1>;
++		vdd-l6-l7-supply = <&vreg_bob1>;
++		vdd-l8-l9-supply = <&vreg_bob1>;
++		vdd-l11-supply = <&vreg_s1c_1p2>;
++		vdd-l12-supply = <&vreg_s6c_1p8>;
++		vdd-l15-supply = <&vreg_s6c_1p8>;
++		vdd-l17-supply = <&vreg_bob2>;
++
++		qcom,pmic-id = "b";
++
++		vreg_bob1: bob1 {
++			regulator-name = "vreg_bob1";
++			regulator-min-microvolt = <3296000>;
++			regulator-max-microvolt = <3960000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_bob2: bob2 {
++			regulator-name = "vreg_bob2";
++			regulator-min-microvolt = <2720000>;
++			regulator-max-microvolt = <3008000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l2b_3p0: ldo2 {
++			regulator-name = "vreg_l2b_3p0";
++			regulator-min-microvolt = <3008000>;
++			regulator-max-microvolt = <3008000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l5b_3p1: ldo5 {
++			regulator-name = "vreg_l5b_3p1";
++			regulator-min-microvolt = <3104000>;
++			regulator-max-microvolt = <3104000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l6b_1p8: ldo6 {
++			regulator-name = "vreg_l6b_1p8";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <3008000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l7b_1p8: ldo7 {
++			regulator-name = "vreg_l7b_1p8";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <3008000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l8b_1p8: ldo8 {
++			regulator-name = "vreg_l8b_1p8";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <3008000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l10b_1p8: ldo10 {
++			regulator-name = "vreg_l10b_1p8";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-boot-on;
++			regulator-always-on;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l11b_1p2: ldo11 {
++			regulator-name = "vreg_l11b_1p2";
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1504000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l12b_1p8: ldo12 {
++			regulator-name = "vreg_l12b_1p8";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l13b_3p0: ldo13 {
++			regulator-name = "vreg_l13b_3p0";
++			regulator-min-microvolt = <3000000>;
++			regulator-max-microvolt = <3000000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l14b_3p2: ldo14 {
++			regulator-name = "vreg_l14b_3p2";
++			regulator-min-microvolt = <3200000>;
++			regulator-max-microvolt = <3200000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l15b_1p8: ldo15 {
++			regulator-name = "vreg_l15b_1p8";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l16b_2p8: ldo16 {
++			regulator-name = "vreg_l16b_2p8";
++			regulator-min-microvolt = <2800000>;
++			regulator-max-microvolt = <2800000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l17b_2p5: ldo17 {
++			regulator-name = "vreg_l17b_2p5";
++			regulator-min-microvolt = <2504000>;
++			regulator-max-microvolt = <2504000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++	};
++
++	regulators-1 {
++		compatible = "qcom,pm8550vs-rpmh-regulators";
++
++		vdd-l1-supply = <&vreg_s1c_1p2>;
++		vdd-l2-supply = <&vreg_s1c_1p2>;
++		vdd-l3-supply = <&vreg_s1c_1p2>;
++		vdd-s1-supply = <&vph_pwr>;
++		vdd-s2-supply = <&vph_pwr>;
++		vdd-s3-supply = <&vph_pwr>;
++		vdd-s4-supply = <&vph_pwr>;
++		vdd-s5-supply = <&vph_pwr>;
++		vdd-s6-supply = <&vph_pwr>;
++
++		qcom,pmic-id = "c";
++
++		vreg_s1c_1p2: smps1 {
++			regulator-name = "vreg_s1c_1p2";
++			regulator-min-microvolt = <1256000>;
++			regulator-max-microvolt = <1348000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_s2c_0p8: smps2 {
++			regulator-name = "vreg_s2c_0p8";
++			regulator-min-microvolt = <852000>;
++			regulator-max-microvolt = <1036000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_s3c_0p9: smps3 {
++			regulator-name = "vreg_s3c_0p9";
++			regulator-min-microvolt = <976000>;
++			regulator-max-microvolt = <1064000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_s4c_1p2: smps4 {
++			regulator-name = "vreg_s4c_1p2";
++			regulator-min-microvolt = <1224000>;
++			regulator-max-microvolt = <1280000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_s5c_0p7: smps5 {
++			regulator-name = "vreg_s5c_0p7";
++			regulator-min-microvolt = <752000>;
++			regulator-max-microvolt = <900000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_s6c_1p8: smps6 {
++			regulator-name = "vreg_s6c_1p8";
++			regulator-min-microvolt = <1856000>;
++			regulator-max-microvolt = <2000000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l1c_1p2: ldo1 {
++			regulator-name = "vreg_l1c_1p2";
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1200000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l3c_1p2: ldo3 {
++			regulator-name = "vreg_l3c_1p2";
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1200000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++	};
++
++	regulators-2 {
++		compatible = "qcom,pm8550vs-rpmh-regulators";
++
++		vdd-l1-supply = <&vreg_s3c_0p9>;
++
++		qcom,pmic-id = "d";
++
++		vreg_l1d_0p88: ldo1 {
++			regulator-name = "vreg_l1d_0p88";
++			regulator-min-microvolt = <912000>;
++			regulator-max-microvolt = <920000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++	};
++
++	regulators-3 {
++		compatible = "qcom,pm8550vs-rpmh-regulators";
++
++		vdd-l3-supply = <&vreg_s3c_0p9>;
++
++		qcom,pmic-id = "e";
++
++		vreg_l3e_0p9: ldo3 {
++			regulator-name = "vreg_l3e_0p9";
++			regulator-min-microvolt = <880000>;
++			regulator-max-microvolt = <920000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++	};
++
++	regulators-4 {
++		compatible = "qcom,pm8550vs-rpmh-regulators";
++
++		vdd-l1-supply = <&vreg_s3c_0p9>;
++		vdd-l3-supply = <&vreg_s3c_0p9>;
++
++		qcom,pmic-id = "g";
++
++		vreg_l1g_0p91: ldo1 {
++			regulator-name = "vreg_l1g_0p91";
++			regulator-min-microvolt = <912000>;
++			regulator-max-microvolt = <920000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l3g_0p91: ldo3 {
++			regulator-name = "vreg_l3g_0p91";
++			regulator-min-microvolt = <880000>;
++			regulator-max-microvolt = <912000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++	};
++
++	regulators-5 {
++		compatible = "qcom,pm8550ve-rpmh-regulators";
++
++		vdd-l1-supply = <&vreg_s3c_0p9>;
++		vdd-l2-supply = <&vreg_s3c_0p9>;
++		vdd-l3-supply = <&vreg_s1c_1p2>;
++		vdd-s4-supply = <&vph_pwr>;
++
++		qcom,pmic-id = "i";
++
++		vreg_s4i_0p85: smps4 {
++			regulator-name = "vreg_s4i_0p85";
++			regulator-min-microvolt = <852000>;
++			regulator-max-microvolt = <1004000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l1i_0p88: ldo1 {
++			regulator-name = "vreg_l1i_0p88";
++			regulator-min-microvolt = <880000>;
++			regulator-max-microvolt = <912000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l2i_0p88: ldo2 {
++			regulator-name = "vreg_l2i_0p88";
++			regulator-min-microvolt = <880000>;
++			regulator-max-microvolt = <912000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l3i_1p2: ldo3 {
++			regulator-name = "vreg_l3i_0p91";
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1200000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++	};
++};
++
++&gpi_dma1 {
++	status = "okay";
++};
++
++&gpi_dma2 {
++	status = "okay";
++};
++
++&i2c7 {
++	status = "okay";
++	clock-frequency = <1000000>;
++
++	haptics-right@5a {
++		compatible = "lenovo,tb321fu-aw86937", "awinic,aw86937";
++		reg = <0x5a>;
++		label = "aw86937-haptics-right";
++	};
++
++	haptics-left@5b {
++		compatible = "lenovo,tb321fu-aw86937", "awinic,aw86937";
++		reg = <0x5b>;
++		label = "aw86937-haptics-left";
++	};
++};
++
++&i2c8 {
++	status = "okay";
++
++	left_spkr_aw: aw882xx_smartpa@34 {
++		compatible = "awinic,aw882xx_smartpa";
++		reg = <0x34>;
++		#sound-dai-cells = <0>;
++		aw-cali-mode = "none";
++		aw-re-max = <0x7530>;
++		aw-re-min = <0x0fa0>;
++		rename-flag = <1>;
++		sound-channel = <0>;
++		sync-load = <1>;
++		one_rst_flag = <1>;
++		reset-gpio = <&tlmm 120 GPIO_ACTIVE_HIGH>;
++	};
++
++	right_spkr_aw: aw882xx_smartpa@37 {
++		compatible = "awinic,aw882xx_smartpa";
++		reg = <0x37>;
++		#sound-dai-cells = <0>;
++		aw-cali-mode = "none";
++		aw-re-max = <0x7530>;
++		aw-re-min = <0x0fa0>;
++		rename-flag = <1>;
++		sound-channel = <1>;
++		sync-load = <1>;
++		one_rst_flag = <2>;
++		reset-gpio = <&tlmm 128 GPIO_ACTIVE_HIGH>;
++	};
++};
++
++&i2c6 {
++	status = "okay";
++
++	eusb2_repeater: redriver@4f {
++		compatible = "nxp,ptn3222";
++		reg = <0x4f>;
++
++		vdd1v8-supply = <&vreg_l15b_1p8>;
++		vdd3v3-supply = <&vreg_l5b_3p1>;
++
++		reset-gpios = <&pm8550vs_c_gpios 4 GPIO_ACTIVE_LOW>;
++		qcom,param-override-seq-c1 = /bits/ 8 <0x40 0x06 0x22 0x07 0x65 0x08 0x03 0x0a>;
++
++		#phy-cells = <0>;
++	};
++
++		fsa4480: typec-mux@43 {
++			compatible = "fcs,fsa4480";
++			reg = <0x43>;
++
++		vcc-supply = <&vreg_l15b_1p8>;
++
++		mode-switch;
++		orientation-switch;
++
++		port {
++			fsa4480_sbu_mux: endpoint {
++				remote-endpoint = <&pmic_glink_sbu>;
++				};
++			};
++		};
++
++		fsa4480_sub: typec-mux@42 {
++			compatible = "fcs,fsa4480";
++			reg = <0x42>;
++
++			vcc-supply = <&vreg_l15b_1p8>;
++
++			mode-switch;
++			orientation-switch;
++
++			port {
++				fsa4480_sub_sbu_mux: endpoint {
++					remote-endpoint = <&pmic_glink_sbu1>;
++				};
++			};
++		};
++
++		typec-retimer@30 {
++			compatible = "parade,ps5169", "hq_redriver,ps5169";
++		reg = <0x30>;
++
++		retimer-switch;
++		orientation-switch;
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++					#address-cells = <1>;
++					#size-cells = <0>;
++
++					redriver_ss_out: endpoint@0 {
++						reg = <0>;
++						remote-endpoint = <&pmic_glink_ss_in>;
++					};
++
++					redriver_ss1_out: endpoint@1 {
++						reg = <1>;
++						remote-endpoint = <&pmic_glink_ss1_in>;
++					};
++				};
++
++			port@1 {
++				reg = <1>;
++
++				redriver_ss_in: endpoint {
++					data-lanes = <3 2 1 0>;
++					remote-endpoint = <&usb_dp_qmpphy_out>;
++				};
++			};
++		};
++	};
++};
++
++&i2c10 {
++	status = "okay";
++
++		ktz8866_bl: backlight@11 {
++			compatible = "lenovo,ktz8866", "kinetic,ktz8866";
++			reg = <0x11>;
++
++		pinctrl-0 = <&backlight_hwen_active>;
++		pinctrl-1 = <&backlight_hwen_suspend>;
++		pinctrl-names = "default", "sleep";
++		enable-gpios = <&tlmm 87 GPIO_ACTIVE_HIGH>;
++
++		current-num-sinks = <4>;
++		max-brightness = <2047>;
++			default-brightness-level = <1027>;
++		};
++
++	};
++
++&iris {
++	status = "okay";
++};
++
++&gpu {
++	status = "okay";
++};
++
++&gpu_zap_shader {
++	firmware-name = "qcom/sm8650/lenovo/tb321fu/gen70900_zap.mbn";
++};
++
++&lpass_tlmm {
++	lpi_tdm1_active: lpi-tdm1-active-state {
++		clk-pins {
++			pins = "gpio6";
++			function = "i2s1_clk";
++			drive-strength = <8>;
++			bias-disable;
++			output-high;
++		};
++
++		ws-pins {
++			pins = "gpio7";
++			function = "i2s1_ws";
++			drive-strength = <8>;
++			bias-disable;
++			output-high;
++		};
++
++		data-pins {
++			pins = "gpio8", "gpio9";
++			function = "i2s1_data";
++			drive-strength = <8>;
++			bias-disable;
++			output-high;
++		};
++	};
++
++	lpi_tdm1_sleep: lpi-tdm1-sleep-state {
++		clk-pins {
++			pins = "gpio6";
++			function = "i2s1_clk";
++			drive-strength = <2>;
++			bias-pull-down;
++			input-enable;
++		};
++
++		ws-pins {
++			pins = "gpio7";
++			function = "i2s1_ws";
++			drive-strength = <2>;
++			bias-pull-down;
++			input-enable;
++		};
++
++		data-pins {
++			pins = "gpio8", "gpio9";
++			function = "i2s1_data";
++			drive-strength = <2>;
++			bias-pull-down;
++			input-enable;
++		};
++	};
++
++	spkr_1_sd_n_active: spkr-1-sd-n-active-state {
++		pins = "gpio21";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-low;
++	};
++};
++
++&mdss {
++	status = "okay";
++};
++
++&mdss_dsi0 {
++	vdda-supply = <&vreg_l3i_1p2>;
++	qcom,dual-dsi-mode;
++	qcom,sync-dual-dsi;
++	qcom,master-dsi;
++	status = "okay";
++
++	display_panel: panel@0 {
++		compatible = "lenovo,tb321fu-kirby-nt36523-csot-dsc-vid",
++			     "lenovo,kirby-nt36523-csot-dsc-vid",
++			     "lenovo,tb321fu-kirby-nt36523-csot-dsc",
++			     "lenovo,kirby-nt36523-csot-dsc";
++		reg = <0>;
++		panel-name = "kirby_nt36523_csot_dsc_vid";
++		vddio-supply = <&panel_iovdd>;
++		enp-supply = <&panel_enp>;
++		enn-supply = <&panel_enn>;
++		reset-gpios = <&tlmm 133 GPIO_ACTIVE_LOW>;
++		pinctrl-names = "default", "sleep";
++		pinctrl-0 = <&disp0_reset_n_active>, <&mdp_vsync_active>;
++		pinctrl-1 = <&disp0_reset_n_suspend>, <&mdp_vsync_suspend>;
++		backlight = <&ktz8866_bl>;
++		rotation = <90>;
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++
++				panel_in_0: endpoint {
++					remote-endpoint = <&mdss_dsi0_out>;
++				};
++			};
++
++			port@1 {
++				reg = <1>;
++
++				panel_in_1: endpoint {
++					remote-endpoint = <&mdss_dsi1_out>;
++				};
++			};
++		};
++	};
++};
++
++&mdss_dsi0_out {
++	data-lanes = <0 1 2>;
++	remote-endpoint = <&panel_in_0>;
++};
++
++&mdss_dsi0_phy {
++	vdds-supply = <&vreg_l1i_0p88>;
++	phy-type = <PHY_TYPE_CPHY>;
++	qcom,mdss-dsi-panel-phy-timings = [00 00 00 00 23 22 08 19 08 02 04 00 00 00];
++
++	status = "okay";
++};
++
++&mdss_dsi1 {
++	vdda-supply = <&vreg_l3i_1p2>;
++	qcom,dual-dsi-mode;
++	qcom,sync-dual-dsi;
++	/* DSI1 is slave, so use DSI0 clocks */
++	assigned-clock-parents = <&mdss_dsi0_phy DSI_BYTE_PLL_CLK>,
++				 <&mdss_dsi0_phy DSI_PIXEL_PLL_CLK>;
++
++	status = "okay";
++};
++
++&mdss_dsi1_out {
++	data-lanes = <0 1 2>;
++	remote-endpoint = <&panel_in_1>;
++};
++
++&mdss_dsi1_phy {
++	vdds-supply = <&vreg_l1i_0p88>;
++	phy-type = <PHY_TYPE_CPHY>;
++	qcom,mdss-dsi-panel-phy-timings = [00 00 00 00 23 22 08 19 08 02 04 00 00 00];
++
++	status = "okay";
++};
++
++&mdss_dp0 {
++	status = "okay";
++};
++
++&pcie0 {
++	wake-gpios = <&tlmm 96 GPIO_ACTIVE_HIGH>;
++	perst-gpios = <&tlmm 94 GPIO_ACTIVE_LOW>;
++
++	pinctrl-0 = <&pcie0_default_state>;
++	pinctrl-names = "default";
++
++	status = "okay";
++};
++
++&pcieport0 {
++	wifi@0 {
++		compatible = "pci17cb,1107";
++		reg = <0x10000 0x0 0x0 0x0 0x0>;
++
++		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
++		vddaon-supply = <&vreg_pmu_aon_0p59>;
++		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
++		vddwlmx-supply = <&vreg_pmu_wlmx_0p85>;
++		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
++		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
++		vddrfa1p8-supply = <&vreg_pmu_rfa_1p8>;
++		vddpcie0p9-supply = <&vreg_pmu_pcie_0p9>;
++		vddpcie1p8-supply = <&vreg_pmu_pcie_1p8>;
++	};
++};
++
++&pcie0_phy {
++	vdda-phy-supply = <&vreg_l1i_0p88>;
++	vdda-pll-supply = <&vreg_l3i_1p2>;
++
++	status = "okay";
++};
++
++&pon_pwrkey {
++	status = "okay";
++};
++
++&pon_resin {
++	linux,code = <KEY_VOLUMEDOWN>;
++
++	status = "okay";
++};
++
++&pm8550_flash {
++	status = "okay";
++
++	pm8550_flash_yellow: led-0 {
++		function = LED_FUNCTION_FLASH;
++		color = <LED_COLOR_ID_YELLOW>;
++		led-sources = <1>, <4>;
++		led-max-microamp = <500000>;
++		flash-max-microamp = <2000000>;
++		flash-max-timeout-us = <1280000>;
++		function-enumerator = <0>;
++	};
++
++	pm8550_flash_white: led-1 {
++		function = LED_FUNCTION_FLASH;
++		color = <LED_COLOR_ID_WHITE>;
++		led-sources = <2>, <3>;
++		led-max-microamp = <500000>;
++		flash-max-microamp = <2000000>;
++		flash-max-timeout-us = <1280000>;
++		function-enumerator = <1>;
++	};
++};
++
++&pm8550_gpios {
++	volume_up_n: volume-up-n-state {
++		pins = "gpio6";
++		function = "normal";
++		bias-pull-up;
++		input-enable;
++		power-source = <1>;
++	};
++};
++
++&pm8550b_eusb2_repeater {
++	vdd18-supply = <&vreg_l15b_1p8>;
++	vdd3-supply = <&vreg_l5b_3p1>;
++	qcom,tune-usb2-amplitude = /bits/ 8 <0x0d>;
++	qcom,tune-usb2-disc-thres = /bits/ 8 <0x06>;
++	qcom,tune-usb2-preem = /bits/ 8 <0x07>;
++	qcom,squelch-detector = <(-4000)>;
++};
++
++&pm8550vs_c {
++	status = "okay";
++};
++
++&pm8550vs_d {
++	status = "okay";
++};
++
++&pm8550vs_e {
++	status = "okay";
++};
++
++&pm8550vs_g {
++	status = "okay";
++};
++
++&qup_i2c3_data_clk {
++	/* Use internal I2C pull-up */
++	bias-pull-up = <2200>;
++};
++
++&qupv3_id_0 {
++	status = "okay";
++};
++
++&qupv3_id_1 {
++	status = "okay";
++};
++
++&remoteproc_adsp {
++	firmware-name = "qcom/sm8650/lenovo/tb321fu/adsp.mdt",
++			"qcom/sm8650/lenovo/tb321fu/adsp_dtb.mdt";
++
++	status = "okay";
++};
++
++&remoteproc_cdsp {
++	firmware-name = "qcom/sm8650/lenovo/tb321fu/cdsp.mdt",
++			"qcom/sm8650/lenovo/tb321fu/cdsp_dtb.mdt";
++
++	status = "okay";
++};
++
++&reserved_memory {
++	lost_reg_mem: lost-reg-mem {
++		reg = <0 0x9b09c000 0 0x4000>;
++		no-map;
++	};
++
++	hwfence_shbuf: hwfence-shbuf@d4e23000 {
++		reg = <0 0xd4e23000 0 0x2dd000>;
++		no-map;
++	};
++
++	splash_region: splash-region {
++		label = "cont_splash_region";
++		reg = <0 0xd5100000 0 0x2b00000>;
++		no-map;
++	};
++};
++
++&sleep_clk {
++	clock-frequency = <32764>;
++};
++
++&spi4 {
++	status = "okay";
++
++	touchscreen: touchscreen@0 {
++		compatible = "lenovo,tb321fu-nt36523n-spi",
++			     "novatek,nt36523n-spi",
++			     "novatek,NVT-ts-spi";
++		reg = <0>;
++
++		reset-gpios = <&tlmm 161 GPIO_ACTIVE_HIGH>;
++		irq-gpio = <&tlmm 162 GPIO_ACTIVE_LOW>;
++		novatek,reset-gpio = <&tlmm 161 GPIO_ACTIVE_HIGH>;
++		novatek,irq-gpio = <&tlmm 162 GPIO_ACTIVE_LOW>;
++
++		vdd-supply = <&vreg_l14b_3p2>;
++		vio-supply = <&vreg_l12b_1p8>;
++
++		spi-max-frequency = <9600000>;
++		novatek,swrst-n8-addr = <0x03f0fe>;
++		novatek,spi-rd-fast-addr = <0x03f310>;
++		novatek,pen-support;
++
++		touchscreen-size-x = <1600>;
++		touchscreen-size-y = <2560>;
++
++		firmware-name = "qcom/sm8650/lenovo/tb321fu/novatek_ts_csot_fw.bin";
++		panel = <&display_panel>;
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&ts_reset>, <&ts_irq>;
++	};
++};
++
++&swr0 {
++	status = "okay";
++
++	/* WSA8845, Speaker Left */
++	left_spkr: speaker@0,0 {
++		compatible = "sdw20217020400";
++		reg = <0 0>;
++		pinctrl-0 = <&spkr_1_sd_n_active>;
++		pinctrl-names = "default";
++		powerdown-gpios = <&lpass_tlmm 21 GPIO_ACTIVE_LOW>;
++		#sound-dai-cells = <0>;
++		sound-name-prefix = "SpkrLeft";
++		vdd-1p8-supply = <&vreg_l15b_1p8>;
++		vdd-io-supply = <&vreg_l3c_1p2>;
++
++		/*
++		 * WSA8845 Port 1 (DAC)     <=> SWR0 Port 1 (SPKR_L)
++		 * WSA8845 Port 2 (COMP)    <=> SWR0 Port 2 (SPKR_L_COMP)
++		 * WSA8845 Port 3 (BOOST)   <=> SWR0 Port 3 (SPKR_L_BOOST)
++		 * WSA8845 Port 4 (PBR)     <=> SWR0 Port 7 (PBR)
++		 * WSA8845 Port 5 (VISENSE) <=> SWR0 Port 10 (SPKR_L_VI)
++		 * WSA8845 Port 6 (CPS)     <=> SWR0 Port 13 (CPS)
++		 */
++		qcom,port-mapping = <1 2 3 7 10 13>;
++	};
++
++	/* WSA8845, Speaker Right */
++	right_spkr: speaker@0,1 {
++		compatible = "sdw20217020400";
++		reg = <0 1>;
++		pinctrl-0 = <&spkr_2_sd_n_active>;
++		pinctrl-names = "default";
++		powerdown-gpios = <&tlmm 77 GPIO_ACTIVE_LOW>;
++		#sound-dai-cells = <0>;
++		sound-name-prefix = "SpkrRight";
++		vdd-1p8-supply = <&vreg_l15b_1p8>;
++		vdd-io-supply = <&vreg_l3c_1p2>;
++
++		/*
++		 * WSA8845 Port 1 (DAC)     <=> SWR0 Port 4 (SPKR_R)
++		 * WSA8845 Port 2 (COMP)    <=> SWR0 Port 5 (SPKR_R_COMP)
++		 * WSA8845 Port 3 (BOOST)   <=> SWR0 Port 6 (SPKR_R_BOOST)
++		 * WSA8845 Port 4 (PBR)     <=> SWR0 Port 7 (PBR)
++		 * WSA8845 Port 5 (VISENSE) <=> SWR0 Port 11 (SPKR_R_VI)
++		 * WSA8845 Port 6 (CPS)     <=> SWR0 Port 13 (CPS)
++		 */
++		qcom,port-mapping = <4 5 6 7 11 13>;
++	};
++};
++
++&swr1 {
++	status = "okay";
++
++	/* WCD9395 RX */
++	wcd_rx: codec@0,4 {
++		compatible = "sdw20217010e00";
++		reg = <0 4>;
++
++		/*
++		 * WCD9395 RX Port 1 (HPH_L/R)      <=> SWR1 Port 1 (HPH_L/R)
++		 * WCD9395 RX Port 2 (CLSH)         <=> SWR1 Port 2 (CLSH)
++		 * WCD9395 RX Port 3 (COMP_L/R)     <=> SWR1 Port 3 (COMP_L/R)
++		 * WCD9395 RX Port 4 (LO)           <=> SWR1 Port 4 (LO)
++		 * WCD9395 RX Port 5 (DSD_L/R)      <=> SWR1 Port 5 (DSD_L/R)
++		 * WCD9395 RX Port 6 (HIFI_PCM_L/R) <=> SWR1 Port 9 (HIFI_PCM_L/R)
++		 */
++		qcom,rx-port-mapping = <1 2 3 4 5 9>;
++	};
++};
++
++&swr2 {
++	status = "okay";
++
++	/* WCD9395 TX */
++	wcd_tx: codec@0,3 {
++		compatible = "sdw20217010e00";
++		reg = <0 3>;
++
++		/*
++		 * WCD9395 TX Port 1 (ADC1,2,3,4)         <=> SWR2 Port 2 (TX SWR_INPUT 0,1,2,3)
++		 * WCD9395 TX Port 2 (ADC3,4 & DMIC0,1)   <=> SWR2 Port 2 (TX SWR_INPUT 0,1,2,3)
++		 * WCD9395 TX Port 3 (DMIC0,1,2,3 & MBHC) <=> SWR2 Port 3 (TX SWR_INPUT 4,5,6,7)
++		 * WCD9395 TX Port 4 (DMIC4,5,6,7)        <=> SWR2 Port 4 (TX SWR_INPUT 8,9,10,11)
++		 */
++		qcom,tx-port-mapping = <2 2 3 4>;
++	};
++};
++
++&tlmm {
++	/* Reserved I/Os for NFC */
++	gpio-reserved-ranges = <40 4>, <74 1>;
++
++	bt_default: bt-default-state {
++		bt-en-pins {
++			pins = "gpio17";
++			function = "gpio";
++			drive-strength = <16>;
++			bias-disable;
++		};
++
++		sw-ctrl-pins {
++			pins = "gpio18";
++			function = "gpio";
++			bias-pull-down;
++		};
++	};
++
++	disp0_reset_n_active: disp0-reset-n-active-state {
++		pins = "gpio133";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	disp0_reset_n_suspend: disp0-reset-n-suspend-state {
++		pins = "gpio133";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++
++	mdp_vsync_active: mdp-vsync-active-state {
++		pins = "gpio86";
++		function = "mdp_vsync";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++
++	mdp_vsync_suspend: mdp-vsync-suspend-state {
++		pins = "gpio86";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++
++	backlight_hwen_active: backlight-hwen-active-state {
++		pins = "gpio87";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-disable;
++		output-high;
++	};
++
++	backlight_hwen_suspend: backlight-hwen-suspend-state {
++		pins = "gpio87";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		output-low;
++	};
++
++	cam0_reset_default: cam0-reset-default-state {
++		pins = "gpio11";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam1_reset_default: cam1-reset-default-state {
++		pins = "gpio109";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam2_reset_default: cam2-reset-default-state {
++		pins = "gpio15";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	camera_pmic_en_default: camera-pmic-en-default-state {
++		pins = "gpio126";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++		output-high;
++	};
++
++	spkr_2_sd_n_active: spkr-2-sd-n-active-state {
++		pins = "gpio77";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-low;
++	};
++
++	tdm1_clk_active: tdm1-clk-active-state {
++		pins = "gpio121";
++		function = "i2s1_sck";
++		drive-strength = <8>;
++		bias-disable;
++		output-high;
++	};
++
++	tdm1_clk_sleep: tdm1-clk-sleep-state {
++		pins = "gpio121";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		input-enable;
++	};
++
++	tdm1_ws_active: tdm1-ws-active-state {
++		pins = "gpio123";
++		function = "i2s1_ws";
++		drive-strength = <8>;
++		bias-disable;
++		output-high;
++	};
++
++	tdm1_ws_sleep: tdm1-ws-sleep-state {
++		pins = "gpio123";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		input-enable;
++	};
++
++	tdm1_din_active: tdm1-din-active-state {
++		pins = "gpio122";
++		function = "i2s1_data0";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	tdm1_din_sleep: tdm1-din-sleep-state {
++		pins = "gpio122";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		input-enable;
++	};
++
++	tdm1_dout_active: tdm1-dout-active-state {
++		pins = "gpio124";
++		function = "i2s1_data1";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	tdm1_dout_sleep: tdm1-dout-sleep-state {
++		pins = "gpio124";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		input-enable;
++	};
++
++	ts_irq: ts-irq-state {
++		pins = "gpio162";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-pull-up;
++		output-disable;
++	};
++
++	ts_reset: ts-reset-state {
++		pins = "gpio161";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-pull-up;
++	};
++
++	wcd_default: wcd-reset-n-active-state {
++		pins = "gpio107";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-low;
++	};
++
++	wlan_en: wlan-en-state {
++		pins = "gpio16";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-pull-down;
++	};
++
++	wlan_sw_ctrl_default: wlan-sw-ctrl-default-state {
++		pins = "gpio18", "gpio19";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++		output-high;
++	};
++};
++
++&uart14 {
++	status = "okay";
++
++	bluetooth {
++		compatible = "qcom,wcn7850-bt";
++		firmware-name = "hmtnv20_Kirby_prc.bin", "hmtbtfw20.tlv";
++		local-bd-address = [33 3f 12 7f 03 00];
++
++		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
++		vddaon-supply = <&vreg_pmu_aon_0p59>;
++		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
++		vddwlmx-supply = <&vreg_pmu_wlmx_0p85>;
++		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
++		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
++		vddrfa1p8-supply = <&vreg_pmu_rfa_1p8>;
++
++		max-speed = <3200000>;
++	};
++};
++
++&q6apmbedai {
++	clocks = <&q6prmcc LPASS_CLK_ID_SEC_TDM_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++		 <&q6prmcc LPASS_CLK_ID_SEC_TDM_EBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++		 <&q6prmcc LPASS_CLK_ID_SEC_MI2S_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++		 <&q6prmcc LPASS_CLK_ID_SEC_MI2S_EBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++		 <&q6prmcc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++		 <&q6prmcc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
++	clock-names = "sec-tdm-ibit",
++		      "sec-tdm-ebit",
++		      "sec-mi2s-ibit",
++		      "sec-mi2s-ebit",
++		      "lpass-macro",
++		      "lpass-dcodec";
++};
++
++&uart15 {
++	status = "okay";
++};
++
++&ufs_mem_hc {
++	reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>;
++
++	vcc-supply = <&vreg_l17b_2p5>;
++	vcc-max-microamp = <1300000>;
++	vccq-supply = <&vreg_l1c_1p2>;
++	vccq-max-microamp = <1200000>;
++
++	status = "okay";
++};
++
++&ufs_mem_phy {
++	vdda-phy-supply = <&vreg_l1d_0p88>;
++	vdda-pll-supply = <&vreg_l3i_1p2>;
++
++	status = "okay";
++};
++
++/*
++ * DPAUX -> WCD9395 -> USB_SBU -> USB-C
++ * eUSB2 DP/DM -> PM85550HS -> eUSB2 DP/DM -> WCD9395 -> USB-C
++ * USB SS -> NB7VPQ904MMUTWG -> USB-C
++ */
++
++&usb_1 {
++	dr_mode = "otg";
++	usb-role-switch;
++	role-switch-default-mode = "host";
++	qcom,select-utmi-as-pipe-clk;
++	qcom,host-ss-powerup-quirk;
++	qcom,host-usb2-phy-reinit-quirk;
++
++	status = "okay";
++};
++
++&usb_1_dwc3_hs {
++	remote-endpoint = <&pmic_glink_hs_in>;
++};
++
++&usb_1_hsphy {
++	vdd-supply = <&vreg_l1i_0p88>;
++	vdda12-supply = <&vreg_l3i_1p2>;
++
++	phys = <&eusb2_repeater>;
++
++	status = "okay";
++};
++
++&usb_dp_qmpphy {
++	vdda-phy-supply = <&vreg_l3i_1p2>;
++	vdda-pll-supply = <&vreg_l3g_0p91>;
++
++	status = "okay";
++};
++
++&usb_dp_qmpphy_out {
++	remote-endpoint = <&redriver_ss_in>;
++};
++
++&xo_board {
++	clock-frequency = <76800000>;
++};
++
++/* Camera sensor0 path: GC13A0 rear main on CCI0 and CSIPHY3. */
++&camss {
++	vdd-csiphy01-0p9-supply = <&vreg_l2i_0p88>;
++	vdd-csiphy01-1p2-supply = <&vreg_l3i_1p2>;
++	vdd-csiphy24-0p9-supply = <&vreg_l2i_0p88>;
++	vdd-csiphy24-1p2-supply = <&vreg_l3i_1p2>;
++	vdd-csiphy35-0p9-supply = <&vreg_l2i_0p88>;
++	vdd-csiphy35-1p2-supply = <&vreg_l3i_1p2>;
++	status = "okay";
++
++	ports {
++		port@1 {
++			reg = <1>;
++
++			csiphy1_ep: endpoint {
++				data-lanes = <0>;
++				remote-endpoint = <&sc202cs_ep>;
++			};
++		};
++
++		port@3 {
++			reg = <3>;
++
++			csiphy3_ep: endpoint {
++				data-lanes = <0 1 2 3>;
++				remote-endpoint = <&gc13a0_ep>;
++			};
++		};
++
++		port@5 {
++			reg = <5>;
++
++			csiphy5_ep: endpoint {
++				data-lanes = <0 1 2 3>;
++				remote-endpoint = <&sc820cs_ep>;
++			};
++		};
++	};
++};
++
++&cci0 {
++	assigned-clocks = <&camcc CAM_CC_CAMNOC_AXI_NRT_CLK>,
++			  <&camcc CAM_CC_CPAS_AHB_CLK>,
++			  <&camcc CAM_CC_CCI_0_CLK_SRC>;
++	assigned-clock-rates = <300000000>, <80000000>, <37500000>;
++
++	status = "okay";
++};
++
++&cci0_i2c0 {
++	camera@11 {
++		compatible = "galaxycore,gc13a0";
++		reg = <0x11>;
++
++		pinctrl-0 = <&cam0_default>, <&cam0_reset_default>;
++		pinctrl-names = "default";
++		reset-gpios = <&tlmm 11 GPIO_ACTIVE_LOW>;
++
++		clocks = <&camcc CAM_CC_MCLK0_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		avdd-supply = <&cam_ldo4_2p8>;
++		dovdd-supply = <&cam_ldo3_1p8>;
++		dvdd-supply = <&cam_ldo1_1p2>;
++		lens-focus = <&gc13a0_vcm>;
++		flash-leds = <&pm8550_flash_yellow &pm8550_flash_white>;
++
++		orientation = <1>;
++		rotation = <90>;
++
++		port {
++			gc13a0_ep: endpoint {
++				data-lanes = <0 1 2 3>;
++				link-frequencies = /bits/ 64 <560000000>;
++				remote-endpoint = <&csiphy3_ep>;
++			};
++		};
++	};
++
++	/*
++	 * Android actuator packet power sequence uses vendor camera LDO
++	 * seq_type 17, which maps to ET5907 LDO5 at 2.784 V. Using the
++	 * PMIC cam_vaf rail leaves GT9772B unpowered and causes I2C NACK.
++	 */
++	gc13a0_vcm: camera-lens@c {
++		compatible = "giantec,gt9772b";
++		reg = <0x0c>;
++		vin-supply = <&cam_ldo5_2p78>;
++		vdd-supply = <&cam_ldo5_2p78>;
++	};
++};
++
++&cci0_i2c1 {
++	camera@36 {
++		compatible = "smartsens,sc202cs";
++		reg = <0x36>;
++
++		pinctrl-0 = <&cam1_default>, <&cam2_reset_default>;
++		pinctrl-names = "default";
++		reset-gpios = <&tlmm 15 GPIO_ACTIVE_LOW>;
++
++		clocks = <&camcc CAM_CC_MCLK1_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		ldo7-supply = <&cam_ldo7_2p024>;
++		ldo6-supply = <&cam_ldo6_2p78>;
++
++		orientation = <1>;
++		rotation = <90>;
++
++		port {
++			sc202cs_ep: endpoint {
++				data-lanes = <0>;
++				link-frequencies = /bits/ 64 <560000000>;
++				remote-endpoint = <&csiphy1_ep>;
++			};
++		};
++	};
++};
++
++&cci1 {
++	assigned-clocks = <&camcc CAM_CC_CAMNOC_AXI_NRT_CLK>,
++			  <&camcc CAM_CC_CPAS_AHB_CLK>,
++			  <&camcc CAM_CC_CCI_1_CLK_SRC>;
++	assigned-clock-rates = <300000000>, <80000000>, <37500000>;
++	pinctrl-0 = <&cci1_0_default>;
++	pinctrl-1 = <&cci1_0_sleep>;
++
++	status = "okay";
++};
++
++&cci1_i2c0 {
++	clock-frequency = <100000>;
++
++	camera@36 {
++		compatible = "smartsens,sc820cs";
++		reg = <0x36>;
++
++		pinctrl-0 = <&cam3_default>, <&cam1_reset_default>;
++		pinctrl-names = "default";
++		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
++
++		clocks = <&camcc CAM_CC_MCLK3_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		ldo7-supply = <&cam_ldo7_2p024>;
++		ldo2-supply = <&cam_ldo2_1p31>;
++		ldo3-supply = <&cam_ldo3_1p8>;
++
++		orientation = <0>;
++		rotation = <270>;
++
++		port {
++			sc820cs_ep: endpoint {
++				data-lanes = <0 1 2 3>;
++				link-frequencies = /bits/ 64 <364800000>;
++				remote-endpoint = <&csiphy5_ep>;
++			};
++		};
++	};
++
++	camera_pmic: regulator@35 {
++		compatible = "vendor,et5907", "willsemi,wl2868c";
++		reg = <0x35>;
++
++		pinctrl-0 = <&camera_pmic_en_default>;
++		pinctrl-names = "default";
++		enable-gpios = <&tlmm 126 GPIO_ACTIVE_HIGH>;
++
++		vin1-supply = <&vreg_s6c_1p8>;
++		vin2-supply = <&vreg_bob1>;
++		vin3-supply = <&vreg_l10b_1p8>;
++
++		regulators {
++			cam_ldo1_1p2: ldo1 {
++				regulator-name = "cam_ldo1_1p2";
++				regulator-min-microvolt = <1200000>;
++				regulator-max-microvolt = <1200000>;
++			};
++
++			cam_ldo2_1p31: ldo2 {
++				regulator-name = "cam_ldo2_1p31";
++				regulator-min-microvolt = <1312000>;
++				regulator-max-microvolt = <1312000>;
++			};
++
++			cam_ldo3_1p8: ldo3 {
++				regulator-name = "cam_ldo3_1p8";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <2784000>;
++			};
++
++			cam_ldo4_2p8: ldo4 {
++				regulator-name = "cam_ldo4_2p8";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++
++
++			cam_ldo5_2p78: ldo5 {
++				regulator-name = "cam_ldo5_2p78";
++				regulator-min-microvolt = <2784000>;
++				regulator-max-microvolt = <2784000>;
++				regulator-enable-ramp-delay = <10000>;
++			};
++			cam_ldo6_2p78: ldo6 {
++				regulator-name = "cam_ldo6_2p78";
++				regulator-min-microvolt = <2784000>;
++				regulator-max-microvolt = <2784000>;
++			};
++
++			cam_ldo7_2p024: ldo7 {
++				regulator-name = "cam_ldo7_2p024";
++				regulator-min-microvolt = <2024000>;
++				regulator-max-microvolt = <2024000>;
++			};
++		};
++	};
++};
++/* Keep UART14 enabled for WCN7850 Bluetooth bring-up. */
+diff --git a/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts b/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts
+new file mode 100644
+index 000000000..57e6509b2
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts
+@@ -0,0 +1,3104 @@
++// SPDX-License-Identifier: BSD-3-Clause
++/*
++ * Device Tree for Lenovo Yoga Pad Pro 12.7 / Yoga Tab Plus (TB520FU, "Lapis")
++ * Based on Qualcomm SM8650 (Pineapple) and Lenovo TB321FU Mainline Linux port.
++ */
++
++/dts-v1/;
++
++#include <dt-bindings/leds/common.h>
++#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
++#include <dt-bindings/phy/phy.h>
++#include "sm8650.dtsi"
++#include "pm8550.dtsi"
++#include "pm8550b.dtsi"
++#define PMK8550VE_SID 8
++#include "pm8550ve.dtsi"
++#include "pm8550vs.dtsi"
++#include "pmk8550.dtsi"
++
++/delete-node/ &rmtfs_mem;
++/delete-node/ &hwfence_shbuf;
++/delete-node/ &remoteproc_mpss;
++/delete-node/ &qlink_logging_mem;
++/delete-node/ &mpss_dsm_mem;
++/delete-node/ &mpss_dsm_mem_2;
++/delete-node/ &mpss_mem;
++/delete-node/ &q6_mpss_dtb_mem;
++
++/ {
++	model = "Lenovo Yoga Pad Pro 12.7 (TB520FU)";
++	compatible = "lenovo,tb520fu", "qcom,sm8650";
++	chassis-type = "tablet";
++
++	aliases {
++		serial0 = &uart15;
++		serial1 = &uart14;
++		serial2 = &uart10;
++	};
++
++	chosen {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		stdout-path = "serial0:115200n8";
++
++		/*
++		 * Bootloader-initialized continuous splash framebuffer
++		 * (2944x1840 @ 120Hz/144Hz native-landscape video-mode panel).
++		 * Provides immediate display output via simpledrm before msm_drm takes over.
++		 */
++		framebuffer0: framebuffer@d5100000 {
++			compatible = "simple-framebuffer";
++			reg = <0x0 0xd5100000 0x0 0x02b00000>;
++			width = <2944>;
++			height = <1840>;
++			stride = <(2944 * 4)>;
++			format = "a8r8g8b8";
++			memory-region = <&splash_region>;
++		};
++	};
++
++	gpio-keys {
++		compatible = "gpio-keys";
++
++		pinctrl-0 = <&volume_up_n>;
++		pinctrl-names = "default";
++
++		key-volume-up {
++			label = "Volume Up";
++			linux,code = <KEY_VOLUMEUP>;
++			gpios = <&pm8550_gpios 6 GPIO_ACTIVE_LOW>;
++			debounce-interval = <15>;
++			linux,can-disable;
++			wakeup-source;
++		};
++	};
++
++	/*
++	 * GPIO 177 is the stylus dock hall sensor (low while the pen sits on
++	 * the charging spot), not a folio or stand sensor: reporting it as
++	 * SW_TABLET_MODE made libinput switch the keyboard and touchpad off
++	 * whenever the pen was docked. User space (tb520fu-pen-charge) reads
++	 * this switch to start wireless charging. GPIO 182 is a second hall
++	 * sensor that is not used yet.
++	 */
++	hall-keys {
++		compatible = "gpio-keys";
++
++		switch-hall0 {
++			label = "Stylus dock";
++			linux,input-type = <EV_SW>;
++			linux,code = <SW_PEN_INSERTED>;
++			gpios = <&tlmm 177 GPIO_ACTIVE_LOW>;
++			debounce-interval = <20>;
++			wakeup-source;
++		};
++	};
++
++	/*
++	 * Goodix GF3626 fingerprint sensor behind the top power button.
++	 * TEE mode: imaging, templating and matching all run in the QSEE
++	 * trusted application "goodixfp64" (Android keeps it on the modem
++	 * partition, /vendor/firmware_mnt/image/). The kernel owns only the
++	 * supply, reset line and finger interrupt; the SPI bus is owned by
++	 * the secure world. Android DT: fp-gpio-reset = TLMM 91,
++	 * fp-gpio-irq = TLMM 92, fp_vdd_vreg = pm_humu_l9 (L9B).
++	 */
++	fingerprint {
++		compatible = "goodix,gf3626";
++
++		interrupt-parent = <&tlmm>;
++		interrupts = <92 IRQ_TYPE_EDGE_RISING>;
++
++		reset-gpios = <&tlmm 91 GPIO_ACTIVE_LOW>;
++		vdd-supply = <&vreg_l9b_3p0>;
++
++		firmware-name = "goodixfp64";
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&fp_int_default>, <&fp_reset_default>;
++	};
++
++	/* TB520FU has a single USB-C 3.2 Gen 1 port (connector@0) */
++	pmic-glink {
++		compatible = "qcom,sm8650-pmic-glink",
++			     "qcom,sm8550-pmic-glink",
++			     "qcom,pmic-glink";
++		#address-cells = <1>;
++		#size-cells = <0>;
++		/*
++		 * TLMM 29 is the Type-C plug orientation (CC) line, as on the
++		 * SM8650 QRD/HDK: low = normal, high = flipped (checked on the
++		 * tablet 2026-11-12). It was copied from the two-port Yoga Tab Plus
++		 * as secondary-audio-detect, which only applies to a second port.
++		 * UCSI reports it through the orientation switches (ps5169, which
++		 * forwards it to the QMP PHY, and wcd939x-usbss).
++		 */
++		orientation-gpios = <&tlmm 29 GPIO_ACTIVE_HIGH>;
++
++		connector@0 {
++			compatible = "usb-c-connector";
++			reg = <0>;
++
++			power-role = "dual";
++			data-role = "dual";
++			self-powered;
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++
++					pmic_glink_hs_in: endpoint {
++						remote-endpoint = <&usb_1_dwc3_hs>;
++					};
++				};
++
++				port@1 {
++					reg = <1>;
++
++					pmic_glink_ss_in: endpoint {
++						remote-endpoint = <&redriver_ss_out>;
++					};
++				};
++
++				port@2 {
++					reg = <2>;
++
++					pmic_glink_sbu: endpoint {
++						remote-endpoint = <&wcd_usbss_sbu_mux>;
++					};
++				};
++			};
++		};
++	};
++
++	sound {
++		compatible = "qcom,sm8650-sndcard", "qcom,sm8450-sndcard";
++		model = "Lenovo-YogaPadPro-TB520FU";
++		pinctrl-names = "default", "sleep";
++		pinctrl-0 = <&tdm1_clk_active>, <&tdm1_ws_active>,
++			    <&tdm1_din_active>, <&tdm1_dout_active>;
++		pinctrl-1 = <&tdm1_clk_sleep>, <&tdm1_ws_sleep>,
++			    <&tdm1_din_sleep>, <&tdm1_dout_sleep>;
++		audio-routing = "IN1_HPHL", "HPHL_OUT",
++				"IN2_HPHR", "HPHR_OUT",
++				"AMIC1", "MIC BIAS1",
++				"AMIC2", "MIC BIAS2",
++				"AMIC3", "MIC BIAS3",
++				"AMIC4", "MIC BIAS4",
++				"AMIC5", "MIC BIAS4",
++				"TX SWR_INPUT0", "ADC1_OUTPUT",
++				"TX SWR_INPUT1", "ADC2_OUTPUT",
++				"TX SWR_INPUT2", "ADC3_OUTPUT",
++				"TX SWR_INPUT3", "ADC4_OUTPUT";
++
++		wcd-playback-dai-link {
++			link-name = "WCD Playback";
++
++			cpu {
++				sound-dai = <&q6apmbedai RX_CODEC_DMA_RX_0>;
++			};
++
++			codec {
++				sound-dai = <&wcd939x 0>, <&swr1 0>, <&lpass_rxmacro 0>;
++			};
++
++			platform {
++				sound-dai = <&q6apm>;
++			};
++		};
++
++		wcd-capture-dai-link {
++			link-name = "WCD Capture";
++
++			cpu {
++				sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
++			};
++
++			codec {
++				/*
++				 * swr2 has one output port, so its DAI 0 is
++				 * playback only. With DAI 0 here the master
++				 * never joined the capture stream and its
++				 * ports stayed unprogrammed (silent capture).
++				 * DAIs 1-4 are the input ports.
++				 */
++				sound-dai = <&wcd939x 1>, <&swr2 1>, <&lpass_txmacro 0>;
++			};
++
++			platform {
++				sound-dai = <&q6apm>;
++			};
++		};
++
++		/* 6x Awinic AW88461 (PID 0x2308) SmartPA speaker array (3 on I2C6 + 3 on I2C7) */
++		aw-spk-dai-link {
++			link-name = "AW88461 Playback";
++
++			cpu {
++				sound-dai = <&q6apmbedai SECONDARY_TDM_RX_0>;
++			};
++
++			codec {
++				sound-dai = <&spkr_aw_0>, <&spkr_aw_1>,
++					    <&spkr_aw_2>, <&spkr_aw_3>,
++					    <&spkr_aw_4>, <&spkr_aw_5>;
++			};
++
++			platform {
++				sound-dai = <&q6apm>;
++			};
++		};
++	};
++
++	aw_rst_i2c6: regulator-aw-rst-i2c6 {
++		compatible = "regulator-fixed";
++		regulator-name = "aw_rst_i2c6";
++		gpio = <&tlmm 128 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <3000>;
++	};
++
++	aw_rst_i2c7: regulator-aw-rst-i2c7 {
++		compatible = "regulator-fixed";
++		regulator-name = "aw_rst_i2c7";
++		gpio = <&tlmm 28 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <3000>;
++	};
++
++	vph_pwr: vph-pwr-regulator {
++		compatible = "regulator-fixed";
++
++		regulator-name = "vph_pwr";
++		regulator-min-microvolt = <3700000>;
++		regulator-max-microvolt = <3700000>;
++
++		regulator-always-on;
++		regulator-boot-on;
++	};
++
++	panel_enp: regulator-panel-enp {
++		compatible = "regulator-fixed";
++		regulator-name = "panel_enp";
++		regulator-boot-on;
++		gpio = <&tlmm 72 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
++
++	panel_enn: regulator-panel-enn {
++		compatible = "regulator-fixed";
++		regulator-name = "panel_enn";
++		regulator-boot-on;
++		gpio = <&tlmm 73 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
++
++	wcd939x: audio-codec {
++		compatible = "qcom,wcd9395-codec", "qcom,wcd9390-codec";
++
++		pinctrl-0 = <&wcd_default>;
++		pinctrl-names = "default";
++
++		qcom,micbias1-microvolt = <1800000>;
++		qcom,micbias2-microvolt = <1800000>;
++		qcom,micbias3-microvolt = <1800000>;
++		qcom,micbias4-microvolt = <1800000>;
++		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
++		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
++		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
++		qcom,rx-device = <&wcd_rx>;
++		qcom,tx-device = <&wcd_tx>;
++
++		reset-gpios = <&tlmm 107 GPIO_ACTIVE_LOW>;
++
++		vdd-buck-supply = <&vreg_l15b_1p8>;
++		vdd-rxtx-supply = <&vreg_l15b_1p8>;
++		vdd-io-supply = <&vreg_l15b_1p8>;
++		vdd-mic-bias-supply = <&vreg_bob1>;
++
++		#sound-dai-cells = <1>;
++
++		mode-switch;
++		orientation-switch;
++
++		port {
++			wcd_codec_headset_in: endpoint {
++				remote-endpoint = <&wcd_usbss_headset_out>;
++			};
++		};
++	};
++
++	wcn7850-pmu {
++		compatible = "qcom,wcn7850-pmu";
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&wlan_en>, <&bt_default>, <&wlan_sw_ctrl_default>;
++
++		wlan-enable-gpios = <&tlmm 16 GPIO_ACTIVE_HIGH>;
++		bt-enable-gpios = <&tlmm 17 GPIO_ACTIVE_HIGH>;
++
++		vdd-supply = <&vreg_s4i_0p85>;
++		vddio-supply = <&vreg_l15b_1p8>;
++		vddio1p2-supply = <&vreg_l3c_1p2>;
++		vddaon-supply = <&vreg_s2c_0p8>;
++		vdddig-supply = <&vreg_s3c_0p9>;
++		vddrfa1p2-supply = <&vreg_s1c_1p2>;
++		vddrfa1p8-supply = <&vreg_s6c_1p8>;
++
++		clocks = <&rpmhcc RPMH_RF_CLK1>;
++
++		regulators {
++			vreg_pmu_rfa_cmn: ldo0 {
++				regulator-name = "vreg_pmu_rfa_cmn";
++			};
++
++			vreg_pmu_aon_0p59: ldo1 {
++				regulator-name = "vreg_pmu_aon_0p59";
++			};
++
++			vreg_pmu_wlcx_0p8: ldo2 {
++				regulator-name = "vreg_pmu_wlcx_0p8";
++			};
++
++			vreg_pmu_wlmx_0p85: ldo3 {
++				regulator-name = "vreg_pmu_wlmx_0p85";
++			};
++
++			vreg_pmu_btcmx_0p85: ldo4 {
++				regulator-name = "vreg_pmu_btcmx_0p85";
++			};
++
++			vreg_pmu_rfa_0p8: ldo5 {
++				regulator-name = "vreg_pmu_rfa_0p8";
++			};
++
++			vreg_pmu_rfa_1p2: ldo6 {
++				regulator-name = "vreg_pmu_rfa_1p2";
++			};
++
++			vreg_pmu_rfa_1p8: ldo7 {
++				regulator-name = "vreg_pmu_rfa_1p8";
++			};
++
++			vreg_pmu_pcie_0p9: ldo8 {
++				regulator-name = "vreg_pmu_pcie_0p9";
++			};
++
++			vreg_pmu_pcie_1p8: ldo9 {
++				regulator-name = "vreg_pmu_pcie_1p8";
++			};
++		};
++	};
++
++	/*
++	 * Board thermistors on the PMIC ADC, same channels as the stock DT.
++	 * Stock Android throttles on quiet-therm only (vendor
++	 * thermal-engine_cpu_0.conf / thermal-engine_gpu_0.conf, the default
++	 * profile): five 2 degC steps from 40 degC cap the three big clusters,
++	 * the GPU follows from 46 degC. The fixed cooling states below are the
++	 * frequency caps from those files:
++	 *   cpu2-4: 2630400 2323200 1920000 1612800 1190400 kHz
++	 *   cpu5-6: 2630400 2323200 1920000 1612800 1190400 kHz
++	 *   cpu7:   2688000 2246400 1824000 1478400 1017600 kHz
++	 *   gpu:    720 629 500 MHz
++	 * The cpu7 states count the four boost OPPs (0022), so they only hold
++	 * with that patch applied.
++	 */
++	thermal-zones {
++		quiet-thermal {
++			polling-delay-passive = <1000>;
++			polling-delay = <5000>;
++			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX2_GPIO_100K_PU(1)>;
++
++			trips {
++				quiet_trip0: trip-point0 {
++					temperature = <40000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				quiet_trip1: trip-point1 {
++					temperature = <42000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				quiet_trip2: trip-point2 {
++					temperature = <44000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				quiet_trip3: trip-point3 {
++					temperature = <46000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				quiet_trip4: trip-point4 {
++					temperature = <48000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				quiet_trip5: trip-point5 {
++					temperature = <50000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&quiet_trip0>;
++					cooling-device = <&cpu2 8 8>,
++							 <&cpu3 8 8>,
++							 <&cpu4 8 8>,
++							 <&cpu5 5 5>,
++							 <&cpu6 5 5>,
++							 <&cpu7 10 10>;
++				};
++
++				map1 {
++					trip = <&quiet_trip1>;
++					cooling-device = <&cpu2 13 13>,
++							 <&cpu3 13 13>,
++							 <&cpu4 13 13>,
++							 <&cpu5 10 10>,
++							 <&cpu6 10 10>,
++							 <&cpu7 17 17>;
++				};
++
++				map2 {
++					trip = <&quiet_trip2>;
++					cooling-device = <&cpu2 18 18>,
++							 <&cpu3 18 18>,
++							 <&cpu4 18 18>,
++							 <&cpu5 15 15>,
++							 <&cpu6 15 15>,
++							 <&cpu7 22 22>;
++				};
++
++				map3 {
++					trip = <&quiet_trip3>;
++					cooling-device = <&cpu2 21 21>,
++							 <&cpu3 21 21>,
++							 <&cpu4 21 21>,
++							 <&cpu5 18 18>,
++							 <&cpu6 18 18>,
++							 <&cpu7 25 25>,
++							 <&gpu 3 3>;
++				};
++
++				map4 {
++					trip = <&quiet_trip4>;
++					cooling-device = <&cpu2 25 25>,
++							 <&cpu3 25 25>,
++							 <&cpu4 25 25>,
++							 <&cpu5 22 22>,
++							 <&cpu6 22 22>,
++							 <&cpu7 29 29>,
++							 <&gpu 5 5>;
++				};
++
++				map5 {
++					trip = <&quiet_trip5>;
++					cooling-device = <&gpu 7 7>;
++				};
++			};
++		};
++
++		skin-msm-thermal {
++			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX1_THM_100K_PU(0)>;
++
++			trips {
++				trip-point0 {
++					temperature = <125000>;
++					hysteresis = <1000>;
++					type = "passive";
++				};
++			};
++		};
++
++		msm-thermal {
++			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX1_THM_100K_PU(1)>;
++
++			trips {
++				trip-point0 {
++					temperature = <125000>;
++					hysteresis = <1000>;
++					type = "passive";
++				};
++			};
++		};
++
++		cam-flash-thermal {
++			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX2_THM_100K_PU(1)>;
++
++			trips {
++				trip-point0 {
++					temperature = <125000>;
++					hysteresis = <1000>;
++					type = "passive";
++				};
++			};
++		};
++
++		wlan-thermal {
++			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX3_THM_100K_PU(1)>;
++
++			trips {
++				trip-point0 {
++					temperature = <125000>;
++					hysteresis = <1000>;
++					type = "passive";
++				};
++			};
++		};
++
++		rear-tof-thermal {
++			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX5_THM_100K_PU(1)>;
++
++			trips {
++				trip-point0 {
++					temperature = <125000>;
++					hysteresis = <1000>;
++					type = "passive";
++				};
++			};
++		};
++
++		back-chg-thermal {
++			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX1_GPIO_100K_PU(1)>;
++
++			trips {
++				trip-point0 {
++					temperature = <125000>;
++					hysteresis = <1000>;
++					type = "passive";
++				};
++			};
++		};
++
++		fast-chg-thermal {
++			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX4_GPIO_100K_PU(1)>;
++
++			trips {
++				trip-point0 {
++					temperature = <125000>;
++					hysteresis = <1000>;
++					type = "passive";
++				};
++			};
++		};
++
++		batt1-thermal {
++			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX1_THM_100K_PU(7)>;
++
++			trips {
++				trip-point0 {
++					temperature = <125000>;
++					hysteresis = <1000>;
++					type = "passive";
++				};
++			};
++		};
++
++		usb1-conn-thermal {
++			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX4_THM_100K_PU(7)>;
++
++			trips {
++				trip-point0 {
++					temperature = <125000>;
++					hysteresis = <1000>;
++					type = "passive";
++				};
++			};
++		};
++
++		top-chg-thermal {
++			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX6_THM_100K_PU(7)>;
++
++			trips {
++				trip-point0 {
++					temperature = <125000>;
++					hysteresis = <1000>;
++					type = "passive";
++				};
++			};
++		};
++
++		ufs-thermal {
++			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX2_GPIO_100K_PU(7)>;
++
++			trips {
++				trip-point0 {
++					temperature = <125000>;
++					hysteresis = <1000>;
++					type = "passive";
++				};
++			};
++		};
++	};
++};
++
++&apps_rsc {
++	regulators-0 {
++		compatible = "qcom,pm8550-rpmh-regulators";
++
++		vdd-bob1-supply = <&vph_pwr>;
++		vdd-bob2-supply = <&vph_pwr>;
++		vdd-l1-l4-l10-supply = <&vreg_s6c_1p8>;
++		vdd-l2-l13-l14-supply = <&vreg_bob1>;
++		vdd-l3-supply = <&vreg_s1c_1p2>;
++		vdd-l5-l16-supply = <&vreg_bob1>;
++		vdd-l6-l7-supply = <&vreg_bob1>;
++		vdd-l8-l9-supply = <&vreg_bob1>;
++		vdd-l11-supply = <&vreg_s1c_1p2>;
++		vdd-l12-supply = <&vreg_s6c_1p8>;
++		vdd-l15-supply = <&vreg_s6c_1p8>;
++		vdd-l17-supply = <&vreg_bob2>;
++
++		qcom,pmic-id = "b";
++
++		vreg_bob1: bob1 {
++			regulator-name = "vreg_bob1";
++			regulator-min-microvolt = <3296000>;
++			regulator-max-microvolt = <3960000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_bob2: bob2 {
++			regulator-name = "vreg_bob2";
++			regulator-min-microvolt = <2720000>;
++			regulator-max-microvolt = <3008000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		/*
++		 * Android pm_humu_l1: regulator-always-on (1.8 V HPM), supplies ADSP
++		 * QSH /pmic/client/sensor_vddio (LSM6DSO IMU & TCS3408 ALS I/O).
++		 */
++		vreg_l1b_1p8: ldo1 {
++			regulator-name = "vreg_l1b_1p8";
++			regulator-always-on;
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l2b_3p0: ldo2 {
++			regulator-name = "vreg_l2b_3p0";
++			regulator-min-microvolt = <3008000>;
++			regulator-max-microvolt = <3008000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l5b_3p1: ldo5 {
++			regulator-name = "vreg_l5b_3p1";
++			regulator-min-microvolt = <3104000>;
++			regulator-max-microvolt = <3104000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l6b_1p8: ldo6 {
++			regulator-name = "vreg_l6b_1p8";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <3008000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l7b_1p8: ldo7 {
++			regulator-name = "vreg_l7b_1p8";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <3008000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l8b_1p8: ldo8 {
++			regulator-name = "vreg_l8b_1p8";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <3008000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		/*
++		 * Android pm_humu_l9: Goodix fingerprint sensor VDD. The
++		 * Android driver programs 3.0 V when it powers the sensor
++		 * (rail range 2.9-3.0 V). Android also feeds SDHC2 vdd from
++		 * it at 2.95 V; sdhc is not enabled in this device tree, so
++		 * the rail is fixed at the sensor voltage. Enabled on demand
++		 * by the sensor driver (open), not always-on.
++		 */
++		vreg_l9b_3p0: ldo9 {
++			regulator-name = "vreg_l9b_3p0";
++			regulator-min-microvolt = <3000000>;
++			regulator-max-microvolt = <3000000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l10b_1p8: ldo10 {
++			regulator-name = "vreg_l10b_1p8";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-boot-on;
++			regulator-always-on;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l11b_1p2: ldo11 {
++			regulator-name = "vreg_l11b_1p2";
++			/* Panel VDD (1.2 V) managed by display_panel; boot-on preserves splash. */
++			regulator-boot-on;
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1200000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l12b_1p8: ldo12 {
++			regulator-name = "vreg_l12b_1p8";
++			regulator-always-on;
++			/*
++			 * Panel VDDIO: Android programs 1.95 V (pm_humu_l12). The
++			 * LDO steps in 8 mV: an off-grid min == max fails
++			 * registration of the whole PMIC, and booting with 1.952 V
++			 * reset the board. Use the step below 1.95 V.
++			 */
++			regulator-min-microvolt = <1944000>;
++			regulator-max-microvolt = <1944000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l13b_3p0: ldo13 {
++			regulator-name = "vreg_l13b_3p0";
++			/* Panel VCI (3.0 V) managed by display_panel; boot-on preserves splash. */
++			regulator-boot-on;
++			regulator-min-microvolt = <3000000>;
++			regulator-max-microvolt = <3000000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		/*
++		 * Android pm_humu_l14: regulator-always-on (3.2 V HPM), supplies
++		 * Novatek touchscreen VDD and peripheral/sensor 3.2 V rail.
++		 */
++		vreg_l14b_3p2: ldo14 {
++			regulator-name = "vreg_l14b_3p2";
++			regulator-always-on;
++			regulator-min-microvolt = <3200000>;
++			regulator-max-microvolt = <3200000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l15b_1p8: ldo15 {
++			regulator-name = "vreg_l15b_1p8";
++			regulator-min-microvolt = <1800000>;
++			regulator-max-microvolt = <1800000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l16b_2p8: ldo16 {
++			regulator-name = "vreg_l16b_2p8";
++			regulator-min-microvolt = <2800000>;
++			regulator-max-microvolt = <2800000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l17b_2p5: ldo17 {
++			regulator-name = "vreg_l17b_2p5";
++			regulator-min-microvolt = <2504000>;
++			regulator-max-microvolt = <2504000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++	};
++
++	regulators-1 {
++		compatible = "qcom,pm8550vs-rpmh-regulators";
++
++		vdd-l1-supply = <&vreg_s1c_1p2>;
++		vdd-l2-supply = <&vreg_s1c_1p2>;
++		vdd-l3-supply = <&vreg_s1c_1p2>;
++		vdd-s1-supply = <&vph_pwr>;
++		vdd-s2-supply = <&vph_pwr>;
++		vdd-s3-supply = <&vph_pwr>;
++		vdd-s4-supply = <&vph_pwr>;
++		vdd-s5-supply = <&vph_pwr>;
++		vdd-s6-supply = <&vph_pwr>;
++
++		qcom,pmic-id = "c";
++
++		vreg_s1c_1p2: smps1 {
++			regulator-name = "vreg_s1c_1p2";
++			regulator-min-microvolt = <1256000>;
++			regulator-max-microvolt = <1348000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_s2c_0p8: smps2 {
++			regulator-name = "vreg_s2c_0p8";
++			regulator-min-microvolt = <852000>;
++			regulator-max-microvolt = <1036000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_s3c_0p9: smps3 {
++			regulator-name = "vreg_s3c_0p9";
++			regulator-min-microvolt = <976000>;
++			regulator-max-microvolt = <1064000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_s4c_1p2: smps4 {
++			regulator-name = "vreg_s4c_1p2";
++			regulator-min-microvolt = <1224000>;
++			regulator-max-microvolt = <1280000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_s5c_0p7: smps5 {
++			regulator-name = "vreg_s5c_0p7";
++			regulator-min-microvolt = <752000>;
++			regulator-max-microvolt = <900000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_s6c_1p8: smps6 {
++			regulator-name = "vreg_s6c_1p8";
++			regulator-min-microvolt = <1856000>;
++			regulator-max-microvolt = <2000000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l1c_1p2: ldo1 {
++			regulator-name = "vreg_l1c_1p2";
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1200000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l3c_1p2: ldo3 {
++			regulator-name = "vreg_l3c_1p2";
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1200000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++	};
++
++	regulators-2 {
++		compatible = "qcom,pm8550vs-rpmh-regulators";
++
++		vdd-l1-supply = <&vreg_s3c_0p9>;
++
++		qcom,pmic-id = "d";
++
++		vreg_l1d_0p88: ldo1 {
++			regulator-name = "vreg_l1d_0p88";
++			regulator-min-microvolt = <912000>;
++			regulator-max-microvolt = <920000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++	};
++
++	regulators-3 {
++		compatible = "qcom,pm8550vs-rpmh-regulators";
++
++		vdd-l3-supply = <&vreg_s3c_0p9>;
++
++		qcom,pmic-id = "e";
++
++		vreg_l3e_0p9: ldo3 {
++			regulator-name = "vreg_l3e_0p9";
++			regulator-min-microvolt = <880000>;
++			regulator-max-microvolt = <920000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++	};
++
++	regulators-4 {
++		compatible = "qcom,pm8550vs-rpmh-regulators";
++
++		vdd-l1-supply = <&vreg_s3c_0p9>;
++		vdd-l3-supply = <&vreg_s3c_0p9>;
++
++		qcom,pmic-id = "g";
++
++		vreg_l1g_0p91: ldo1 {
++			regulator-name = "vreg_l1g_0p91";
++			regulator-min-microvolt = <912000>;
++			regulator-max-microvolt = <920000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l3g_0p91: ldo3 {
++			regulator-name = "vreg_l3g_0p91";
++			regulator-min-microvolt = <880000>;
++			regulator-max-microvolt = <912000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++	};
++
++	regulators-5 {
++		compatible = "qcom,pm8550ve-rpmh-regulators";
++
++		vdd-l1-supply = <&vreg_s3c_0p9>;
++		vdd-l2-supply = <&vreg_s3c_0p9>;
++		vdd-l3-supply = <&vreg_s1c_1p2>;
++		vdd-s4-supply = <&vph_pwr>;
++
++		qcom,pmic-id = "i";
++
++		vreg_s4i_0p85: smps4 {
++			regulator-name = "vreg_s4i_0p85";
++			regulator-min-microvolt = <852000>;
++			regulator-max-microvolt = <1004000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l1i_0p88: ldo1 {
++			regulator-name = "vreg_l1i_0p88";
++			regulator-min-microvolt = <880000>;
++			regulator-max-microvolt = <912000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l2i_0p88: ldo2 {
++			regulator-name = "vreg_l2i_0p88";
++			regulator-min-microvolt = <880000>;
++			regulator-max-microvolt = <912000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++
++		vreg_l3i_1p2: ldo3 {
++			regulator-name = "vreg_l3i_1p2";
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <1200000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++			regulator-allow-set-load;
++			regulator-allowed-modes = <RPMH_REGULATOR_MODE_LPM
++						   RPMH_REGULATOR_MODE_HPM>;
++		};
++	};
++};
++
++/*
++ * Delegate CPU -> LLCC (gem_noc) and LLCC -> LPDDR5X (mc_virt) scaling to
++ * SM8650 hardware PMU bandwidth monitors (pmu@240b7400 cpu-bwmon and
++ * pmu@24091000 llcc-bwmon, matching Lenovo/Qualcomm production DT), keeping
++ * only direct EPSS L3 scaling on CPU OPP changes. Eliminates NO_HZ idle-core
++ * sticky frequencies pinning LPDDR5X at 4224 MHz (16.9 GB/s) at rest and
++ * during hardware video playback.
++ */
++&cpu0_opp_table {
++	opp-307200000 {
++		opp-peak-kBps = <(307200 * 32)>;
++	};
++	opp-364800000 {
++		opp-peak-kBps = <(307200 * 32)>;
++	};
++	opp-460800000 {
++		opp-peak-kBps = <(384000 * 32)>;
++	};
++	opp-556800000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-672000000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-787200000 {
++		opp-peak-kBps = <(729600 * 32)>;
++	};
++	opp-902400000 {
++		opp-peak-kBps = <(844800 * 32)>;
++	};
++	opp-1017600000 {
++		opp-peak-kBps = <(940800 * 32)>;
++	};
++	opp-1132800000 {
++		opp-peak-kBps = <(1036800 * 32)>;
++	};
++	opp-1248000000 {
++		opp-peak-kBps = <(1132800 * 32)>;
++	};
++	opp-1344000000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1440000000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1459200000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1536000000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-1574400000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-1651200000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-1689600000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-1747200000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-1804800000 {
++		opp-peak-kBps = <(1555200 * 32)>;
++	};
++	opp-1843200000 {
++		opp-peak-kBps = <(1555200 * 32)>;
++	};
++	opp-1920000000 {
++		opp-peak-kBps = <(1651200 * 32)>;
++	};
++	opp-1939200000 {
++		opp-peak-kBps = <(1651200 * 32)>;
++	};
++	opp-2035200000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-2150400000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-2265600000 {
++		opp-peak-kBps = <(2035200 * 32)>;
++	};
++};
++
++&cpu2_opp_table {
++	opp-460800000 {
++		opp-peak-kBps = <(307200 * 32)>;
++	};
++	opp-499200000 {
++		opp-peak-kBps = <(307200 * 32)>;
++	};
++	opp-576000000 {
++		opp-peak-kBps = <(307200 * 32)>;
++	};
++	opp-614400000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-691200000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-729600000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-806400000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-844800000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-902400000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-960000000 {
++		opp-peak-kBps = <(844800 * 32)>;
++	};
++	opp-1036800000 {
++		opp-peak-kBps = <(844800 * 32)>;
++	};
++	opp-1075200000 {
++		opp-peak-kBps = <(844800 * 32)>;
++	};
++	opp-1152000000 {
++		opp-peak-kBps = <(844800 * 32)>;
++	};
++	opp-1190400000 {
++		opp-peak-kBps = <(1036800 * 32)>;
++	};
++	opp-1267200000 {
++		opp-peak-kBps = <(1036800 * 32)>;
++	};
++	opp-1286400000 {
++		opp-peak-kBps = <(1036800 * 32)>;
++	};
++	opp-1382400000 {
++		opp-peak-kBps = <(1036800 * 32)>;
++	};
++	opp-1401600000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1497600000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1612800000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1708800000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1728000000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1824000000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1843200000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1920000000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-1958400000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2035200000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2073600000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2131200000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2188800000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2246400000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2304000000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2323200000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2380800000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2400000000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2438400000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2515200000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2572800000 {
++		opp-peak-kBps = <(1651200 * 32)>;
++	};
++	opp-2630400000 {
++		opp-peak-kBps = <(1651200 * 32)>;
++	};
++	opp-2707200000 {
++		opp-peak-kBps = <(1651200 * 32)>;
++	};
++	opp-2764800000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-2841600000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-2899200000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-2956800000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-3014400000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-3072000000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-3148800000 {
++		opp-peak-kBps = <(2035200 * 32)>;
++	};
++};
++
++&cpu5_opp_table {
++	opp-460800000 {
++		opp-peak-kBps = <(307200 * 32)>;
++	};
++	opp-499200000 {
++		opp-peak-kBps = <(307200 * 32)>;
++	};
++	opp-576000000 {
++		opp-peak-kBps = <(307200 * 32)>;
++	};
++	opp-614400000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-691200000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-729600000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-806400000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-844800000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-902400000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-960000000 {
++		opp-peak-kBps = <(844800 * 32)>;
++	};
++	opp-1036800000 {
++		opp-peak-kBps = <(844800 * 32)>;
++	};
++	opp-1075200000 {
++		opp-peak-kBps = <(844800 * 32)>;
++	};
++	opp-1152000000 {
++		opp-peak-kBps = <(844800 * 32)>;
++	};
++	opp-1190400000 {
++		opp-peak-kBps = <(1036800 * 32)>;
++	};
++	opp-1267200000 {
++		opp-peak-kBps = <(1036800 * 32)>;
++	};
++	opp-1286400000 {
++		opp-peak-kBps = <(1036800 * 32)>;
++	};
++	opp-1382400000 {
++		opp-peak-kBps = <(1036800 * 32)>;
++	};
++	opp-1401600000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1497600000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1612800000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1708800000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1728000000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1824000000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1843200000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1920000000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-1958400000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2035200000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2073600000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2131200000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2188800000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2246400000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2304000000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2323200000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2380800000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2400000000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2438400000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2515200000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2572800000 {
++		opp-peak-kBps = <(1651200 * 32)>;
++	};
++	opp-2630400000 {
++		opp-peak-kBps = <(1651200 * 32)>;
++	};
++	opp-2707200000 {
++		opp-peak-kBps = <(1651200 * 32)>;
++	};
++	opp-2764800000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-2841600000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-2899200000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-2956800000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-3014400000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-3072000000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-3148800000 {
++		opp-peak-kBps = <(2035200 * 32)>;
++	};
++};
++
++&cpu7_opp_table {
++	opp-480000000 {
++		opp-peak-kBps = <(307200 * 32)>;
++	};
++	opp-499200000 {
++		opp-peak-kBps = <(307200 * 32)>;
++	};
++	opp-576000000 {
++		opp-peak-kBps = <(307200 * 32)>;
++	};
++	opp-614400000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-672000000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-729600000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-787200000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-844800000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-902400000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-940800000 {
++		opp-peak-kBps = <(499200 * 32)>;
++	};
++	opp-1017600000 {
++		opp-peak-kBps = <(844800 * 32)>;
++	};
++	opp-1075200000 {
++		opp-peak-kBps = <(844800 * 32)>;
++	};
++	opp-1132800000 {
++		opp-peak-kBps = <(844800 * 32)>;
++	};
++	opp-1190400000 {
++		opp-peak-kBps = <(1036800 * 32)>;
++	};
++	opp-1248000000 {
++		opp-peak-kBps = <(1036800 * 32)>;
++	};
++	opp-1305600000 {
++		opp-peak-kBps = <(1036800 * 32)>;
++	};
++	opp-1363200000 {
++		opp-peak-kBps = <(1036800 * 32)>;
++	};
++	opp-1420800000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1478400000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1555200000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1593600000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1670400000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1708800000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1804800000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1824000000 {
++		opp-peak-kBps = <(1248000 * 32)>;
++	};
++	opp-1939200000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2035200000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2073600000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2112000000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2169600000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2208000000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2246400000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2304000000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2342400000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2380800000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2438400000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2457600000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2496000000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2553600000 {
++		opp-peak-kBps = <(1440000 * 32)>;
++	};
++	opp-2630400000 {
++		opp-peak-kBps = <(1651200 * 32)>;
++	};
++	opp-2688000000 {
++		opp-peak-kBps = <(1651200 * 32)>;
++	};
++	opp-2745600000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-2803200000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-2880000000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-2937600000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-2995200000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-3052800000 {
++		opp-peak-kBps = <(1843200 * 32)>;
++	};
++	opp-3187200000 {
++		opp-peak-kBps = <(2035200 * 32)>;
++	};
++	opp-3302400000 {
++		opp-peak-kBps = <(2035200 * 32)>;
++	};
++	opp-3110400000 {
++		opp-hz = /bits/ 64 <3110400000>;
++		opp-peak-kBps = <(2035200 * 32)>;
++	};
++	opp-3244800000 {
++		opp-hz = /bits/ 64 <3244800000>;
++		opp-peak-kBps = <(2035200 * 32)>;
++	};
++};
++
++/*
++ * Silicon-calibrated SM8650 (soc_id=577) 4-stage EAS Energy Model for TB520FU:
++ *   - cpu0-1 (2x Cortex-A520 in-order, cap=230, fits80%=18.0%):
++ *       1..10% util (<= 1.34 GHz, below 1.46 GHz DDR vote step) stays on A520 at ~40-60 mW;
++ *   - cpu5-6 (2x Cortex-A720 Gold+ higher-efficiency bin, cap=752, fits80%=58.7%):
++ *       11..58% interactive UI, compositor, and VA-API media pipelines route natively to Gold+;
++ *   - cpu2-4 (3x Cortex-A720 Gold, cap=801, fits80%=62.5%):
++ *       multi-thread overflow pool without prematurely waking Cortex-X4;
++ *   - cpu7 (1x Cortex-X4 Prime, cap=1024):
++ *       strictly higher cost than A720 up to 62.5% util; promoted via !fits_capacity on >= 63% sprints.
++ */
++&cpu0 {
++	capacity-dmips-mhz = <1024>;
++	dynamic-power-coefficient = <115>;
++	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
++			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
++};
++
++&cpu1 {
++	capacity-dmips-mhz = <1024>;
++	dynamic-power-coefficient = <115>;
++	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
++			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
++};
++
++&cpu2 {
++	capacity-dmips-mhz = <2560>;
++	dynamic-power-coefficient = <465>;
++	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
++			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
++};
++
++&cpu3 {
++	capacity-dmips-mhz = <2560>;
++	dynamic-power-coefficient = <465>;
++	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
++			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
++};
++
++&cpu4 {
++	capacity-dmips-mhz = <2560>;
++	dynamic-power-coefficient = <465>;
++	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
++			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
++};
++
++&cpu5 {
++	capacity-dmips-mhz = <2562>;
++	dynamic-power-coefficient = <435>;
++	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
++			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
++};
++
++&cpu6 {
++	capacity-dmips-mhz = <2562>;
++	dynamic-power-coefficient = <435>;
++	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
++			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
++};
++
++&cpu7 {
++	capacity-dmips-mhz = <3120>;
++	dynamic-power-coefficient = <1150>;
++	interconnects = <&epss_l3 MASTER_EPSS_L3_APPS
++			 &epss_l3 SLAVE_EPSS_L3_SHARED>;
++};
++
++/*
++ * No qcom-qce driver in this kernel. An enabled but never-bound crypto node
++ * keeps aggre2_noc and mc_virt from reaching sync_state, so their boot-time
++ * INT_MAX bandwidth votes stay forever: DDR runs at 4224 MHz even in suspend
++ * (measured 2026-11-12: 95% -> 55% in 9 h asleep).
++ */
++&crypto {
++	status = "disabled";
++};
++
++&gpi_dma1 {
++	status = "okay";
++};
++
++&gpi_dma2 {
++	status = "okay";
++};
++
++/*
++ * Mainline &i2c3 = i2c@a8c000 (QUP1 SE3, GPIO 44/45):
++ *   - Qualcomm WCD939x USBSS Type-C analog audio / SBU switch (@0e)
++ */
++&i2c3 {
++	status = "okay";
++	clock-frequency = <100000>;
++
++	wcd_usbss: typec-mux@e {
++		compatible = "qcom,wcd9395-usbss", "qcom,wcd9390-usbss";
++		reg = <0xe>;
++
++		vdd-supply = <&vreg_l15b_1p8>;
++
++		mode-switch;
++		orientation-switch;
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++
++				wcd_usbss_sbu_mux: endpoint {
++					remote-endpoint = <&pmic_glink_sbu>;
++				};
++			};
++
++			port@1 {
++				reg = <1>;
++
++				wcd_usbss_headset_out: endpoint {
++					remote-endpoint = <&wcd_codec_headset_in>;
++				};
++			};
++		};
++	};
++};
++
++/*
++ * Mainline &i2c6 = i2c@a98000 (Downstream i2c14):
++ *   - Primary KTZ8866 backlight (@11, HWEN GPIO 82)
++ *   - 3x Awinic AW88261 SmartPA (@34 ch0, @35 ch4, @36 ch2, reset GPIO 128)
++ *   - PS5169 USB-C SuperSpeed/DP retimer (@30)
++ *   - Camera PMIC WL2868C (@2f, enable GPIO 5)
++ */
++&i2c6 {
++	status = "okay";
++
++	ktz8866_bl0: backlight@11 {
++		compatible = "lenovo,ktz8866", "kinetic,ktz8866";
++		reg = <0x11>;
++
++		pinctrl-0 = <&backlight_hwen_active>;
++		pinctrl-1 = <&backlight_hwen_suspend>;
++		pinctrl-names = "default", "sleep";
++		enable-gpios = <&tlmm 82 GPIO_ACTIVE_HIGH>;
++
++		kinetic,enable-lcd-bias;
++		lenovo,companion-backlight = <&ktz8866_bl1>;
++		current-num-sinks = <6>;
++		max-brightness = <2047>;
++		default-brightness-level = <1027>;
++	};
++
++	camera_pmic: regulator@2f {
++		compatible = "willsemi,wl2868c";
++		reg = <0x2f>;
++
++		pinctrl-0 = <&camera_pmic_en_default>;
++		pinctrl-names = "default";
++		enable-gpios = <&tlmm 5 GPIO_ACTIVE_HIGH>;
++
++		vin1-supply = <&vreg_s6c_1p8>;
++		vin2-supply = <&vreg_bob1>;
++		vin3-supply = <&vreg_l10b_1p8>;
++
++		regulators {
++			cam_ldo1_1p2: ldo1 {
++				regulator-name = "cam_ldo1_1p2";
++				regulator-min-microvolt = <1216000>;
++				regulator-max-microvolt = <1216000>;
++			};
++
++			cam_ldo2_1p2: ldo2 {
++				regulator-name = "cam_ldo2_1p2";
++				regulator-min-microvolt = <1216000>;
++				regulator-max-microvolt = <1216000>;
++			};
++
++			cam_ldo3_2p8: ldo3 {
++				regulator-name = "cam_ldo3_2p8";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++
++			cam_ldo4_2p8: ldo4 {
++				regulator-name = "cam_ldo4_2p8";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++
++			cam_ldo5_2p8: ldo5 {
++				regulator-name = "cam_ldo5_2p8";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++				regulator-enable-ramp-delay = <10000>;
++			};
++
++			cam_ldo6_2p8: ldo6 {
++				regulator-name = "cam_ldo6_2p8";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++			};
++
++			cam_ldo7_1p856: ldo7 {
++				regulator-name = "cam_ldo7_1p856";
++				regulator-min-microvolt = <1856000>;
++				regulator-max-microvolt = <1856000>;
++			};
++		};
++	};
++
++	typec-retimer@30 {
++		compatible = "parade,ps5169", "hq_redriver,ps5169";
++		reg = <0x30>;
++
++		retimer-switch;
++		orientation-switch;
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++
++				redriver_ss_out: endpoint {
++					remote-endpoint = <&pmic_glink_ss_in>;
++				};
++			};
++
++			port@1 {
++				reg = <1>;
++
++				redriver_ss_in: endpoint {
++					data-lanes = <3 2 1 0>;
++					remote-endpoint = <&usb_dp_qmpphy_out>;
++				};
++			};
++		};
++	};
++
++	spkr_aw_0: audio-codec@34 {
++		compatible = "awinic,aw88461";
++		reg = <0x34>;
++		#sound-dai-cells = <0>;
++		awinic,audio-channel = <0>;
++		firmware-name = "aw882xx_acf.bin";
++		dvdd-supply = <&aw_rst_i2c6>;
++		sound-name-prefix = "AW0";
++	};
++
++	spkr_aw_4: audio-codec@35 {
++		compatible = "awinic,aw88461";
++		reg = <0x35>;
++		#sound-dai-cells = <0>;
++		awinic,audio-channel = <4>;
++		firmware-name = "aw882xx_acf.bin";
++		dvdd-supply = <&aw_rst_i2c6>;
++		sound-name-prefix = "AW4";
++	};
++
++	spkr_aw_2: audio-codec@36 {
++		compatible = "awinic,aw88461";
++		reg = <0x36>;
++		#sound-dai-cells = <0>;
++		awinic,audio-channel = <2>;
++		firmware-name = "aw882xx_acf.bin";
++		dvdd-supply = <&aw_rst_i2c6>;
++		sound-name-prefix = "AW2";
++	};
++};
++
++/*
++ * Mainline &i2c7 = i2c@a9c000 (Downstream i2c15):
++ *   - Secondary KTZ8866 backlight (@11)
++ *   - 3x Awinic AW88461 SmartPA (@34 ch1, @35 ch3, @36 ch5, reset GPIO 28)
++ */
++&i2c7 {
++	status = "okay";
++	clock-frequency = <400000>;
++
++	ktz8866_bl1: backlight@11 {
++		compatible = "lenovo,ktz8866", "kinetic,ktz8866";
++		reg = <0x11>;
++
++		lenovo,secondary-chip;
++		current-num-sinks = <6>;
++		max-brightness = <2047>;
++		default-brightness-level = <1027>;
++	};
++
++	spkr_aw_1: audio-codec@34 {
++		compatible = "awinic,aw88461";
++		reg = <0x34>;
++		#sound-dai-cells = <0>;
++		awinic,audio-channel = <1>;
++		firmware-name = "aw882xx_acf.bin";
++		dvdd-supply = <&aw_rst_i2c7>;
++		sound-name-prefix = "AW1";
++	};
++
++	spkr_aw_3: audio-codec@35 {
++		compatible = "awinic,aw88461";
++		reg = <0x35>;
++		#sound-dai-cells = <0>;
++		awinic,audio-channel = <3>;
++		firmware-name = "aw882xx_acf.bin";
++		dvdd-supply = <&aw_rst_i2c7>;
++		sound-name-prefix = "AW3";
++	};
++
++	spkr_aw_5: audio-codec@36 {
++		compatible = "awinic,aw88461";
++		reg = <0x36>;
++		#sound-dai-cells = <0>;
++		awinic,audio-channel = <5>;
++		firmware-name = "aw882xx_acf.bin";
++		dvdd-supply = <&aw_rst_i2c7>;
++		sound-name-prefix = "AW5";
++	};
++};
++
++&iris {
++	status = "okay";
++};
++
++&gpu {
++	status = "okay";
++};
++
++&gpu_zap_shader {
++	firmware-name = "qcom/sm8650/lenovo/tb520fu/gen70900_zap.mbn";
++};
++
++/*
++ * Adreno 750 (SM8650, soc_id=577 rev 2.0) silicon-verified sweet-spot undervolt
++ * + 155 MHz ultra-low desktop idle OPP + Lenovo factory 903 MHz Turbo bin unlock.
++ * Preserves 629 MHz @ SVS_L0 (144) above the measured hardware ACD clock-stretch boundary.
++ */
++&gpu_opp_table {
++	opp-155000000 {
++		opp-hz = /bits/ 64 <155000000>;
++		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D2>;
++		opp-peak-kBps = <2136718>;
++		qcom,opp-acd-level = <0xc82f5ffd>;
++	};
++
++	opp-310000000 {
++		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D2>;
++		qcom,opp-acd-level = <0xc82f5ffd>;
++	};
++
++	opp-366000000 {
++		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D1>;
++		qcom,opp-acd-level = <0xc82c5ffd>;
++	};
++
++	opp-422000000 {
++		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D1>;
++		qcom,opp-acd-level = <0xc82c5ffd>;
++	};
++
++	opp-500000000 {
++		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
++		qcom,opp-acd-level = <0xc02d5ffd>;
++	};
++
++	opp-578000000 {
++		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_L1>;
++		qcom,opp-acd-level = <0xc02a5ffd>;
++	};
++
++	opp-680000000 {
++		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L0>;
++		qcom,opp-acd-level = <0x882a5ffd>;
++	};
++
++	opp-720000000 {
++		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
++		qcom,opp-acd-level = <0x882a5ffd>;
++	};
++
++	opp-770000000 {
++		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
++		qcom,opp-acd-level = <0x882a5ffd>;
++	};
++
++	opp-834000000 {
++		opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
++		qcom,opp-acd-level = <0x882a5ffd>;
++	};
++
++	opp-903000000 {
++		opp-hz = /bits/ 64 <903000000>;
++		opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
++		opp-peak-kBps = <16500000>;
++		qcom,opp-acd-level = <0x882a5ffd>;
++	};
++};
++
++&lpass_tlmm {
++	lpi_tdm1_active: lpi-tdm1-active-state {
++		clk-pins {
++			pins = "gpio6";
++			function = "i2s1_clk";
++			drive-strength = <8>;
++			bias-disable;
++			output-high;
++		};
++
++		ws-pins {
++			pins = "gpio7";
++			function = "i2s1_ws";
++			drive-strength = <8>;
++			bias-disable;
++			output-high;
++		};
++
++		data-pins {
++			pins = "gpio8", "gpio9";
++			function = "i2s1_data";
++			drive-strength = <8>;
++			bias-disable;
++			output-high;
++		};
++	};
++
++	lpi_tdm1_sleep: lpi-tdm1-sleep-state {
++		clk-pins {
++			pins = "gpio6";
++			function = "i2s1_clk";
++			drive-strength = <2>;
++			bias-pull-down;
++			input-enable;
++		};
++
++		ws-pins {
++			pins = "gpio7";
++			function = "i2s1_ws";
++			drive-strength = <2>;
++			bias-pull-down;
++			input-enable;
++		};
++
++		data-pins {
++			pins = "gpio8", "gpio9";
++			function = "i2s1_data";
++			drive-strength = <2>;
++			bias-pull-down;
++			input-enable;
++		};
++	};
++};
++
++&mdss {
++	status = "okay";
++};
++
++&mdss_dsi0 {
++	vdda-supply = <&vreg_l3i_1p2>;
++	qcom,dual-dsi-mode;
++	qcom,sync-dual-dsi;
++	qcom,master-dsi;
++	status = "okay";
++
++	display_panel: panel@0 {
++		compatible = "lenovo,tb520fu-lapis-nt36532-tianma-dsc-vid",
++			     "lenovo,lapis-nt36532-tianma-dsc-vid",
++			     "lenovo,tb321fu-kirby-nt36523-csot-dsc-vid",
++			     "lenovo,kirby-nt36523-csot-dsc-vid";
++		reg = <0>;
++		panel-name = "lapis_tianma_nt36532_dsc_3k_video";
++		/* Android: qcom,dsi-display-primary supplies vddio=L12B, vdd=L11B, vci=L13B */
++		vddio-supply = <&vreg_l12b_1p8>;
++		vdd-supply = <&vreg_l11b_1p2>;
++		vci-supply = <&vreg_l13b_3p0>;
++		enp-supply = <&panel_enp>;
++		enn-supply = <&panel_enn>;
++		reset-gpios = <&tlmm 133 GPIO_ACTIVE_LOW>;
++		pinctrl-names = "default", "sleep";
++		pinctrl-0 = <&disp0_reset_n_active>, <&mdp_vsync_active>;
++		pinctrl-1 = <&disp0_reset_n_suspend>, <&mdp_vsync_suspend>;
++		backlight = <&ktz8866_bl0>;
++		rotation = <0>;
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++
++				panel_in_0: endpoint {
++					remote-endpoint = <&mdss_dsi0_out>;
++				};
++			};
++
++			port@1 {
++				reg = <1>;
++
++				panel_in_1: endpoint {
++					remote-endpoint = <&mdss_dsi1_out>;
++				};
++			};
++		};
++	};
++};
++
++&mdss_dsi0_out {
++	data-lanes = <0 1 2 3>;
++	remote-endpoint = <&panel_in_0>;
++};
++
++&mdss_dsi0_phy {
++	vdds-supply = <&vreg_l1i_0p88>;
++	phy-type = <PHY_TYPE_DPHY>;
++	qcom,mdss-dsi-panel-phy-timings = [00 25 0a 0a 1b 18 0a 0a 0a 02 04 00 1f 0f];
++
++	status = "okay";
++};
++
++&mdss_dsi1 {
++	vdda-supply = <&vreg_l3i_1p2>;
++	qcom,dual-dsi-mode;
++	qcom,sync-dual-dsi;
++	assigned-clock-parents = <&mdss_dsi0_phy DSI_BYTE_PLL_CLK>,
++				 <&mdss_dsi0_phy DSI_PIXEL_PLL_CLK>;
++
++	status = "okay";
++};
++
++&mdss_dsi1_out {
++	data-lanes = <0 1 2 3>;
++	remote-endpoint = <&panel_in_1>;
++};
++
++&mdss_dsi1_phy {
++	vdds-supply = <&vreg_l1i_0p88>;
++	phy-type = <PHY_TYPE_DPHY>;
++	qcom,mdss-dsi-panel-phy-timings = [00 25 0a 0a 1b 18 0a 0a 0a 02 04 00 1f 0f];
++
++	status = "okay";
++};
++
++/*
++ * DisplayPort over USB-C. The bridge chain is DP -> QMP combo PHY -> PS5169
++ * redriver -> pmic-glink connector, and its last link (the HPD bridge) comes
++ * from the pmic_glink_altmode module. Until that module is loaded the DP
++ * controller cannot add its component and the whole MSM display, internal
++ * panel included, stays deferred: pmic_glink_altmode must not be blacklisted
++ * in the root filesystem.
++ */
++&mdss_dp0 {
++	status = "okay";
++};
++
++&mdss_dp0_out {
++	/*
++	 * Upstream sm8650.dtsi leaves mdss_dp0_out without link-frequencies,
++	 * so dp_link.c caps the max link rate at HBR2 (5.4 Gbps/lane). Declare
++	 * the full DP 1.4 rate set (RBR/HBR/HBR2/HBR3) to unlock HBR3
++	 * (8.1 Gbps/lane, 25.92 Gbps effective over 4 lanes), matching
++	 * glymur/eliza. The link still trains down automatically if the sink
++	 * or cable cannot sustain HBR3.
++	 */
++	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
++};
++
++&pcie0 {
++	/*
++	 * Experiment: with MSIs through the GIC ITS, WCN7850 interrupts never
++	 * arrive. Fall back to the DWC controller's own MSI lines.
++	 */
++	/delete-property/ msi-map;
++	/delete-property/ msi-map-mask;
++
++	wake-gpios = <&tlmm 96 GPIO_ACTIVE_HIGH>;
++	perst-gpios = <&tlmm 94 GPIO_ACTIVE_LOW>;
++
++	pinctrl-0 = <&pcie0_default_state>;
++	pinctrl-names = "default";
++
++	status = "okay";
++};
++
++&pcieport0 {
++	wifi@0 {
++		compatible = "pci17cb,1107";
++		reg = <0x10000 0x0 0x0 0x0 0x0>;
++
++		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
++		vddaon-supply = <&vreg_pmu_aon_0p59>;
++		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
++		vddwlmx-supply = <&vreg_pmu_wlmx_0p85>;
++		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
++		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
++		vddrfa1p8-supply = <&vreg_pmu_rfa_1p8>;
++		vddpcie0p9-supply = <&vreg_pmu_pcie_0p9>;
++		vddpcie1p8-supply = <&vreg_pmu_pcie_1p8>;
++	};
++};
++
++&pcie0_phy {
++	vdda-phy-supply = <&vreg_l1i_0p88>;
++	vdda-pll-supply = <&vreg_l3i_1p2>;
++
++	status = "okay";
++};
++
++&pon_pwrkey {
++	status = "okay";
++};
++
++&pon_resin {
++	linux,code = <KEY_VOLUMEDOWN>;
++
++	status = "okay";
++};
++
++&pm8550_flash {
++	status = "okay";
++
++	pm8550_flash_yellow: led-0 {
++		function = LED_FUNCTION_FLASH;
++		color = <LED_COLOR_ID_YELLOW>;
++		led-sources = <1>, <4>;
++		led-max-microamp = <500000>;
++		flash-max-microamp = <2000000>;
++		flash-max-timeout-us = <1280000>;
++		function-enumerator = <0>;
++	};
++
++	pm8550_flash_white: led-1 {
++		function = LED_FUNCTION_FLASH;
++		color = <LED_COLOR_ID_WHITE>;
++		led-sources = <2>, <3>;
++		led-max-microamp = <500000>;
++		flash-max-microamp = <2000000>;
++		flash-max-timeout-us = <1280000>;
++		function-enumerator = <1>;
++	};
++};
++
++&pm8550_gpios {
++	volume_up_n: volume-up-n-state {
++		pins = "gpio6";
++		function = "normal";
++		bias-pull-up;
++		input-enable;
++		power-source = <1>;
++	};
++
++	/* AMUX4_GPIO thermistor input; the stock DT leaves this pin high-Z. */
++	fast_chg_therm_default: fast-chg-therm-default-state {
++		pins = "gpio12";
++		function = "normal";
++		bias-high-impedance;
++	};
++};
++
++&pmk8550_vadc {
++	pinctrl-0 = <&fast_chg_therm_default>;
++	pinctrl-names = "default";
++
++	channel@44 {
++		reg = <ADC5_GEN3_AMUX1_THM_100K_PU(0)>;
++		label = "pmk8550_xo_therm";
++		qcom,pre-scaling = <1 1>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,adc-tm;
++	};
++
++	channel@100 {
++		reg = <ADC5_GEN3_REF_GND(1)>;
++		label = "pm8550_offset_ref";
++		qcom,pre-scaling = <1 1>;
++	};
++
++	channel@101 {
++		reg = <ADC5_GEN3_1P25VREF(1)>;
++		label = "pm8550_vref_1p25";
++		qcom,pre-scaling = <1 1>;
++	};
++
++	channel@103 {
++		reg = <ADC5_GEN3_DIE_TEMP(1)>;
++		label = "pm8550_die_temp";
++		qcom,pre-scaling = <1 1>;
++	};
++
++	channel@144 {
++		reg = <ADC5_GEN3_AMUX1_THM_100K_PU(1)>;
++		label = "pm8550_ap_therm";
++		qcom,pre-scaling = <1 1>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,adc-tm;
++	};
++
++	channel@145 {
++		reg = <ADC5_GEN3_AMUX2_THM_100K_PU(1)>;
++		label = "pm8550_cam_flash_therm";
++		qcom,pre-scaling = <1 1>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,adc-tm;
++	};
++
++	channel@146 {
++		reg = <ADC5_GEN3_AMUX3_THM_100K_PU(1)>;
++		label = "pm8550_wlan_therm";
++		qcom,pre-scaling = <1 1>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,adc-tm;
++	};
++
++	channel@148 {
++		reg = <ADC5_GEN3_AMUX5_THM_100K_PU(1)>;
++		label = "pm8550_rear_tof_therm";
++		qcom,pre-scaling = <1 1>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,adc-tm;
++	};
++
++	channel@14a {
++		reg = <ADC5_GEN3_AMUX1_GPIO_100K_PU(1)>;
++		label = "pm8550_back_chg_therm";
++		qcom,pre-scaling = <1 1>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,adc-tm;
++	};
++
++	channel@14b {
++		reg = <ADC5_GEN3_AMUX2_GPIO_100K_PU(1)>;
++		label = "pm8550_quiet_therm";
++		qcom,pre-scaling = <1 1>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,adc-tm;
++	};
++
++	channel@14d {
++		reg = <ADC5_GEN3_AMUX4_GPIO_100K_PU(1)>;
++		label = "pm8550_fast_chg_therm";
++		qcom,pre-scaling = <1 1>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,adc-tm;
++	};
++
++	channel@18e {
++		reg = <ADC5_GEN3_VPH_PWR(1)>;
++		label = "pm8550_vph_pwr";
++		qcom,pre-scaling = <1 3>;
++	};
++
++	channel@700 {
++		reg = <ADC5_GEN3_REF_GND(7)>;
++		label = "pm8550b_offset_ref";
++		qcom,pre-scaling = <1 1>;
++	};
++
++	channel@701 {
++		reg = <ADC5_GEN3_1P25VREF(7)>;
++		label = "pm8550b_vref_1p25";
++		qcom,pre-scaling = <1 1>;
++	};
++
++	channel@703 {
++		reg = <ADC5_GEN3_DIE_TEMP(7)>;
++		label = "pm8550b_die_temp";
++		qcom,pre-scaling = <1 1>;
++	};
++
++	channel@744 {
++		reg = <ADC5_GEN3_AMUX1_THM_100K_PU(7)>;
++		label = "pm8550b_batt1_therm";
++		qcom,pre-scaling = <1 1>;
++		qcom,ratiometric;
++		qcom,adc-tm;
++	};
++
++	channel@747 {
++		reg = <ADC5_GEN3_AMUX4_THM_100K_PU(7)>;
++		label = "pm8550b_usb1_conn_therm";
++		qcom,pre-scaling = <1 1>;
++		qcom,ratiometric;
++		qcom,adc-tm;
++	};
++
++	channel@749 {
++		reg = <ADC5_GEN3_AMUX6_THM_100K_PU(7)>;
++		label = "pm8550b_top_chg_therm";
++		qcom,pre-scaling = <1 1>;
++		qcom,ratiometric;
++		qcom,adc-tm;
++	};
++
++	channel@74b {
++		reg = <ADC5_GEN3_AMUX2_GPIO_100K_PU(7)>;
++		label = "pm8550b_ufs_therm";
++		qcom,pre-scaling = <1 1>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,adc-tm;
++	};
++
++	channel@78e {
++		reg = <ADC5_GEN3_VPH_PWR(7)>;
++		label = "pm8550b_vph_pwr";
++		qcom,pre-scaling = <1 3>;
++	};
++};
++
++&pm8550b_eusb2_repeater {
++	vdd18-supply = <&vreg_l15b_1p8>;
++	vdd3-supply = <&vreg_l5b_3p1>;
++	qcom,tune-usb2-amplitude = /bits/ 8 <0x0d>;
++	qcom,tune-usb2-disc-thres = /bits/ 8 <0x06>;
++	qcom,tune-usb2-preem = /bits/ 8 <0x07>;
++	qcom,squelch-detector = <(-4000)>;
++};
++
++&pm8550vs_c {
++	status = "okay";
++};
++
++&pm8550vs_d {
++	status = "okay";
++};
++
++&pm8550vs_e {
++	status = "okay";
++};
++
++&pm8550vs_g {
++	status = "okay";
++};
++
++&qup_i2c3_data_clk {
++	bias-pull-up = <2200>;
++};
++
++&qupv3_id_0 {
++	status = "okay";
++};
++
++/*
++ * Enable GENI QUPv3 Wrapper 2 (qupv3_id_1 @ 0x8c0000) and define
++ * uart10 (serial@888000, SE2) for the Lenovo Pogo-Pin Magnetic Keyboard.
++ */
++&qupv3_id_1 {
++	status = "okay";
++
++	uart10: serial@888000 {
++		compatible = "qcom,geni-uart";
++		reg = <0 0x00888000 0 0x4000>;
++		interrupts = <GIC_SPI 584 IRQ_TYPE_LEVEL_HIGH 0>;
++		clocks = <&gcc GCC_QUPV3_WRAP2_S2_CLK>;
++		clock-names = "se";
++
++		interconnects = <&clk_virt MASTER_QUP_CORE_2 QCOM_ICC_TAG_ALWAYS
++				 &clk_virt SLAVE_QUP_CORE_2 QCOM_ICC_TAG_ALWAYS>,
++				<&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
++				 &config_noc SLAVE_QUP_2 QCOM_ICC_TAG_ACTIVE_ONLY>;
++		interconnect-names = "qup-core",
++				     "qup-config";
++
++		power-domains = <&rpmhpd RPMHPD_CX>;
++		operating-points-v2 = <&qup_opp_table_100mhz>;
++
++		pinctrl-0 = <&qup_uart10_default>;
++		pinctrl-names = "default";
++
++		status = "okay";
++
++		keyboard {
++			compatible = "lenovo,tb520fu-keyboard",
++				     "lenovo,lenovo_keyboard";
++
++			pinctrl-0 = <&kb_pins_default>;
++			pinctrl-names = "default";
++
++			power-en-gpios = <&tlmm 173 GPIO_ACTIVE_HIGH>;
++			tx-en-gpios = <&tlmm 119 GPIO_ACTIVE_HIGH>;
++			plug-gpios = <&tlmm 198 GPIO_ACTIVE_HIGH>;
++			uart-wake-gpios = <&tlmm 171 GPIO_ACTIVE_HIGH>;
++			lid-gpios = <&tlmm 200 GPIO_ACTIVE_HIGH>;
++		};
++	};
++};
++
++&remoteproc_adsp {
++	firmware-name = "qcom/sm8650/lenovo/tb520fu/adsp.mdt",
++			"qcom/sm8650/lenovo/tb520fu/adsp_dtb.mdt";
++
++	status = "okay";
++};
++
++&remoteproc_cdsp {
++	firmware-name = "qcom/sm8650/lenovo/tb520fu/cdsp.mdt",
++			"qcom/sm8650/lenovo/tb520fu/cdsp_dtb.mdt";
++
++	status = "okay";
++};
++
++&reserved_memory {
++	lost_reg_mem: lost-reg-mem {
++		reg = <0 0x9b09c000 0 0x4000>;
++		no-map;
++	};
++
++	ramoops@a2000000 {
++		compatible = "ramoops";
++		reg = <0 0xa2000000 0 0x400000>;
++		record-size = <0x80000>;
++		console-size = <0x180000>;
++		pmsg-size = <0x200000>;
++		no-map;
++	};
++
++	hwfence_shbuf: hwfence-shbuf@d4e23000 {
++		reg = <0 0xd4e23000 0 0x2dd000>;
++		no-map;
++	};
++
++	splash_region: splash-region {
++		label = "cont_splash_region";
++		reg = <0 0xd5100000 0 0x2b00000>;
++		no-map;
++	};
++};
++
++&sleep_clk {
++	clock-frequency = <32764>;
++};
++
++/*
++ * Mainline &spi4 = spi@a90000 (Downstream spi12):
++ *   Novatek NT36532 Touchscreen + Lenovo Tab Pen Plus Stylus (1840x2944)
++ */
++&spi4 {
++	status = "okay";
++
++	touchscreen: touchscreen@0 {
++		compatible = "lenovo,tb520fu-nt36532-spi",
++			     "lenovo,tb321fu-nt36523n-spi",
++			     "novatek,nt36523n-spi",
++			     "novatek,NVT-ts-spi";
++		reg = <0>;
++
++		reset-gpios = <&tlmm 161 GPIO_ACTIVE_HIGH>;
++		irq-gpio = <&tlmm 162 GPIO_ACTIVE_LOW>;
++		novatek,reset-gpio = <&tlmm 161 GPIO_ACTIVE_HIGH>;
++		novatek,irq-gpio = <&tlmm 162 GPIO_ACTIVE_LOW>;
++
++		vdd-supply = <&vreg_l14b_3p2>;
++		vio-supply = <&vreg_l12b_1p8>;
++
++		spi-max-frequency = <9600000>;
++		novatek,pen-support;
++
++		touchscreen-size-x = <18400>;
++		touchscreen-size-y = <29440>;
++		touchscreen-swapped-x-y;
++		touchscreen-inverted-y;
++
++		firmware-name = "qcom/sm8650/lenovo/tb520fu/novatek_ts_fw.bin";
++		panel = <&display_panel>;
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&ts_reset>, <&ts_irq>;
++	};
++};
++
++&swr1 {
++	status = "okay";
++
++	wcd_rx: codec@0,4 {
++		compatible = "sdw20217010e00";
++		reg = <0 4>;
++		qcom,rx-port-mapping = <1 2 3 4 5 9>;
++	};
++};
++
++&swr2 {
++	status = "okay";
++
++	wcd_tx: codec@0,3 {
++		compatible = "sdw20217010e00";
++		reg = <0 3>;
++		qcom,tx-port-mapping = <2 2 3 4>;
++	};
++};
++
++&tlmm {
++	gpio-reserved-ranges = <40 4>, <74 1>;
++
++	fp_int_default: fp-int-default-state {
++		pins = "gpio92";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++
++	fp_reset_default: fp-reset-default-state {
++		pins = "gpio91";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	bt_default: bt-default-state {
++		bt-en-pins {
++			pins = "gpio17";
++			function = "gpio";
++			drive-strength = <16>;
++			bias-disable;
++		};
++
++		sw-ctrl-pins {
++			pins = "gpio18";
++			function = "gpio";
++			bias-pull-down;
++		};
++	};
++
++	disp0_reset_n_active: disp0-reset-n-active-state {
++		pins = "gpio133";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	disp0_reset_n_suspend: disp0-reset-n-suspend-state {
++		pins = "gpio133";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++
++	mdp_vsync_active: mdp-vsync-active-state {
++		pins = "gpio86";
++		function = "mdp_vsync";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++
++	mdp_vsync_suspend: mdp-vsync-suspend-state {
++		pins = "gpio86";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++
++	/* On TB520FU (Lapis), KTZ8866 HWEN is GPIO 82 (0x52) */
++	backlight_hwen_active: backlight-hwen-active-state {
++		pins = "gpio82";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-disable;
++		output-high;
++	};
++
++	backlight_hwen_suspend: backlight-hwen-suspend-state {
++		pins = "gpio82";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		output-low;
++	};
++
++	/*
++	 * On TB520FU (Lapis), cam0_reset is GPIO 7 (NOT GPIO 11, which is
++	 * used by uart10 RX for the Pogo-Pin keyboard).
++	 */
++	cam0_reset_default: cam0-reset-default-state {
++		pins = "gpio7";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam1_reset_default: cam1-reset-default-state {
++		pins = "gpio109";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam2_reset_default: cam2-reset-default-state {
++		pins = "gpio15";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	/* On TB520FU (Lapis), WL2868C camera PMIC enable is GPIO 5 */
++	camera_pmic_en_default: camera-pmic-en-default-state {
++		pins = "gpio5";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++		output-high;
++	};
++
++	/* Lenovo Pogo-Pin Keyboard UART10 (qupv3_id_1 SE2 @ 0x888000) */
++	qup_uart10_default: qup-uart10-default-state {
++		tx-pins {
++			pins = "gpio10";
++			function = "qup2_se2";
++			drive-strength = <2>;
++			bias-pull-up;
++		};
++
++		rx-pins {
++			pins = "gpio11";
++			function = "qup2_se2";
++			drive-strength = <2>;
++			bias-disable;
++		};
++	};
++
++	kb_pins_default: kb-pins-default-state {
++		power-en-pins {
++			pins = "gpio173";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++
++		wakeup-pins {
++			pins = "gpio171";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++
++		plug-pins {
++			pins = "gpio198";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++	};
++
++	tdm1_clk_active: tdm1-clk-active-state {
++		pins = "gpio121";
++		function = "i2s1_sck";
++		drive-strength = <8>;
++		bias-disable;
++		output-high;
++	};
++
++	tdm1_clk_sleep: tdm1-clk-sleep-state {
++		pins = "gpio121";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		input-enable;
++	};
++
++	tdm1_ws_active: tdm1-ws-active-state {
++		pins = "gpio123";
++		function = "i2s1_ws";
++		drive-strength = <8>;
++		bias-disable;
++		output-high;
++	};
++
++	tdm1_ws_sleep: tdm1-ws-sleep-state {
++		pins = "gpio123";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		input-enable;
++	};
++
++	tdm1_din_active: tdm1-din-active-state {
++		pins = "gpio122";
++		function = "i2s1_data0";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	tdm1_din_sleep: tdm1-din-sleep-state {
++		pins = "gpio122";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		input-enable;
++	};
++
++	tdm1_dout_active: tdm1-dout-active-state {
++		pins = "gpio124";
++		function = "i2s1_data1";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	tdm1_dout_sleep: tdm1-dout-sleep-state {
++		pins = "gpio124";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		input-enable;
++	};
++
++	ts_irq: ts-irq-state {
++		pins = "gpio162";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-pull-up;
++		output-disable;
++	};
++
++	ts_reset: ts-reset-state {
++		pins = "gpio161";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-pull-up;
++	};
++
++	wcd_default: wcd-reset-n-active-state {
++		pins = "gpio107";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-low;
++	};
++
++	wlan_en: wlan-en-state {
++		pins = "gpio16";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-pull-down;
++	};
++
++	wlan_sw_ctrl_default: wlan-sw-ctrl-default-state {
++		pins = "gpio18", "gpio19";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++		output-high;
++	};
++};
++
++&uart14 {
++	status = "okay";
++
++	bluetooth {
++		compatible = "qcom,wcn7850-bt";
++		firmware-name = "hmtnv20_Lapis.bin", "hmtbtfw20.tlv";
++		/*
++		 * Factory address, unique per tablet: filled in at build time by
++		 * tools/kernel/set-bdaddr.sh (little-endian), as setting it at boot
++		 * with btmgmt races with bluetoothd.
++		 */
++		local-bd-address = [00 00 00 00 00 00];
++
++		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
++		vddaon-supply = <&vreg_pmu_aon_0p59>;
++		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
++		vddwlmx-supply = <&vreg_pmu_wlmx_0p85>;
++		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
++		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
++		vddrfa1p8-supply = <&vreg_pmu_rfa_1p8>;
++
++		max-speed = <3200000>;
++	};
++};
++
++&q6apmbedai {
++	clocks = <&q6prmcc LPASS_CLK_ID_SEC_TDM_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++		 <&q6prmcc LPASS_CLK_ID_SEC_TDM_EBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++		 <&q6prmcc LPASS_CLK_ID_SEC_MI2S_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++		 <&q6prmcc LPASS_CLK_ID_SEC_MI2S_EBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++		 <&q6prmcc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++		 <&q6prmcc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
++	clock-names = "sec-tdm-ibit",
++		      "sec-tdm-ebit",
++		      "sec-mi2s-ibit",
++		      "sec-mi2s-ebit",
++		      "lpass-macro",
++		      "lpass-dcodec";
++};
++
++&uart15 {
++	status = "okay";
++};
++
++&ufs_mem_hc {
++	reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>;
++
++	vcc-supply = <&vreg_l17b_2p5>;
++	vcc-max-microamp = <1300000>;
++	vccq-supply = <&vreg_l1c_1p2>;
++	vccq-max-microamp = <1200000>;
++
++	status = "okay";
++};
++
++&ufs_mem_phy {
++	vdda-phy-supply = <&vreg_l1d_0p88>;
++	vdda-pll-supply = <&vreg_l3i_1p2>;
++
++	status = "okay";
++};
++
++/*
++ * Dual role, switched by UCSI (ucsi_glink) through the connector graph. With
++ * no role reported, which includes the initramfs where pmic-glink and the ADSP
++ * firmware do not exist, dwc3 stays in its default peripheral role, so the
++ * serial gadget console keeps working. The three qcom,* properties are the
++ * ones the Yoga Tab Plus (tb321fu, same PS5169 redriver) uses: the controller
++ * starts on the UTMI clock and the host path is re-initialised for SuperSpeed.
++ */
++&usb_1 {
++	dr_mode = "otg";
++	usb-role-switch;
++	qcom,select-utmi-as-pipe-clk;
++	qcom,host-ss-powerup-quirk;
++	qcom,host-usb2-phy-reinit-quirk;
++
++	status = "okay";
++};
++
++&usb_1_dwc3_hs {
++	remote-endpoint = <&pmic_glink_hs_in>;
++};
++
++&usb_1_hsphy {
++	vdd-supply = <&vreg_l1i_0p88>;
++	vdda12-supply = <&vreg_l3i_1p2>;
++
++	phys = <&pm8550b_eusb2_repeater>;
++
++	status = "okay";
++};
++
++&usb_dp_qmpphy {
++	vdda-phy-supply = <&vreg_l3i_1p2>;
++	vdda-pll-supply = <&vreg_l3g_0p91>;
++
++	status = "okay";
++};
++
++&usb_dp_qmpphy_out {
++	remote-endpoint = <&redriver_ss_in>;
++};
++
++&xo_board {
++	clock-frequency = <76800000>;
++};
++
++/* Camera subsystem: Rear main (CSIPHY4), Rear macro (CSIPHY1), Front (CSIPHY0) */
++&camss {
++	vdd-csiphy01-0p9-supply = <&vreg_l2i_0p88>;
++	vdd-csiphy01-1p2-supply = <&vreg_l3i_1p2>;
++	vdd-csiphy24-0p9-supply = <&vreg_l2i_0p88>;
++	vdd-csiphy24-1p2-supply = <&vreg_l3i_1p2>;
++	vdd-csiphy35-0p9-supply = <&vreg_l2i_0p88>;
++	vdd-csiphy35-1p2-supply = <&vreg_l3i_1p2>;
++	status = "okay";
++
++	ports {
++		port@0 {
++			reg = <0>;
++
++			csiphy0_ep: endpoint {
++				data-lanes = <0 1 2 3>;
++				remote-endpoint = <&gc13a2_ep>;
++			};
++		};
++
++		port@1 {
++			reg = <1>;
++
++			csiphy1_ep: endpoint {
++				data-lanes = <0>;
++				remote-endpoint = <&sc202cs_ep>;
++			};
++		};
++
++		port@4 {
++			reg = <4>;
++
++			csiphy4_ep: endpoint {
++				data-lanes = <0 1 2 3>;
++				remote-endpoint = <&gc13a0_ep>;
++			};
++		};
++	};
++};
++
++&cci0 {
++	assigned-clocks = <&camcc CAM_CC_CAMNOC_AXI_NRT_CLK>,
++			  <&camcc CAM_CC_CPAS_AHB_CLK>,
++			  <&camcc CAM_CC_CCI_0_CLK_SRC>;
++	assigned-clock-rates = <300000000>, <80000000>, <37500000>;
++
++	status = "okay";
++};
++
++&cci0_i2c0 {
++	camera@11 {
++		compatible = "galaxycore,gc13a0";
++		reg = <0x11>;
++
++		pinctrl-0 = <&cam0_default>, <&cam0_reset_default>;
++		pinctrl-names = "default";
++		reset-gpios = <&tlmm 7 GPIO_ACTIVE_LOW>;
++
++		clocks = <&camcc CAM_CC_MCLK0_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		avdd-supply = <&cam_ldo4_2p8>;
++		dovdd-supply = <&cam_ldo7_1p856>;
++		dvdd-supply = <&cam_ldo1_1p2>;
++		lens-focus = <&gc13a0_vcm>;
++		flash-leds = <&pm8550_flash_yellow &pm8550_flash_white>;
++
++		orientation = <1>;
++		rotation = <90>;
++
++		port {
++			gc13a0_ep: endpoint {
++				data-lanes = <0 1 2 3>;
++				link-frequencies = /bits/ 64 <560000000>;
++				remote-endpoint = <&csiphy4_ep>;
++			};
++		};
++	};
++
++	gc13a0_vcm: camera-lens@c {
++		compatible = "giantec,gt9772b";
++		reg = <0x0c>;
++		vin-supply = <&cam_ldo5_2p8>;
++		vdd-supply = <&cam_ldo5_2p8>;
++	};
++};
++
++&cci0_i2c1 {
++	clock-frequency = <400000>;
++
++	camera@36 {
++		compatible = "smartsens,sc202cs";
++		reg = <0x36>;
++
++		pinctrl-0 = <&cam1_default>, <&cam2_reset_default>;
++		pinctrl-names = "default";
++		reset-gpios = <&tlmm 15 GPIO_ACTIVE_LOW>;
++
++		clocks = <&camcc CAM_CC_MCLK1_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		ldo7-supply = <&cam_ldo7_1p856>;
++		ldo6-supply = <&cam_ldo6_2p8>;
++
++		orientation = <1>;
++		rotation = <90>;
++
++		port {
++			sc202cs_ep: endpoint {
++				data-lanes = <0>;
++				link-frequencies = /bits/ 64 <560000000>;
++				remote-endpoint = <&csiphy1_ep>;
++			};
++		};
++	};
++};
++
++&cci1 {
++	assigned-clocks = <&camcc CAM_CC_CAMNOC_AXI_NRT_CLK>,
++			  <&camcc CAM_CC_CPAS_AHB_CLK>,
++			  <&camcc CAM_CC_CCI_1_CLK_SRC>;
++	assigned-clock-rates = <300000000>, <80000000>, <37500000>;
++	pinctrl-0 = <&cci1_0_default>;
++	pinctrl-1 = <&cci1_0_sleep>;
++
++	status = "okay";
++};
++
++&cci1_i2c0 {
++	clock-frequency = <400000>;
++
++	camera@39 {
++		compatible = "galaxycore,gc13a2";
++		reg = <0x39>;
++
++		pinctrl-0 = <&cam3_default>, <&cam1_reset_default>;
++		pinctrl-names = "default";
++		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
++
++		clocks = <&camcc CAM_CC_MCLK3_CLK>;
++		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		avdd-supply = <&cam_ldo3_2p8>;
++		dvdd-supply = <&cam_ldo2_1p2>;
++		dovdd-supply = <&cam_ldo7_1p856>;
++
++		orientation = <0>;
++		rotation = <270>;
++
++		port {
++			gc13a2_ep: endpoint {
++				data-lanes = <0 1 2 3>;
++				link-frequencies = /bits/ 64 <595200000 297600000>;
++				remote-endpoint = <&csiphy0_ep>;
++			};
++		};
++	};
++};
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index ea6633943..64bc22f4c 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -72,6 +72,10 @@ obj-$(CONFIG_VMCORE_INFO)		+= vmcore_info.o
+ obj-$(CONFIG_ARM_SDE_INTERFACE)		+= sdei.o
+ obj-$(CONFIG_ARM64_PTR_AUTH)		+= pointer_auth.o
+ obj-$(CONFIG_ARM64_MPAM)		+= mpam.o
++obj-$(CONFIG_ARM64_BUILTIN_FDT)	+= builtin_fdt.o
++obj-$(CONFIG_BOOT_MARKS)		+= boot_marks.o
++AFLAGS_builtin_fdt.o	:= -I$(objtree)/arch/arm64/boot/dts
++$(obj)/builtin_fdt.o: $(objtree)/arch/arm64/boot/dts/$(patsubst "%",%,$(CONFIG_ARM64_BUILTIN_FDT_NAME)) FORCE
+ obj-$(CONFIG_ARM64_MTE)			+= mte.o
+ obj-y					+= vdso-wrap.o
+ obj-$(CONFIG_COMPAT_VDSO)		+= vdso32-wrap.o
+diff --git a/arch/arm64/kernel/boot_marks.c b/arch/arm64/kernel/boot_marks.c
+new file mode 100644
+index 000000000..31189c95f
+--- /dev/null
++++ b/arch/arm64/kernel/boot_marks.c
+@@ -0,0 +1,108 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Boot progress marks, painted straight into the bootloader's framebuffer.
++ *
++ * boot_mark(n) paints block n of a column of small blocks at the edge of the
++ * screen. The call sites are spread from the top of setup_arch() to the exec
++ * of /init, so after a hang the number of blocks is where it stopped. A red
++ * block at the bottom means the kernel panicked rather than hung.
++ *
++ * Before the memory allocators exist each row is mapped through the early
++ * fixmap; from mm_core_init() on, the whole column is mapped once so that the
++ * panic path never has to map anything.
++ */
++#include <linux/boot_marks.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/notifier.h>
++#include <linux/panic_notifier.h>
++#include <linux/slab.h>
++#include <asm/early_ioremap.h>
++
++#define FB_BASE		((phys_addr_t)CONFIG_BOOT_MARKS_FB_BASE)
++#define FB_STRIDE	CONFIG_BOOT_MARKS_FB_STRIDE
++#define MARK_X		CONFIG_BOOT_MARKS_X	/* left edge, in pixels */
++#define MARK_W		48			/* pixels */
++#define MARK_H		64			/* rows */
++#define MARK_TOP	60
++#define MARK_PITCH	100
++#define MARK_PANIC	16
++#define MARKS		(MARK_PANIC + 1)
++
++/* a8r8g8b8; alternating so that adjacent blocks can be counted */
++#define COLOR_EVEN	0xff00ff00
++#define COLOR_ODD	0xff00c0ff
++#define COLOR_PANIC	0xffff0000
++
++static void __iomem *marks_io;
++static bool marks_notifier_done;
++
++static phys_addr_t mark_phys(unsigned int n, unsigned int y)
++{
++	return FB_BASE + (phys_addr_t)(MARK_TOP + n * MARK_PITCH + y) * FB_STRIDE +
++	       MARK_X * 4;
++}
++
++static void paint_row(void __iomem *p, u32 color)
++{
++	unsigned int x;
++
++	for (x = 0; x < MARK_W; x++)
++		__raw_writel(color, p + x * 4);
++}
++
++/*
++ * __ref: early_ioremap() is __init, and is only reached while marks_io is
++ * still unset -- that is, before mm_core_init(), long before init memory is
++ * freed. The panic path passes may_map = false and never maps anything.
++ */
++static void __ref paint(unsigned int n, u32 color, bool may_map)
++{
++	phys_addr_t base = mark_phys(0, 0);
++	unsigned int y;
++
++	if (n >= MARKS)
++		n = MARK_PANIC - 1;
++
++	if (!marks_io && may_map && slab_is_available())
++		marks_io = ioremap_wc(base, mark_phys(MARKS - 1, MARK_H) - base);
++
++	for (y = 0; y < MARK_H; y++) {
++		phys_addr_t pa = mark_phys(n, y);
++		void __iomem *p;
++
++		if (marks_io) {
++			paint_row(marks_io + (pa - base), color);
++			continue;
++		}
++		if (!may_map)
++			return;
++		p = early_ioremap(pa, MARK_W * 4);
++		if (!p)
++			return;
++		paint_row(p, color);
++		early_iounmap(p, MARK_W * 4);
++	}
++	wmb();
++}
++
++static int boot_marks_panic(struct notifier_block *nb, unsigned long ev, void *p)
++{
++	paint(MARK_PANIC, COLOR_PANIC, false);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block boot_marks_panic_nb = {
++	.notifier_call	= boot_marks_panic,
++	.priority	= INT_MAX,
++};
++
++void boot_mark(unsigned int n)
++{
++	if (!marks_notifier_done) {
++		marks_notifier_done = true;
++		atomic_notifier_chain_register(&panic_notifier_list,
++					       &boot_marks_panic_nb);
++	}
++	paint(n, (n & 1) ? COLOR_ODD : COLOR_EVEN, true);
++}
+diff --git a/arch/arm64/kernel/builtin_fdt.S b/arch/arm64/kernel/builtin_fdt.S
+new file mode 100644
+index 000000000..e72677579
+--- /dev/null
++++ b/arch/arm64/kernel/builtin_fdt.S
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Built-in devicetree, see CONFIG_ARM64_BUILTIN_FDT. The slack after the blob
++ * lets setup_machine_fdt() splice the bootloader's /memory in with
++ * fdt_open_into(). In .data, not .init.data: it stays initial_boot_params,
++ * which /sys/firmware/fdt and kexec_file read after init.
++ */
++#include <linux/linkage.h>
++
++	.section .data, "aw", %progbits
++	.align 3
++	.globl __builtin_fdt
++__builtin_fdt:
++	/*
++	 * CONFIG_ARM64_BUILTIN_FDT_NAME is a Kconfig string, so it already
++	 * arrives quoted -- do not put it through __stringify(). The path is
++	 * relative to arch/arm64/boot/dts, which the Makefile adds with -I.
++	 */
++	.incbin CONFIG_ARM64_BUILTIN_FDT_NAME
++	.space 65536
++	.align 3
++	.globl __builtin_fdt_end
++__builtin_fdt_end:
+diff --git a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
+index 29c6100f0..993fec843 100644
+--- a/arch/arm64/kernel/setup.c
++++ b/arch/arm64/kernel/setup.c
+@@ -26,6 +26,8 @@
+ #include <linux/panic_notifier.h>
+ #include <linux/proc_fs.h>
+ #include <linux/memblock.h>
++#include <linux/libfdt.h>
++#include <linux/boot_marks.h>
+ #include <linux/of_fdt.h>
+ #include <linux/efi.h>
+ #include <linux/psci.h>
+@@ -167,15 +169,96 @@ static void __init smp_build_mpidr_hash(void)
+ 		pr_warn("Large number of MPIDR hash buckets detected\n");
+ }
+ 
++#ifdef CONFIG_ARM64_BUILTIN_FDT
++extern char __builtin_fdt[], __builtin_fdt_end[];
++
++/*
++ * Copy /memory from the bootloader's tree: the bootloader computes it around
++ * the carve-outs it has handed to firmware.
++ */
++static void * __init builtin_fdt_with_memory(void *boot_fdt)
++{
++	void *fdt = __builtin_fdt;
++	size_t room = __builtin_fdt_end - __builtin_fdt;
++	const void *reg;
++	int soff, doff, len;
++
++	if (fdt_check_header(fdt))
++		return NULL;
++
++	if (fdt_open_into(fdt, fdt, room))
++		return NULL;
++
++	if (!boot_fdt || fdt_check_header(boot_fdt)) {
++		pr_warn("builtin FDT: no usable bootloader tree, /memory left as-is\n");
++		return fdt;
++	}
++
++	/* the cell sizes have to agree or the copied reg means something else */
++	if (fdt_address_cells(boot_fdt, 0) != fdt_address_cells(fdt, 0) ||
++	    fdt_size_cells(boot_fdt, 0) != fdt_size_cells(fdt, 0)) {
++		pr_warn("builtin FDT: root cell sizes differ, /memory not copied\n");
++		return fdt;
++	}
++
++	soff = fdt_path_offset(boot_fdt, "/memory");
++	if (soff < 0)
++		soff = fdt_subnode_offset(boot_fdt, 0, "memory");
++	if (soff < 0) {
++		pr_warn("builtin FDT: bootloader tree has no /memory\n");
++		return fdt;
++	}
++
++	reg = fdt_getprop(boot_fdt, soff, "reg", &len);
++	if (!reg || len <= 0) {
++		pr_warn("builtin FDT: bootloader /memory has no reg\n");
++		return fdt;
++	}
++
++	doff = fdt_path_offset(fdt, "/memory");
++	if (doff < 0)
++		doff = fdt_add_subnode(fdt, 0, "memory");
++	if (doff < 0) {
++		pr_warn("builtin FDT: cannot make /memory\n");
++		return fdt;
++	}
++
++	if (fdt_setprop(fdt, doff, "device_type", "memory", sizeof("memory")) ||
++	    fdt_setprop(fdt, doff, "reg", reg, len)) {
++		pr_warn("builtin FDT: cannot write /memory\n");
++		return fdt;
++	}
++
++	pr_info("builtin FDT: took /memory from the bootloader (%d bytes of reg)\n",
++		len);
++	return fdt;
++}
++#endif /* CONFIG_ARM64_BUILTIN_FDT */
++
+ static void __init setup_machine_fdt(phys_addr_t dt_phys)
+ {
+ 	int size = 0;
+ 	void *dt_virt = fixmap_remap_fdt(dt_phys, &size, PAGE_KERNEL);
++	bool builtin = false;
+ 	const char *name;
+ 
+ 	if (dt_virt)
+ 		memblock_reserve(dt_phys, size);
+ 
++#ifdef CONFIG_ARM64_BUILTIN_FDT
++	{
++		void *own = builtin_fdt_with_memory(dt_virt);
++
++		if (own) {
++			dt_virt = own;
++			dt_phys = __pa_symbol(__builtin_fdt);
++			builtin = true;
++		} else {
++			pr_warn("builtin FDT is unusable, falling back to the bootloader's\n");
++		}
++	}
++#endif
++
+ 	/*
+ 	 * dt_virt is a fixmap address, hence __pa(dt_virt) can't be used.
+ 	 * Pass dt_phys directly.
+@@ -196,8 +279,13 @@ static void __init setup_machine_fdt(phys_addr_t dt_phys)
+ 			cpu_relax();
+ 	}
+ 
+-	/* Early fixups are done, map the FDT as read-only now */
+-	fixmap_remap_fdt(dt_phys, &size, PAGE_KERNEL_RO);
++	/*
++	 * Early fixups are done, map the FDT as read-only now. The built-in
++	 * FDT was never in the fixmap, and remapping the slot to another
++	 * physical address is a BUG() in init_pte().
++	 */
++	if (!builtin)
++		fixmap_remap_fdt(dt_phys, &size, PAGE_KERNEL_RO);
+ 
+ 	name = of_flat_dt_get_machine_name();
+ 	if (!name)
+@@ -288,8 +376,10 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+ 
+ 	early_fixmap_init();
+ 	early_ioremap_init();
++	boot_mark(0);
+ 
+ 	setup_machine_fdt(__fdt_pointer);
++	boot_mark(1);
+ 
+ 	/*
+ 	 * Initialise the static keys early as they may be enabled by the
+@@ -332,6 +422,7 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+ 	arm64_memblock_init();
+ 
+ 	paging_init();
++	boot_mark(2);
+ 
+ 	acpi_table_upgrade();
+ 
+@@ -373,6 +464,8 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+ 			"This indicates a broken bootloader or old kernel\n",
+ 			boot_args[1], boot_args[2], boot_args[3]);
+ 	}
++
++	boot_mark(3);
+ }
+ 
+ static inline bool cpu_can_disable(unsigned int cpu)
+diff --git a/include/linux/boot_marks.h b/include/linux/boot_marks.h
+new file mode 100644
+index 000000000..d76c0ccc9
+--- /dev/null
++++ b/include/linux/boot_marks.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_BOOT_MARKS_H
++#define _LINUX_BOOT_MARKS_H
++
++/*
++ * Boot progress marks for boards with no console until late in boot; see
++ * arch/arm64/kernel/boot_marks.c. The numbering is the call sites':
++ *
++ *   0  setup_arch: early fixmap up (our code runs, the framebuffer is reachable)
++ *   1  setup_arch: devicetree chosen and scanned
++ *   2  setup_arch: paging_init done
++ *   3  setup_arch: returning
++ *   4  start_kernel: mm_core_init done
++ *   5  start_kernel: calling rest_init
++ *   6  kernel_init_freeable: PID 1 running
++ *   7-14  do_initcall_level: starting level 0 (pure) .. 7 (late)
++ *   15 kernel_init: about to exec /init
++ *   16 (red) panic
++ */
++#ifdef CONFIG_BOOT_MARKS
++void boot_mark(unsigned int n);
++#else
++static inline void boot_mark(unsigned int n) { }
++#endif
++
++#endif
+diff --git a/init/main.c b/init/main.c
+index 31f2bf549..daac66c43 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -27,6 +27,7 @@
+ #include <linux/ioport.h>
+ #include <linux/init.h>
+ #include <linux/initrd.h>
++#include <linux/boot_marks.h>
+ #include <linux/memblock.h>
+ #include <linux/acpi.h>
+ #include <linux/bootconfig.h>
+@@ -1047,6 +1048,7 @@ void start_kernel(void)
+ 	sort_main_extable();
+ 	trap_init();
+ 	mm_core_init();
++	boot_mark(4);
+ 	maple_tree_init();
+ 	poking_init();
+ 	ftrace_init();
+@@ -1187,6 +1189,7 @@ void start_kernel(void)
+ 	kcsan_init();
+ 
+ 	/* Do the rest non-__init'ed, we're now alive */
++	boot_mark(5);
+ 	rest_init();
+ 
+ 	/*
+@@ -1413,6 +1416,8 @@ static void __init do_initcall_level(int level, char *command_line)
+ {
+ 	initcall_entry_t *fn;
+ 
++	boot_mark(7 + level);
++
+ 	parse_args(initcall_level_names[level],
+ 		   command_line, __start___param,
+ 		   __stop___param - __start___param,
+@@ -1587,6 +1592,7 @@ static int __ref kernel_init(void *unused)
+ 
+ 	do_sysctl_args();
+ 
++	boot_mark(15);
+ 	if (ramdisk_execute_command) {
+ 		ret = run_init_process(ramdisk_execute_command);
+ 		if (!ret)
+@@ -1645,6 +1651,8 @@ void __init console_on_rootfs(void)
+ 
+ static noinline void __init kernel_init_freeable(void)
+ {
++	boot_mark(6);
++
+ 	/* Now the scheduler is fully set up and can do blocking allocations */
+ 	gfp_allowed_mask = __GFP_BITS_MASK;
+ 

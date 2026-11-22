@@ -1,0 +1,36 @@
+--- a/src/wayland/input_method/input_method_handle.rs
++++ b/src/wayland/input_method/input_method_handle.rs
+@@ -100,6 +100,11 @@
+         keyboard.grab.is_some()
+     }
+ 
++    /// TB520FU: return latest surface-local text_input_v3 cursor rectangle even without a Wayland popup.
++    pub fn text_input_rectangle(&self) -> Rectangle<i32, Logical> {
++        self.inner.lock().unwrap().popup_handle.rectangle
++    }
++
+     pub(crate) fn set_text_input_rectangle<D: SeatHandler + 'static>(
+         &self,
+         state: &mut D,
+@@ -149,6 +154,7 @@
+     /// The `done` is always send when deactivating IME.
+     pub(crate) fn deactivate_input_method<D: SeatHandler + 'static>(&self, state: &mut D) {
+         self.with_input_method(|im| {
++            im.popup_handle.rectangle = Rectangle::default();
+             if let Some(instance) = im.instance.as_mut() {
+                 instance.object.deactivate();
+                 instance.done();
+--- a/src/wayland/text_input/text_input_handle.rs
++++ b/src/wayland/text_input/text_input_handle.rs
+@@ -94,6 +94,11 @@
+         self.inner.lock().unwrap().focus.clone()
+     }
+ 
++    /// TB520FU: true when the focused surface currently has an enabled zwp_text_input_v3.
++    pub fn has_active_text_input(&self) -> bool {
++        self.inner.lock().unwrap().active_text_input_id.is_some()
++    }
++
+     /// Advance the focus for the client to `surface`.
+     ///
+     /// This doesn't send any 'enter' or 'leave' events.

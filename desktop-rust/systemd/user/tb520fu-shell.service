@@ -8,6 +8,7 @@ Conflicts=tb520fu-mute-led.service
 
 [Service]
 Type=simple
+Slice=session.slice
 ExecStart=/usr/local/bin/tb520fu-shell
 Restart=always
 RestartSec=1

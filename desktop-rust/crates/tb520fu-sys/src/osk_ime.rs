@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
+
+use crate::config;
 
 pub const OSK_MODE_IDS: [&str; 3] = ["dock", "split", "float"];
 pub const OSK_MODE_LABELS: [&str; 3] = ["整块停靠", "三段分裂", "自由悬浮"];
@@ -42,69 +44,33 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/home/debian"))
 }
 
-fn osk_json_path() -> PathBuf {
-    home_dir().join(".config/tb520fu/osk.json")
-}
-
 fn fcitx_cfg_path() -> PathBuf {
     home_dir().join(".config/fcitx5/config")
 }
 
 pub fn load_osk_ime_state() -> OskImeState {
-    let mut st = OskImeState::default();
-    if let Ok(raw) = fs::read_to_string(osk_json_path()) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(ap) = val.get("auto_popup").and_then(|v| v.as_bool()) {
-                st.auto_popup = ap;
-            }
-            if let Some(m) = val.get("mode").and_then(|v| v.as_str()) {
-                st.mode_idx = match m.to_ascii_lowercase().as_str() {
-                    "split" => 1,
-                    "float" => 2,
-                    _ => 0,
-                };
-            }
-            if let Some(on) = val.get("sound_on").and_then(|v| v.as_bool()) {
-                st.sound_on = on;
-            }
-            if let Some(snd) = val.get("sound").and_then(|v| v.as_str()) {
-                st.sound_idx = OSK_SOUND_IDS.iter().position(|&s| s == snd).unwrap_or(0);
-            }
-        }
+    let cfg = config::load_or_migrate();
+    let mode_idx = match cfg.osk.mode.to_ascii_lowercase().as_str() {
+        "split" => 1,
+        "float" => 2,
+        _ => 0,
+    };
+    let sound_idx = OSK_SOUND_IDS
+        .iter()
+        .position(|&s| s == cfg.osk.sound)
+        .unwrap_or(0);
+    OskImeState {
+        auto_popup: cfg.osk.auto_popup,
+        mode_idx,
+        sound_on: cfg.osk.sound_on,
+        sound_idx,
+        ime_trigger_idx: cfg.ime_trigger_idx(),
     }
-    if let Ok(fc_raw) = fs::read_to_string(fcitx_cfg_path()) {
-        st.ime_trigger_idx = parse_fcitx_trigger_idx(&fc_raw);
-    }
-    st
 }
 
 pub fn merge_osk_json_field(existing_raw: &str, key: &str, val: serde_json::Value) -> String {
     let mut map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(existing_raw)
-        .unwrap_or_else(|_| {
-            serde_json::json!({
-                "skin": "glass-dark",
-                "accent": "blue",
-                "auto_popup": true,
-                "mode": "dock",
-                "hadj": 1.0,
-                "vol": 5,
-                "haptic_level": 3,
-                "sound": "std",
-                "sound_on": true,
-                "bubble": true,
-                "flick": true,
-                "cursor_swipe": true,
-                "tap_glow": true,
-                "sym_lock": false,
-                "float_x": 560,
-                "float_y": 360,
-                "pinned": [],
-                "recent_emoji": []
-            })
-            .as_object()
-            .cloned()
-            .unwrap_or_default()
-        });
+        .unwrap_or_default();
     map.insert(key.to_string(), val);
     serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".into())
 }
@@ -114,8 +80,31 @@ pub async fn set_osk_field_and_reload(
     key: &str,
     val: serde_json::Value,
 ) -> bool {
-    let path = osk_json_path();
-    if update_osk_file(&path, key, val).is_err() {
+    let ok = config::mutate(|c| match key {
+        "auto_popup" => {
+            if let Some(b) = val.as_bool() {
+                c.osk.auto_popup = b;
+            }
+        }
+        "mode" => {
+            if let Some(s) = val.as_str() {
+                c.osk.mode = s.to_ascii_lowercase();
+            }
+        }
+        "sound_on" => {
+            if let Some(b) = val.as_bool() {
+                c.osk.sound_on = b;
+            }
+        }
+        "sound" => {
+            if let Some(s) = val.as_str() {
+                c.osk.sound = s.to_string();
+            }
+        }
+        _ => {}
+    })
+    .is_ok();
+    if !ok {
         return false;
     }
     if let Some(conn) = session_bus {
@@ -130,17 +119,6 @@ pub async fn set_osk_field_and_reload(
             .await;
     }
     true
-}
-
-fn update_osk_file(path: &Path, key: &str, val: serde_json::Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let existing = fs::read_to_string(path).unwrap_or_default();
-    let next = merge_osk_json_field(&existing, key, val);
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, next).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 pub fn osk_mode_json_value(mode_idx: usize) -> serde_json::Value {
@@ -229,17 +207,29 @@ pub fn update_fcitx_trigger_ini(raw: &str, trigger_idx: usize) -> String {
     res
 }
 
-pub fn save_fcitx_trigger(trigger_idx: usize) -> Result<(), String> {
+/// Synchronize `~/.config/fcitx5/config` trigger hotkey without mutating `config.toml`.
+/// Serialized + idempotent: skips rewrite & `fcitx5-remote -r` when the INI already matches.
+pub fn sync_fcitx_trigger_ini(trigger_idx: usize) -> Result<(), String> {
+    let _lock = config::acquire_reconcile_lock("fcitx");
     let path = fcitx_cfg_path();
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let updated = update_fcitx_trigger_ini(&existing, trigger_idx);
+    if existing == updated {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    let updated = update_fcitx_trigger_ini(&existing, trigger_idx);
     let tmp = path.with_extension("config.tmp");
     fs::write(&tmp, updated).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
     let _ = Command::new("fcitx5-remote").arg("-r").status();
+    Ok(())
+}
+
+pub fn save_fcitx_trigger(trigger_idx: usize) -> Result<(), String> {
+    sync_fcitx_trigger_ini(trigger_idx)?;
+    let _ = config::mutate(|c| c.set_ime_trigger_idx(trigger_idx));
     Ok(())
 }
 

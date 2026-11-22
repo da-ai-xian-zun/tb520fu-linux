@@ -19,8 +19,8 @@ use crate::sys_state::{
     connect_wifi_ssid, connect_wifi_with_password, is_bt_discovering, media_cmd, set_autobright,
     set_brightness_pct, set_bt_discovery, set_bt_enabled, set_charge_limit, set_volume_pct,
     set_wifi_enabled, sync_display_ctm_and_hz, system_poweroff, system_reboot,
-    system_reboot_android, toggle_bt_device_mac, toggle_torch, trigger_wifi_scan, DesktopApp,
-    ShellPrefs, SysSnapshot,
+    system_reboot_android, toggle_bt_device_mac, toggle_mute, toggle_torch, trigger_wifi_scan,
+    DesktopApp, ShellPrefs, SysSnapshot,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,24 +42,125 @@ pub enum CurtainEffect {
     ToggleQuickNote,
     LockScreen,
     StartStandby,
+    PrefsVisualChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QuickToggleId {
+pub enum QuickToggleId {
     AutoRotate,
     AutoBrightness,
+    KeepAwake,
     HighRefresh,
     BypassPower,
     Dnd,
     Torch,
-    StandbyDisplay,
     VirtualKeyboard,
+    StandbyDisplay,
+    NightLight,
+    ReadingMode,
+    DarkMode,
+    Hdr,
+    AspectScale,
+    Mute,
+    ScreenshotAnnot,
+    QuickNote,
+    PenOrb,
+    PenCorners,
+    Clipboard,
+    LockScreen,
+}
+
+impl QuickToggleId {
+    pub const ALL: [Self; 21] = [
+        Self::AutoRotate,
+        Self::AutoBrightness,
+        Self::KeepAwake,
+        Self::HighRefresh,
+        Self::BypassPower,
+        Self::Dnd,
+        Self::Torch,
+        Self::VirtualKeyboard,
+        Self::StandbyDisplay,
+        Self::NightLight,
+        Self::ReadingMode,
+        Self::DarkMode,
+        Self::Hdr,
+        Self::AspectScale,
+        Self::Mute,
+        Self::ScreenshotAnnot,
+        Self::QuickNote,
+        Self::PenOrb,
+        Self::PenCorners,
+        Self::Clipboard,
+        Self::LockScreen,
+    ];
+
+    pub fn as_id(self) -> &'static str {
+        match self {
+            Self::AutoRotate => "auto_rotate",
+            Self::AutoBrightness => "auto_brightness",
+            Self::KeepAwake => "keep_awake",
+            Self::HighRefresh => "high_refresh",
+            Self::BypassPower => "bypass_power",
+            Self::Dnd => "dnd",
+            Self::Torch => "torch",
+            Self::VirtualKeyboard => "virtual_keyboard",
+            Self::StandbyDisplay => "standby_display",
+            Self::NightLight => "night_light",
+            Self::ReadingMode => "reading_mode",
+            Self::DarkMode => "dark_mode",
+            Self::Hdr => "hdr",
+            Self::AspectScale => "aspect_scale",
+            Self::Mute => "mute",
+            Self::ScreenshotAnnot => "screenshot_annot",
+            Self::QuickNote => "quick_note",
+            Self::PenOrb => "pen_orb",
+            Self::PenCorners => "pen_corners",
+            Self::Clipboard => "clipboard",
+            Self::LockScreen => "lock_screen",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|q| q.as_id() == s.trim())
+    }
+
+    pub fn meta(self, sys: &SysSnapshot, prefs: &ShellPrefs) -> (&'static str, &'static str, bool) {
+        match self {
+            Self::AutoRotate => ("rotate", "自动旋转", prefs.auto_rotate),
+            Self::AutoBrightness => ("auto_brightness", "自动亮度", sys.autobright),
+            Self::KeepAwake => ("coffee", "屏幕常亮", prefs.keep_awake),
+            Self::HighRefresh => ("refresh_hz", "高刷新率", prefs.high_refresh),
+            Self::BypassPower => ("bypass_power", "旁路供电", sys.charge_limit < 100),
+            Self::Dnd => ("moon_dnd", "勿扰模式", prefs.dnd),
+            Self::Torch => ("torch", "手电筒", sys.torch),
+            Self::VirtualKeyboard => ("keyboard", "虚拟键盘", false),
+            Self::StandbyDisplay => ("photo_frame", "待机显示", prefs.standby_companion),
+            Self::NightLight => ("eye", "护眼模式", prefs.night_light),
+            Self::ReadingMode => ("book", "阅读模式", prefs.reading_mode),
+            Self::DarkMode => ("theme", "深色模式", !prefs.skin.is_light()),
+            Self::Hdr => ("hdr", "HDR 显示", prefs.dsi_hdr),
+            Self::AspectScale => ("expand", "等比窗口", prefs.aspect_locked_presets),
+            Self::Mute => ("volume_off", "静音", sys.muted),
+            Self::ScreenshotAnnot => ("screenshot", "截屏批注", false),
+            Self::QuickNote => ("note", "快速便签", false),
+            Self::PenOrb => ("stylus_orb", "手写笔球", prefs.pen_orb),
+            Self::PenCorners => ("corner_swipe", "角落手势", prefs.pen_corners),
+            Self::Clipboard => ("clipboard", "剪贴板", false),
+            Self::LockScreen => ("lock", "锁屏", false),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 enum CcHit {
     PortraitTab(PortraitTab),
+    HeaderTileEditToggle,
     HeaderPowerToggle,
+    TileEditSelectOrSwap(usize),
+    TileEditRemove(QuickToggleId),
+    TileEditAdd(QuickToggleId),
+    TileEditReset,
     PowerReboot,
     PowerRebootAndroid,
     PowerShutdown,
@@ -138,12 +239,15 @@ pub struct Curtain {
     pub power_open: bool,
     pub power_spring: Spring1D,
     android_confirm_until: Option<Instant>,
+    pub edit_tiles_open: bool,
+    edit_selected_idx: Option<usize>,
     pub wifi_open: bool,
     pub bt_open: bool,
     pub wifi_spring: Spring1D,
     pub bt_spring: Spring1D,
     pub wifi_pw_ssid: Option<String>,
     pub wifi_pw_buf: String,
+    pub wifi_pw_caret_rect: Option<(i32, i32, i32, i32)>,
     wifi_scan_until: Option<Instant>,
     wifi_connecting: Option<(String, Instant)>,
     bt_connecting: Option<(String, bool, Instant)>,
@@ -198,12 +302,15 @@ impl Curtain {
             power_open: false,
             power_spring,
             android_confirm_until: None,
+            edit_tiles_open: false,
+            edit_selected_idx: None,
             wifi_open: false,
             bt_open: false,
             wifi_spring,
             bt_spring,
             wifi_pw_ssid: None,
             wifi_pw_buf: String::new(),
+            wifi_pw_caret_rect: None,
             wifi_scan_until: None,
             wifi_connecting: None,
             bt_connecting: None,
@@ -278,6 +385,8 @@ impl Curtain {
         self.power_open = false;
         self.power_spring.set_target(0.0);
         self.android_confirm_until = None;
+        self.edit_tiles_open = false;
+        self.edit_selected_idx = None;
         self.wifi_pw_ssid = None;
         self.wifi_pw_buf.clear();
         if self.bt_open {
@@ -603,6 +712,8 @@ impl Curtain {
         (self.portrait_tab as u8).hash(&mut h);
         self.power_open.hash(&mut h);
         self.android_confirm_until.is_some().hash(&mut h);
+        self.edit_tiles_open.hash(&mut h);
+        self.edit_selected_idx.hash(&mut h);
         self.wifi_open.hash(&mut h);
         self.bt_open.hash(&mut h);
         self.wifi_pw_ssid.hash(&mut h);
@@ -631,9 +742,15 @@ impl Curtain {
         (prefs.launch_mode as u8).hash(&mut h);
         prefs.auto_rotate.hash(&mut h);
         prefs.dnd.hash(&mut h);
+        prefs.keep_awake.hash(&mut h);
+        prefs.dsi_hdr.hash(&mut h);
+        prefs.aspect_locked_presets.hash(&mut h);
+        prefs.pen_orb.hash(&mut h);
+        prefs.pen_corners.hash(&mut h);
+        prefs.cc_tiles.hash(&mut h);
         prefs.night_light.hash(&mut h);
         prefs.reading_mode.hash(&mut h);
-        prefs.high_refresh_144.hash(&mut h);
+        prefs.high_refresh.hash(&mut h);
         sys.charge_limit.hash(&mut h);
         (self.app_menu.category as u8).hash(&mut h);
         self.app_menu.query.hash(&mut h);
@@ -1082,6 +1199,7 @@ impl Curtain {
 
         let media_h = 68.0_f32;
         let toggles = build_quick_toggles(sys, prefs);
+        let inactive_toggles = build_inactive_toggles(sys, prefs);
         let qt_cols = 4usize;
         let qt_rows = toggles.len().div_ceil(qt_cols).max(1);
         let qt_pad_y = 13.0_f32;
@@ -1092,18 +1210,34 @@ impl Curtain {
             + (qt_rows as f32) * qt_row_h
             + ((qt_rows.saturating_sub(1)) as f32) * qt_row_gap;
 
-        let content_h = header_h
-            + power_cur_h
-            + vgap
-            + hero_card_h
-            + wifi_cur_h
-            + bt_cur_h
-            + vgap
-            + sliders_total_h
-            + vgap
-            + media_h
-            + vgap
-            + qt_box_h;
+        let edit_hdr_h = 34.0_f32;
+        let edit_act_box_h = 36.0 + qt_box_h;
+        let inact_rows = inactive_toggles.len().div_ceil(qt_cols).max(1);
+        let edit_inact_grid_h = if inactive_toggles.is_empty() {
+            54.0
+        } else {
+            2.0 * qt_pad_y
+                + (inact_rows as f32) * qt_row_h
+                + ((inact_rows.saturating_sub(1)) as f32) * qt_row_gap
+        };
+        let edit_inact_box_h = 36.0 + edit_inact_grid_h;
+
+        let content_h = if self.edit_tiles_open {
+            header_h + power_cur_h + vgap + edit_hdr_h + vgap + edit_act_box_h + vgap + edit_inact_box_h
+        } else {
+            header_h
+                + power_cur_h
+                + vgap
+                + hero_card_h
+                + wifi_cur_h
+                + bt_cur_h
+                + vgap
+                + sliders_total_h
+                + vgap
+                + media_h
+                + vgap
+                + qt_box_h
+        };
         let natural_panel_h = content_h + 2.0 * pad;
         let panel_h = natural_panel_h.min(max_h);
 
@@ -1119,7 +1253,7 @@ impl Curtain {
         let ix = col_x + pad;
         let mut cy = top_y + pad - self.cc_scroll;
 
-        // --- Block 1: Stacked Clock + Date Header (`.phead`) + Single Power Button (`电源键`) ---
+        // --- Block 1: Stacked Clock + Date Header (`.phead`) + Edit (`编辑`) + Power (`电源键`) ---
         text.draw_in_rect(
             canvas,
             &sys.time_hm,
@@ -1143,6 +1277,27 @@ impl Curtain {
             pal.ink3.with_alpha(alpha),
             Align::Left,
         );
+
+        let edit_btn = RectF::new(ix + iw - 84.0, cy + 25.0, 38.0, 38.0);
+        if self.edit_tiles_open {
+            canvas.fill_round_rect(edit_btn, 19.0, pal.acc.with_alpha(alpha));
+        } else {
+            canvas.fill_round_rect(edit_btn, 19.0, pal.chip.with_alpha(alpha));
+            canvas.stroke_round_rect(edit_btn, 19.0, 1.0, pal.sep.with_alpha(alpha));
+        }
+        icons.draw(
+            canvas,
+            if self.edit_tiles_open { "check" } else { "edit" },
+            edit_btn.inset(10.0, 10.0),
+            if self.edit_tiles_open {
+                Rgba::WHITE.with_alpha(alpha)
+            } else {
+                pal.ink.with_alpha(0.92 * alpha)
+            },
+            2.0,
+        );
+        self.push_clipped_hit(edit_btn, body_clip, CcHit::HeaderTileEditToggle);
+
         let pwr_btn = RectF::new(ix + iw - 38.0, cy + 25.0, 38.0, 38.0);
         if self.power_open {
             canvas.fill_round_rect(pwr_btn, 19.0, Rgba::hex(0xef4444).with_alpha(alpha));
@@ -1314,6 +1469,215 @@ impl Curtain {
             cy += vis_h;
         }
         cy += vgap;
+
+        // --- Optional Android-style Quick Settings Tile Editor Mode ---
+        if self.edit_tiles_open {
+            self.vol_rect = RectF::default();
+            self.bri_rect = RectF::default();
+
+            text.draw_in_rect(
+                canvas,
+                "编辑快捷开关",
+                RectF::new(ix + 2.0, cy, 150.0, edit_hdr_h),
+                14.5,
+                FontWeight::SemiBold,
+                pal.ink.with_alpha(alpha),
+                Align::Left,
+            );
+            let done_r = RectF::new(ix + iw - 58.0, cy + 2.0, 58.0, 30.0);
+            let reset_r = RectF::new(done_r.x - 64.0, cy + 2.0, 58.0, 30.0);
+            canvas.fill_round_rect(reset_r, 15.0, pal.chip.with_alpha(alpha));
+            canvas.stroke_round_rect(reset_r, 15.0, 1.0, pal.sep.with_alpha(alpha));
+            text.draw_in_rect(
+                canvas,
+                "重置",
+                reset_r,
+                12.5,
+                FontWeight::SemiBold,
+                pal.ink.with_alpha(alpha),
+                Align::Center,
+            );
+            self.push_clipped_hit(reset_r, body_clip, CcHit::TileEditReset);
+
+            canvas.fill_round_rect(done_r, 15.0, pal.acc.with_alpha(alpha));
+            text.draw_in_rect(
+                canvas,
+                "完成",
+                done_r,
+                12.5,
+                FontWeight::SemiBold,
+                Rgba::WHITE.with_alpha(alpha),
+                Align::Center,
+            );
+            self.push_clipped_hit(done_r, body_clip, CcHit::HeaderTileEditToggle);
+            cy += edit_hdr_h + vgap;
+
+            // Active Tiles Card (`已启用 · 点按调序，点 − 移除`)
+            let act_card = RectF::new(ix, cy, iw, edit_act_box_h);
+            canvas.fill_round_rect(act_card, 24.0, pal.card.with_alpha(alpha));
+            canvas.stroke_round_rect(act_card, 24.0, 1.0, pal.sep.with_alpha(alpha));
+            text.draw_in_rect(
+                canvas,
+                if self.edit_selected_idx.is_some() {
+                    "已启用 · 点目标位置移动，点右上 − 移除"
+                } else {
+                    "已启用 · 点图标选中调序，点右上 − 移除"
+                },
+                RectF::new(act_card.x + 16.0, act_card.y + 10.0, iw - 32.0, 22.0),
+                12.2,
+                FontWeight::Medium,
+                if self.edit_selected_idx.is_some() {
+                    pal.acc.with_alpha(alpha)
+                } else {
+                    pal.ink3.with_alpha(alpha)
+                },
+                Align::Left,
+            );
+
+            let grid_x = act_card.x + qt_pad_x;
+            let grid_w = act_card.w - 2.0 * qt_pad_x;
+            let cell_w = grid_w / (qt_cols as f32);
+            let orb_sz = 50.0_f32;
+            let can_remove = toggles.len() > 1;
+            for (ti, &(qid, ic, lbl, _active)) in toggles.iter().enumerate() {
+                let row = ti / qt_cols;
+                let col = ti % qt_cols;
+                let tx = grid_x + (col as f32) * cell_w;
+                let ty = act_card.y + 36.0 + qt_pad_y + (row as f32) * (qt_row_h + qt_row_gap);
+                let orb_r = RectF::new(tx + (cell_w - orb_sz) * 0.5, ty, orb_sz, orb_sz);
+                let selected = self.edit_selected_idx == Some(ti);
+
+                if selected {
+                    canvas.fill_round_rect(orb_r, orb_sz * 0.5, pal.acc.with_alpha(alpha));
+                    canvas.stroke_round_rect(
+                        orb_r.inset(-2.5, -2.5),
+                        (orb_sz + 5.0) * 0.5,
+                        2.0,
+                        pal.acc.with_alpha(alpha),
+                    );
+                } else {
+                    canvas.fill_round_rect(orb_r, orb_sz * 0.5, pal.chip.with_alpha(alpha));
+                    canvas.stroke_round_rect(orb_r, orb_sz * 0.5, 1.0, pal.sep.with_alpha(alpha));
+                }
+                icons.draw(
+                    canvas,
+                    ic,
+                    orb_r.inset(14.0, 14.0),
+                    if selected {
+                        Rgba::WHITE.with_alpha(alpha)
+                    } else {
+                        pal.ink.with_alpha(0.90 * alpha)
+                    },
+                    1.95,
+                );
+                text.draw_in_rect(
+                    canvas,
+                    lbl,
+                    RectF::new(tx - 2.0, orb_r.y + orb_sz + 4.0, cell_w + 4.0, 18.0),
+                    12.2,
+                    FontWeight::Medium,
+                    pal.ink.with_alpha(alpha),
+                    Align::Center,
+                );
+                self.push_clipped_hit(
+                    RectF::new(tx, ty, cell_w, qt_row_h),
+                    body_clip,
+                    CcHit::TileEditSelectOrSwap(ti),
+                );
+
+                if can_remove {
+                    let badge_r = RectF::new(orb_r.x + orb_sz - 16.0, orb_r.y - 3.0, 20.0, 20.0);
+                    canvas.fill_round_rect(
+                        badge_r,
+                        10.0,
+                        Rgba::hex(0xef4444).with_alpha(0.92 * alpha),
+                    );
+                    icons.draw(
+                        canvas,
+                        "minus",
+                        badge_r.inset(5.0, 5.0),
+                        Rgba::WHITE.with_alpha(alpha),
+                        2.3,
+                    );
+                    // Push remove hit AFTER select hit so `rev()` hit-test prioritizes the `−` badge!
+                    self.push_clipped_hit(
+                        badge_r.inset(-4.0, -4.0),
+                        body_clip,
+                        CcHit::TileEditRemove(qid),
+                    );
+                }
+            }
+            cy += edit_act_box_h + vgap;
+
+            // Inactive Pool Card (`更多开关 · 点击添加`)
+            let inact_card = RectF::new(ix, cy, iw, edit_inact_box_h);
+            canvas.fill_round_rect(inact_card, 24.0, pal.card.with_alpha(alpha));
+            canvas.stroke_round_rect(inact_card, 24.0, 1.0, pal.sep.with_alpha(alpha));
+            text.draw_in_rect(
+                canvas,
+                "更多开关 · 点击添加",
+                RectF::new(inact_card.x + 16.0, inact_card.y + 10.0, iw - 32.0, 22.0),
+                12.2,
+                FontWeight::Medium,
+                pal.ink3.with_alpha(alpha),
+                Align::Left,
+            );
+            if inactive_toggles.is_empty() {
+                text.draw_in_rect(
+                    canvas,
+                    "全部开关均已添加至面板",
+                    RectF::new(inact_card.x, inact_card.y + 36.0, iw, 44.0),
+                    12.6,
+                    FontWeight::Normal,
+                    pal.ink3.with_alpha(alpha),
+                    Align::Center,
+                );
+            } else {
+                for (ti, &(qid, ic, lbl, _)) in inactive_toggles.iter().enumerate() {
+                    let row = ti / qt_cols;
+                    let col = ti % qt_cols;
+                    let tx = grid_x + (col as f32) * cell_w;
+                    let ty =
+                        inact_card.y + 36.0 + qt_pad_y + (row as f32) * (qt_row_h + qt_row_gap);
+                    let orb_r = RectF::new(tx + (cell_w - orb_sz) * 0.5, ty, orb_sz, orb_sz);
+
+                    canvas.fill_round_rect(orb_r, orb_sz * 0.5, pal.chip.with_alpha(alpha));
+                    icons.draw(
+                        canvas,
+                        ic,
+                        orb_r.inset(14.0, 14.0),
+                        pal.ink.with_alpha(0.84 * alpha),
+                        1.95,
+                    );
+                    let badge_r = RectF::new(orb_r.x + orb_sz - 16.0, orb_r.y - 3.0, 20.0, 20.0);
+                    canvas.fill_round_rect(badge_r, 10.0, pal.acc.with_alpha(0.92 * alpha));
+                    icons.draw(
+                        canvas,
+                        "plus",
+                        badge_r.inset(4.8, 4.8),
+                        Rgba::WHITE.with_alpha(alpha),
+                        2.2,
+                    );
+                    text.draw_in_rect(
+                        canvas,
+                        lbl,
+                        RectF::new(tx - 2.0, orb_r.y + orb_sz + 4.0, cell_w + 4.0, 18.0),
+                        12.2,
+                        FontWeight::Normal,
+                        pal.ink3.with_alpha(alpha),
+                        Align::Center,
+                    );
+                    self.push_clipped_hit(
+                        RectF::new(tx, ty, cell_w, qt_row_h),
+                        body_clip,
+                        CcHit::TileEditAdd(qid),
+                    );
+                }
+            }
+
+            canvas.set_clip_round_rect(None);
+            return;
+        }
 
         // --- Block 2: Same-Row Wi-Fi + Bluetooth Hero Cards (`1fr : 1fr`) ---
         let left_w = ((iw - hero_gap) * 0.5).round();
@@ -1583,11 +1947,19 @@ impl Curtain {
                                 pal.acc.with_alpha(alpha * wp),
                             );
                             let pw_empty = self.wifi_pw_buf.is_empty();
+                            let pw_dots = "•".repeat(self.wifi_pw_buf.chars().count());
                             let pw_disp = if pw_empty {
                                 "输入 Wi-Fi 密码…".to_string()
                             } else {
-                                format!("{}|", "•".repeat(self.wifi_pw_buf.chars().count()))
+                                format!("{pw_dots}|")
                             };
+                            let (pw_w, _) =
+                                text.measure(&pw_dots, 12.6, FontWeight::Medium, canvas.scale);
+                            let cx = (inp_r.x + 11.0 + pw_w)
+                                .min(inp_r.x + inp_r.w - 14.0)
+                                .round() as i32;
+                            self.wifi_pw_caret_rect =
+                                Some((cx, (inp_r.y + 6.0).round() as i32, 2, 24));
                             text.draw_in_rect(
                                 canvas,
                                 &pw_disp,
@@ -1951,7 +2323,7 @@ impl Curtain {
             } else {
                 sys.media_artist.as_str()
             };
-            text.draw_in_rect(
+            text.draw_ellipsized(
                 canvas,
                 m_title,
                 RectF::new(art_r.x + 56.0, mr.y + 15.0, mr.w - 196.0, 22.0),
@@ -1960,7 +2332,7 @@ impl Curtain {
                 pal.ink.with_alpha(alpha),
                 Align::Left,
             );
-            text.draw_in_rect(
+            text.draw_ellipsized(
                 canvas,
                 m_sub,
                 RectF::new(art_r.x + 56.0, mr.y + 37.0, mr.w - 196.0, 19.0),
@@ -2544,12 +2916,24 @@ impl Curtain {
                     CcHit::QuickToggle(
                         QuickToggleId::AutoRotate
                         | QuickToggleId::AutoBrightness
-                        | QuickToggleId::HighRefresh,
+                        | QuickToggleId::HighRefresh
+                        | QuickToggleId::NightLight
+                        | QuickToggleId::ReadingMode
+                        | QuickToggleId::DarkMode
+                        | QuickToggleId::Hdr
+                        | QuickToggleId::AspectScale,
                     ) => Some("display"),
                     CcHit::QuickToggle(
-                        QuickToggleId::BypassPower | QuickToggleId::StandbyDisplay,
+                        QuickToggleId::KeepAwake
+                        | QuickToggleId::BypassPower
+                        | QuickToggleId::StandbyDisplay,
                     ) => Some("power"),
-                    CcHit::QuickToggle(QuickToggleId::VirtualKeyboard) => Some("pen"),
+                    CcHit::QuickToggle(
+                        QuickToggleId::VirtualKeyboard
+                        | QuickToggleId::PenOrb
+                        | QuickToggleId::PenCorners,
+                    ) => Some("pen"),
+                    CcHit::QuickToggle(QuickToggleId::Mute) => Some("sound"),
                     CcHit::QuickToggle(QuickToggleId::Dnd) => Some("notif"),
                     CcHit::QuickToggle(QuickToggleId::Torch) => Some("sys"),
                     _ => None,
@@ -2585,6 +2969,74 @@ impl Curtain {
         match hit {
             CcHit::PortraitTab(t) => {
                 self.portrait_tab = t;
+            }
+            CcHit::HeaderTileEditToggle => {
+                crate::sys_state::request_gpu_boost(450);
+                self.edit_tiles_open = !self.edit_tiles_open;
+                self.edit_selected_idx = None;
+                self.cc_scroll = 0.0;
+                if self.edit_tiles_open {
+                    self.wifi_open = false;
+                    self.wifi_spring.set_target(0.0);
+                    self.bt_open = false;
+                    self.bt_spring.set_target(0.0);
+                    set_bt_discovery(false);
+                    self.wifi_pw_ssid = None;
+                    self.wifi_pw_buf.clear();
+                    return CurtainEffect::HideInlineOsk;
+                }
+            }
+            CcHit::TileEditSelectOrSwap(idx) => {
+                let mut cur = tb520fu_sys::config::normalize_cc_tiles(&prefs.cc_tiles);
+                if idx < cur.len() {
+                    match self.edit_selected_idx {
+                        None => {
+                            self.edit_selected_idx = Some(idx);
+                        }
+                        Some(prev) if prev == idx => {
+                            self.edit_selected_idx = None;
+                        }
+                        Some(prev) if prev < cur.len() => {
+                            let item = cur.remove(prev);
+                            cur.insert(idx, item);
+                            self.edit_selected_idx = None;
+                            prefs.cc_tiles = cur;
+                            prefs.save();
+                        }
+                        Some(_) => {
+                            self.edit_selected_idx = Some(idx);
+                        }
+                    }
+                }
+            }
+            CcHit::TileEditRemove(qid) => {
+                let mut cur = tb520fu_sys::config::normalize_cc_tiles(&prefs.cc_tiles);
+                if cur.len() > 1 {
+                    cur.retain(|id| id != qid.as_id());
+                    if !cur.is_empty() {
+                        prefs.cc_tiles = cur;
+                        self.edit_selected_idx = None;
+                        prefs.save();
+                    }
+                }
+            }
+            CcHit::TileEditAdd(qid) => {
+                let mut cur = tb520fu_sys::config::normalize_cc_tiles(&prefs.cc_tiles);
+                let id_str = qid.as_id().to_string();
+                if !cur.contains(&id_str) {
+                    cur.push(id_str);
+                    prefs.cc_tiles = cur;
+                    self.edit_selected_idx = None;
+                    prefs.save();
+                }
+            }
+            CcHit::TileEditReset => {
+                prefs.cc_tiles = tb520fu_sys::config::DEFAULT_CC_TILES
+                    .iter()
+                    .map(|&s| s.to_string())
+                    .collect();
+                self.edit_selected_idx = None;
+                prefs.save();
             }
             CcHit::HeaderPowerToggle => {
                 crate::sys_state::request_gpu_boost(450);
@@ -2774,8 +3226,13 @@ impl Curtain {
                 sys.autobright = !sys.autobright;
                 set_autobright(sys.autobright);
             }
+            QuickToggleId::KeepAwake => {
+                prefs.keep_awake = !prefs.keep_awake;
+                prefs.save();
+                return CurtainEffect::PrefsVisualChanged;
+            }
             QuickToggleId::HighRefresh => {
-                prefs.high_refresh_144 = !prefs.high_refresh_144;
+                prefs.high_refresh = !prefs.high_refresh;
                 prefs.save();
                 sync_display_ctm_and_hz(prefs, sys.pen_hover);
             }
@@ -2806,6 +3263,60 @@ impl Curtain {
             QuickToggleId::VirtualKeyboard => {
                 self.close();
                 return CurtainEffect::ToggleOsk;
+            }
+            QuickToggleId::NightLight => {
+                prefs.night_light = !prefs.night_light;
+                prefs.save();
+                sync_display_ctm_and_hz(prefs, sys.pen_hover);
+            }
+            QuickToggleId::ReadingMode => {
+                prefs.reading_mode = !prefs.reading_mode;
+                prefs.save();
+                sync_display_ctm_and_hz(prefs, sys.pen_hover);
+            }
+            QuickToggleId::DarkMode => {
+                prefs.skin = prefs.skin.toggle_night();
+                prefs.save();
+                return CurtainEffect::PrefsVisualChanged;
+            }
+            QuickToggleId::Hdr => {
+                prefs.dsi_hdr = !prefs.dsi_hdr;
+                prefs.save();
+            }
+            QuickToggleId::AspectScale => {
+                prefs.aspect_locked_presets = !prefs.aspect_locked_presets;
+                prefs.save();
+                return CurtainEffect::PrefsVisualChanged;
+            }
+            QuickToggleId::Mute => {
+                sys.muted = !sys.muted;
+                toggle_mute();
+            }
+            QuickToggleId::ScreenshotAnnot => {
+                self.close();
+                return CurtainEffect::StartScreenshotAnnot;
+            }
+            QuickToggleId::QuickNote => {
+                self.close();
+                return CurtainEffect::ToggleQuickNote;
+            }
+            QuickToggleId::PenOrb => {
+                prefs.pen_orb = !prefs.pen_orb;
+                prefs.save();
+                return CurtainEffect::PrefsVisualChanged;
+            }
+            QuickToggleId::PenCorners => {
+                prefs.pen_corners = !prefs.pen_corners;
+                prefs.save();
+                return CurtainEffect::PrefsVisualChanged;
+            }
+            QuickToggleId::Clipboard => {
+                self.close();
+                return CurtainEffect::OpenOskClipboard;
+            }
+            QuickToggleId::LockScreen => {
+                self.close();
+                return CurtainEffect::LockScreen;
             }
         }
         CurtainEffect::None
@@ -2847,22 +3358,39 @@ fn build_bt_drawer_items(sys: &SysSnapshot) -> Vec<crate::sys_state::BtPeriphera
 fn build_quick_toggles(
     sys: &SysSnapshot,
     prefs: &ShellPrefs,
-) -> [(QuickToggleId, &'static str, &'static str, bool); 8] {
-    [
-        (QuickToggleId::AutoRotate, "rotate", "自动旋转", prefs.auto_rotate),
-        (
-            QuickToggleId::AutoBrightness,
-            "auto_brightness",
-            "自动亮度",
-            sys.autobright,
-        ),
-        (QuickToggleId::HighRefresh, "refresh_hz", "高刷新率", prefs.high_refresh_144),
-        (QuickToggleId::BypassPower, "bypass_power", "旁路供电", sys.charge_limit < 100),
-        (QuickToggleId::Dnd, "moon_dnd", "勿扰模式", prefs.dnd),
-        (QuickToggleId::Torch, "torch", "手电筒", sys.torch),
-        (QuickToggleId::StandbyDisplay, "photo_frame", "待机显示", prefs.standby_companion),
-        (QuickToggleId::VirtualKeyboard, "keyboard", "虚拟键盘", false),
-    ]
+) -> Vec<(QuickToggleId, &'static str, &'static str, bool)> {
+    let ids = tb520fu_sys::config::normalize_cc_tiles(&prefs.cc_tiles);
+    let mut out = Vec::with_capacity(ids.len());
+    for s in &ids {
+        if let Some(qid) = QuickToggleId::from_id(s) {
+            let (ic, lbl, active) = qid.meta(sys, prefs);
+            out.push((qid, ic, lbl, active));
+        }
+    }
+    if out.is_empty() {
+        for &s in &tb520fu_sys::config::DEFAULT_CC_TILES {
+            if let Some(qid) = QuickToggleId::from_id(s) {
+                let (ic, lbl, active) = qid.meta(sys, prefs);
+                out.push((qid, ic, lbl, active));
+            }
+        }
+    }
+    out
+}
+
+fn build_inactive_toggles(
+    sys: &SysSnapshot,
+    prefs: &ShellPrefs,
+) -> Vec<(QuickToggleId, &'static str, &'static str, bool)> {
+    let active_ids = tb520fu_sys::config::normalize_cc_tiles(&prefs.cc_tiles);
+    let mut out = Vec::new();
+    for qid in QuickToggleId::ALL {
+        if !active_ids.iter().any(|s| s == qid.as_id()) {
+            let (ic, lbl, active) = qid.meta(sys, prefs);
+            out.push((qid, ic, lbl, active));
+        }
+    }
+    out
 }
 
 pub(crate) fn notif_app_style(app_name: &str) -> (Rgba, Rgba, &'static str) {
@@ -3212,27 +3740,39 @@ mod tests {
     }
 
     #[test]
-    fn quick_toggles_hide_placeholder_and_unimplemented_tiles() {
+    fn quick_toggles_include_keep_awake_and_expose_hidden_tiles_in_editor_pool() {
         let sys = SysSnapshot::default();
         let prefs = ShellPrefs::default();
         let toggles = build_quick_toggles(&sys, &prefs);
         let labels: Vec<&str> = toggles.iter().map(|t| t.2).collect();
         assert_eq!(labels.len(), 8);
         assert!(labels.contains(&"自动亮度"));
-        for hidden in [
+        assert!(labels.contains(&"屏幕常亮"));
+
+        let inactive = build_inactive_toggles(&sys, &prefs);
+        let pool_labels: Vec<&str> = inactive.iter().map(|t| t.2).collect();
+        for real_pool_item in [
+            "待机显示",
             "护眼模式",
             "阅读模式",
-            "外接屏幕",
-            "实时字幕",
-            "角落手势",
-            "手写笔球",
-            "静音",
             "深色模式",
-            "浅色模式",
-            "便签",
+            "HDR 显示",
+            "等比窗口",
+            "静音",
+            "截屏批注",
+            "快速便签",
+            "手写笔球",
+            "角落手势",
+            "剪贴板",
+            "锁屏",
         ] {
-            assert!(!labels.contains(&hidden), "{hidden} must be hidden");
+            assert!(
+                pool_labels.contains(&real_pool_item),
+                "{real_pool_item} must be available in tile editor pool"
+            );
         }
+        // Unimplemented fake placeholders must never appear even in inactive pool!
+        assert!(!pool_labels.contains(&"实时字幕"));
     }
 
     #[test]
@@ -3245,17 +3785,17 @@ mod tests {
         let pal = Palette::for_skin(Skin::GlassDark);
         let mut sys = SysSnapshot {
             wifi_on: true,
-            wifi_ssid: "DZT".into(),
+            wifi_ssid: "Home5G".into(),
             wifi_list: vec![
                 WifiNetwork {
-                    ssid: "DZT".into(),
+                    ssid: "Home5G".into(),
                     signal: 90,
                     active: true,
                     secured: true,
                     saved: true,
                 },
                 WifiNetwork {
-                    ssid: "504-Guest".into(),
+                    ssid: "GuestWiFi".into(),
                     signal: 74,
                     active: false,
                     secured: true,
@@ -3358,10 +3898,10 @@ mod tests {
             .hits
             .iter()
             .find(|(_, h)| {
-                matches!(h, CcHit::WifiSelect { ssid, .. } if ssid == "504-Guest")
+                matches!(h, CcHit::WifiSelect { ssid, .. } if ssid == "GuestWiFi")
             })
             .map(|(r, _)| *r)
-            .expect("504-Guest row must be clickable");
+            .expect("GuestWiFi row must be clickable");
         let (gx, gy) = guest_rect.center();
         curtain.on_touch_down(0, gx, gy, &mut sys);
         let eff = curtain.on_touch_up(
@@ -3375,6 +3915,6 @@ mod tests {
             &mut notifs,
         );
         assert_eq!(eff, CurtainEffect::OpenOskForWifiPassword);
-        assert_eq!(curtain.wifi_pw_ssid.as_deref(), Some("504-Guest"));
+        assert_eq!(curtain.wifi_pw_ssid.as_deref(), Some("GuestWiFi"));
     }
 }

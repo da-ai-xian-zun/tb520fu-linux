@@ -56,6 +56,7 @@ Debian 13（trixie）arm64，可以在电脑上用 `debootstrap` 配合 `qemu-us
 | 位置（`/usr/lib/firmware/` 下） | 内容 |
 |---|---|
 | `qcom/sm8650/lenovo/tb520fu/` | ADSP、CDSP（`adsp*`、`cdsp*` 及对应的 `.jsn`）、IPA、GPU zap（`gen70900_zap.mbn`）、触摸屏（`novatek_ts_*`）、视频（`vpu33_*`）、音频拓扑 |
+| `aw882xx_acf.bin` | 6 颗 Awinic AW88461 扬声器功放寄存器配置文件 |
 | `qcom/vpu/vpu33_p4.mbn` | 视频硬件解码 |
 | `ath12k/WCN7850/hw2.0/` | Wi‑Fi（`amss.bin`、`bdwlan*`） |
 | `qca/` | 蓝牙（`hmtbtfw*`、`hmtnv*`） |

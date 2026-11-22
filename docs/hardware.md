@@ -4,8 +4,8 @@
 
 ## 屏幕
 
-- 2944×1840，120Hz，主线 `drm/msm` 驱动（双路 DSI + DSC）。Niri 中建议整数缩放 `scale 2.0`。
-- GPU 为 Adreno 750，使用 Mesa 的 Freedreno（OpenGL）和 Turnip（Vulkan）。
+- 2944×1840，支持 `30 / 60 / 120 Hz` 无缝 VFP 动态切换（无黑屏闪烁与触控复位），主线 `drm/msm` 驱动（双路 DSI + DSC），面板 `L11B`/`L13B` 供电随 DPMS 开关自动上下电。Niri 中建议整数缩放 `scale 2.0`。
+- GPU 为 Adreno 750，使用 Mesa 的 Freedreno（OpenGL）和 Turnip（Vulkan），支持参数化比例调频。
 - 暂不支持 144Hz：触摸屏的手写笔功能只针对 120Hz 标定，在 90Hz、144Hz 下没有笔坐标。
 - 背光高亮模式：`/sys/class/backlight/ktz8866-backlight/hbm` 写入 `0`/`1`/`2`。超时、熄屏或休眠后会自动回到 `0`。
 - **不要读取** `/sys/kernel/debug/dri/1/crtc-0/state`，它会访问受保护的寄存器。
@@ -22,15 +22,16 @@ output "DSI-1" {
 }
 ```
 
-`900` 需要 `tb520fu-daemon` 配合开启背光高亮模式；不运行它时请用 `650`。系统设置的“显示”页面也有 HDR 开关。
+`900` 需要 `tb520fu-safetyd` 配合开启背光高亮模式；不运行它时请用 `650`。系统设置的“显示”页面也有 HDR 开关。
 
-播放 HDR 视频推荐 mpv：
+播放 HDR/4K 视频推荐 mpv：
 
 ```ini
 vo=gpu-next
+profile=fast
 gpu-context=waylandvk
 target-colorspace-hint=yes
-hwdec=v4l2m2m-copy
+hwdec=vaapi
 ```
 
 ## 外接显示器
@@ -41,14 +42,14 @@ hwdec=v4l2m2m-copy
 
 ## 音频
 
-- 六个扬声器和两个内置麦克风通过 ALSA UCM 配置（[`audio/`](../audio/)）工作。
-- [`system/`](../system/) 里有一套基础的扬声器保护：软件音量不超过 0 dB，扬声器前加 200 Hz 高通滤波。
+- 六颗 Awinic AW88461 功放（主线风格 `aw88461` 驱动，复用主线 `aw88395_lib`）和两个内置麦克风通过 ALSA UCM 配置（[`audio/`](../audio/)）工作；内核原生支持 AudioReach/AW88461 S3 休眠与唤醒恢复（播流合盖也能正常休眠并续播）。
+- 驱动层默认实施硬件衰减天花板保护（`min_atten_reg=128`，约 `-12 dB`）；[`system/`](../system/) 里同时配有 PipeWire 扬声器保护（软件音量不超过 0 dB，200 Hz 高通滤波）。
 - 支持蓝牙 LE Audio 耳机和 USB 声卡。
 
 ## 触摸屏、手写笔、键盘
 
 - 触摸屏支持多指操作；配合 Niri 补丁有捏合进入总览、多指滑动切换列和工作区等手势，见 [触控与触控板手势](gestures.md)。
-- 手写笔支持悬停、压感；吸附在机身上时自动无线充电（低于 85% 开始充，到 90% 停止），由 `tb520fu-daemon` 控制。暂不支持振动，侧键没有映射。
+- 手写笔支持悬停、压感、点按输入框自动唤起软键盘；吸附在机身上时自动无线充电（低于 85% 开始充，到 90% 停止），由 `tb520fu-safetyd` 控制。暂不支持振动，侧键没有映射。
 - 键盘保护套：按键、大写灯、触控板可用；翻折到背面时切换为平板模式，停用触控板。分屏、星标、应用键会上报为 `KEY_PROG1`–`KEY_PROG3`，默认没有绑定功能。
 
 ### 手写笔的蓝牙配对

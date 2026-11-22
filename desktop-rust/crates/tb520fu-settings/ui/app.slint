@@ -179,6 +179,8 @@ export component MainWindow inherits Window {
     in property <bool> auto-rotate: true;
     in property <int> presets-idx: 0;
     in property <string> presets-label: "33% · 50% · 67% · 100%";
+    in property <bool> aspect-locked-presets: true;
+    in property <int> center-col-idx: 0;
     in property <int> scale-idx: 2;
     in property <string> scale-value-text: "2.00×";
     in property <string> logical-res-text: "1472×920";
@@ -218,6 +220,10 @@ export component MainWindow inherits Window {
     in property <bool> bypass-enabled: true;
     in property <bool> bypass-active: true;
     in property <int> profile-idx: 1;
+    in property <string> profile-detail: "";
+    in property <bool> profile-throttled: false;
+    in property <bool> keep-awake: false;
+    in property <bool> keep-awake-persist: true;
     in property <int> lock-idx: 2;
     in property <string> lock-label: "5 分钟";
     in property <int> suspend-idx: 0;
@@ -320,6 +326,8 @@ export component MainWindow inherits Window {
     callback toggle-high-refresh(bool);
     callback toggle-auto-rotate(bool);
     callback change-presets(int);
+    callback toggle-aspect-locked(bool);
+    callback change-center-col(int);
     callback change-scale(int);
     callback toggle-ext-enabled(bool);
     callback change-ext-mode(int);
@@ -343,6 +351,8 @@ export component MainWindow inherits Window {
 
     callback toggle-bypass(bool);
     callback change-profile(int);
+    callback toggle-keep-awake(bool);
+    callback toggle-keep-awake-persist(bool);
     callback change-lock-timeout(int);
     callback change-suspend-timeout(int);
 
@@ -834,6 +844,8 @@ export component MainWindow inherits Window {
                                     high-refresh: root.high-refresh;
                                     auto-rotate: root.auto-rotate;
                                     presets-label: root.presets-label;
+                                    aspect-locked-presets: root.aspect-locked-presets;
+                                    center-col-idx: root.center-col-idx;
                                     scale-idx: root.scale-idx;
                                     scale-value-text: root.scale-value-text;
                                     logical-res-text: root.logical-res-text;
@@ -877,6 +889,8 @@ export component MainWindow inherits Window {
                                         ];
                                         root.picker-selected = root.presets-idx;
                                     }
+                                    toggle-aspect-locked(v) => { root.toggle-aspect-locked(v); }
+                                    change-center-col(i) => { root.change-center-col(i); }
                                     change-scale(i) => { root.change-scale(i); }
                                     toggle-ext-enabled(v) => { root.toggle-ext-enabled(v); }
                                     open-ext-mode-picker => {
@@ -951,12 +965,18 @@ export component MainWindow inherits Window {
                                     bypass-enabled: root.bypass-enabled;
                                     bypass-active: root.bypass-active;
                                     profile-idx: root.profile-idx;
+                                    profile-detail: root.profile-detail;
+                                    profile-throttled: root.profile-throttled;
+                                    keep-awake: root.keep-awake;
+                                    keep-awake-persist: root.keep-awake-persist;
                                     lock-label: root.lock-label;
                                     suspend-label: root.suspend-label;
                                     suspend-logs: root.suspend-logs;
                                     pulse-tag: root.pulse-tag;
                                     toggle-bypass(v) => { root.toggle-bypass(v); }
                                     change-profile(i) => { root.change-profile(i); }
+                                    toggle-keep-awake(v) => { root.toggle-keep-awake(v); }
+                                    toggle-keep-awake-persist(v) => { root.toggle-keep-awake-persist(v); }
                                     open-lock-picker => {
                                         root.picker-kind = "lock";
                                         root.picker-title = "空闲自动锁屏时间";

@@ -1,17 +1,16 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
 # build_initramfs.sh - Assemble initramfs.cpio for CONFIG_INITRAMFS_SOURCE
-# Includes static ARM64 busybox (/bin/busybox), static ARM64 dmsetup (/sbin/dmsetup),
-# /dev/console (c 5 1) + /dev/null (c 1 3) device nodes, and /etc/tb520fu_stage.
+# Includes static ARM64 busybox (/bin/busybox), /dev/console (c 5 1) +
+# /dev/null (c 1 3) device nodes, and /etc/tb520fu_stage.
 #
 # Usage:
-#   ./build_initramfs.sh [--stage stage1|stage2|stage3] [path/to/mainline_dm_table.txt] [path/to/mainline_root_uuid.txt]
+#   ./build_initramfs.sh [--stage stage1|stage2|stage3]
 #
-# Stage defaults (per REVIEW-20261108.md Section 7 N4):
-#   - When no dm_table is provided: defaults to "stage1" (nodm; userdata untouched).
-#   - When dm_table + uuid are provided: defaults to "stage2" (ro_verify_only;
-#     verifies 64 KiB + 64 MiB btrfs superblocks & UUID and mounts @main read-only).
-#   - Pass "--stage stage3" explicitly when ready for normal read-write switch_root.
+# Stage defaults:
+#   - Defaults to "stage3" (dedicated internal UFS PARTNAME=linux btrfs rootfs).
+#   - Pass "--stage stage1" (nodm/rescue) or "--stage stage2" (read-only verify)
+#     for diagnostics.
 
 set -euo pipefail
 
@@ -34,18 +33,15 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-DM_TABLE="${1:-${SCRIPT_DIR}/etc/mainline_dm_table.txt}"
-UUID_FILE="${2:-${SCRIPT_DIR}/etc/mainline_root_uuid.txt}"
 OUT_CPIO="${SCRIPT_DIR}/initramfs.cpio"
 
 [ -x "${SCRIPT_DIR}/init" ] || { echo "ERROR: ${SCRIPT_DIR}/init missing"; exit 1; }
 [ -x "${SCRIPT_DIR}/bin/busybox" ] || { echo "ERROR: ${SCRIPT_DIR}/bin/busybox missing"; exit 1; }
-[ -x "${SCRIPT_DIR}/sbin/dmsetup" ] || { echo "ERROR: ${SCRIPT_DIR}/sbin/dmsetup missing"; exit 1; }
 
 WORK_ROOT="$(mktemp -d)"
 trap 'rm -rf "$WORK_ROOT"' EXIT
 
-mkdir -p "$WORK_ROOT/"{bin,sbin,etc,proc,sys,dev,newroot,run}
+mkdir -p "$WORK_ROOT/"{bin,sbin,etc,proc,sys,dev,newroot,run,mnt/top}
 cp -f "${SCRIPT_DIR}/init" "$WORK_ROOT/init"
 chmod 0755 "$WORK_ROOT/init"
 
@@ -53,24 +49,9 @@ cp -f "${SCRIPT_DIR}/bin/busybox" "$WORK_ROOT/bin/busybox"
 chmod 0755 "$WORK_ROOT/bin/busybox"
 ln -sf busybox "$WORK_ROOT/bin/sh"
 
-cp -f "${SCRIPT_DIR}/sbin/dmsetup" "$WORK_ROOT/sbin/dmsetup"
-chmod 0755 "$WORK_ROOT/sbin/dmsetup"
-
-if [ -f "$DM_TABLE" ] && [ -s "$DM_TABLE" ]; then
-    if [ ! -f "$UUID_FILE" ] || [ ! -s "$UUID_FILE" ]; then
-        echo "ERROR: $DM_TABLE provided without matching $UUID_FILE!" >&2
-        exit 1
-    fi
-    cp -f "$DM_TABLE" "$WORK_ROOT/etc/mainline_dm_table.txt"
-    cp -f "$UUID_FILE" "$WORK_ROOT/etc/mainline_root_uuid.txt"
-    STAGE="${REQ_STAGE:-stage2}"
-    echo "$STAGE" > "$WORK_ROOT/etc/tb520fu_stage"
-    echo "[initramfs] Embedded dm-linear table ($DM_TABLE), btrfs UUID ($UUID_FILE), and stage=${STAGE}."
-else
-    STAGE="${REQ_STAGE:-stage1}"
-    echo "$STAGE" > "$WORK_ROOT/etc/tb520fu_stage"
-    echo "[initramfs] Built Stage-1 bringup initramfs (stage=${STAGE}, no dm-linear table embedded; userdata untouched)."
-fi
+STAGE="${REQ_STAGE:-stage3}"
+echo "$STAGE" > "$WORK_ROOT/etc/tb520fu_stage"
+echo "[initramfs] Built initramfs for internal UFS PARTNAME=linux (stage=${STAGE})."
 
 python3 - "$WORK_ROOT" "$OUT_CPIO" <<'PY'
 import os

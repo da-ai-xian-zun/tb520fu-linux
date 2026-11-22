@@ -101,6 +101,10 @@ pub struct StatusBar {
     anim_phase: f32,
     /// `0.0` = 100% transparent over Empty Home / Overview; `1.0` = neutral frosted glass when windows are open.
     pub glass_reveal: Spring1D,
+    /// `0.0` = media capsule collapsed/hidden; `1.0` = media capsule smoothly revealed.
+    pub media_reveal: Spring1D,
+    cached_media_title: String,
+    cached_media_playing: bool,
     /// `0.0` = hidden / compact Media capsule; `1.0` = expanded Volume / Brightness / Mute / Toast OSD capsule.
     pub osd_reveal: Spring1D,
     /// Smooth continuous `0.0..=1.0` slider value inside the expanded TopBar OSD capsule.
@@ -123,6 +127,9 @@ impl StatusBar {
             gesture: None,
             anim_phase: 0.0,
             glass_reveal: Spring1D::normalized(0.0, 18.0, 1.0),
+            media_reveal: Spring1D::normalized(0.0, 20.0, 1.0),
+            cached_media_title: String::new(),
+            cached_media_playing: false,
             osd_reveal: Spring1D::normalized(0.0, 26.0, 0.94),
             osd_val: Spring1D::normalized(0.5, 32.0, 1.0),
             osd: CapsuleOsd::default(),
@@ -215,6 +222,7 @@ impl StatusBar {
 
     pub fn is_animating(&self) -> bool {
         self.glass_reveal.is_animating()
+            || self.media_reveal.is_animating()
             || self.osd_reveal.is_animating()
             || self.osd_val.is_animating()
     }
@@ -225,9 +233,31 @@ impl StatusBar {
             && self.osd_reveal.target > 0.0
     }
 
+    pub fn sync_media(&mut self, sys: &SysSnapshot) {
+        let has_media = !sys.media_title.is_empty() || sys.media_playing;
+        if has_media {
+            self.cached_media_title = if sys.media_title.is_empty() {
+                "正在播放".into()
+            } else {
+                sys.media_title.clone()
+            };
+            self.cached_media_playing = sys.media_playing;
+            self.media_reveal.set_target(1.0);
+        } else {
+            self.cached_media_playing = false;
+            self.media_reveal.set_target(0.0);
+        }
+    }
+
     pub fn step(&mut self, dt: f32, playing: bool, niri: &NiriSnapshot) -> bool {
         self.sync_target(niri);
         let mut rd = self.glass_reveal.step(dt);
+        if self.media_reveal.step(dt) {
+            rd = true;
+            if self.media_reveal.pos <= 0.002 && self.media_reveal.target == 0.0 {
+                self.cached_media_title.clear();
+            }
+        }
         if self.osd.dragging_slot.is_none() {
             if let Some(exp) = self.osd.expires_at {
                 if Instant::now() >= exp {
@@ -277,14 +307,12 @@ impl StatusBar {
         let monet = tb520fu_ui::vk_renderer::active_wallpaper_monet();
         let g = self.glass_reveal.pos.clamp(0.0, 1.0);
         if pal.glass {
-            let (glass_tint, sheen, prism_hi, prism_shadow) = if pal.light {
+            let (glass_tint, sheen) = if pal.light {
                 // Crystal milk-glass: 18%–28% veil over normal/bright wallpapers (slightly firmer over pitch-black wallpapers)
                 let base_a = (0.18 + 0.08 * g + (0.45 - monet.top_luma).max(0.0) * 0.34).clamp(0.18, 0.46);
                 (
                     Rgba::rgba_f(255, 255, 255, base_a),
                     0.095 + 0.025 * g,
-                    Rgba::rgba_f(255, 255, 255, 0.48 + 0.14 * g),
-                    Rgba::rgba_f(12, 18, 30, 0.06 + 0.05 * g),
                 )
             } else {
                 // Smoked crystal-glass: 20%–32% veil over dark/medium wallpapers (slightly firmer over snow-bright wallpapers)
@@ -292,8 +320,6 @@ impl StatusBar {
                 (
                     Rgba::rgba_f(10, 14, 24, base_a),
                     0.065 + 0.025 * g,
-                    Rgba::rgba_f(255, 255, 255, 0.18 + 0.08 * g),
-                    Rgba::rgba_f(4, 8, 16, 0.18 + 0.10 * g),
                 )
             };
             canvas.fill_wallpaper_liquid_glass(
@@ -305,12 +331,8 @@ impl StatusBar {
                 sheen,
                 0.88 + 0.12 * g,
             );
-            // Sculpted Liquid Glass bottom refractive prism highlight + subtle separation hairline
-            canvas.fill_rect(RectF::new(0.0, h - 1.5, w, 0.9), prism_hi);
-            canvas.fill_rect(RectF::new(0.0, h - 0.7, w, 0.7), prism_shadow);
         } else if g > 0.005 {
             canvas.fill_rect(RectF::new(0.0, 0.0, w, h), pal.glass_tint.with_alpha(g));
-            canvas.fill_rect(RectF::new(0.0, h - 1.0, w, 1.0), pal.hair.with_alpha(g));
         }
 
         // High-contrast solid foreground ink matched to skin & effective Liquid Glass luminance
@@ -361,30 +383,63 @@ impl StatusBar {
             dots_w += ((dots.len() - 1) as f32) * 6.0;
         }
 
-        let has_media = !sys.media_title.is_empty() || sys.media_playing;
-        let media_part = if has_media {
-            let raw = if sys.media_title.is_empty() {
-                "正在播放"
+        let live_media = !sys.media_title.is_empty() || sys.media_playing;
+        if live_media && self.media_reveal.pos == 0.0 && self.media_reveal.target == 0.0 {
+            self.sync_media(sys);
+            self.media_reveal.snap(1.0);
+        } else if live_media {
+            self.cached_media_title = if sys.media_title.is_empty() {
+                "正在播放".into()
             } else {
-                sys.media_title.as_str()
+                sys.media_title.clone()
             };
-            truncate_chars(raw, 18)
+            self.cached_media_playing = sys.media_playing;
+        }
+
+        let media_r = self.media_reveal.pos.clamp(0.0, 1.0);
+        let media_ease = 1.0 - (1.0 - media_r).powi(2);
+        let has_media_visual = media_r > 0.008;
+        const MEDIA_CAPSULE_MAX_W: f32 = 220.0;
+        const MEDIA_TEXT_LEFT_INSET: f32 = 26.0;
+        const MEDIA_TEXT_RIGHT_PAD: f32 = 11.0;
+        const MEDIA_MAX_TEXT_W: f32 =
+            MEDIA_CAPSULE_MAX_W - MEDIA_TEXT_LEFT_INSET - MEDIA_TEXT_RIGHT_PAD;
+
+        let (media_part, media_tw) = if has_media_visual {
+            let raw = if !sys.media_title.is_empty() {
+                sys.media_title.as_str()
+            } else if !self.cached_media_title.is_empty() {
+                self.cached_media_title.as_str()
+            } else {
+                "正在播放"
+            };
+            text.ellipsize(
+                raw,
+                MEDIA_MAX_TEXT_W,
+                BAR_FONT,
+                FontWeight::SemiBold,
+                canvas.scale,
+            )
         } else {
-            String::new()
+            (String::new(), 0.0)
         };
-        let (media_tw, _) = if has_media {
-            text.measure(&media_part, BAR_FONT, FontWeight::SemiBold, canvas.scale)
-        } else {
-            (0.0, 0.0)
-        };
-        let base_media_w = if has_media {
-            (30.0 + media_tw + 13.0).clamp(92.0, 220.0)
+        let full_media_w = if has_media_visual {
+            (MEDIA_TEXT_LEFT_INSET + media_tw.ceil() + MEDIA_TEXT_RIGHT_PAD)
+                .clamp(92.0, MEDIA_CAPSULE_MAX_W)
         } else {
             0.0
         };
 
         let osd_r = self.osd_reveal.pos.clamp(0.0, 1.0);
-        let show_capsule = has_media || osd_r > 0.01;
+        let vis_r = media_r.max(osd_r);
+        let show_capsule = vis_r > 0.01;
+        let taper = 0.72 + 0.28 * media_ease.max(osd_r);
+        let pill_h = BAR_CAPSULE_H * taper + 1.0 * osd_r;
+        let base_media_w = if has_media_visual {
+            pill_h + (full_media_w - pill_h).max(0.0) * media_ease
+        } else {
+            0.0
+        };
         let target_osd_w = if self.osd.has_slider {
             268.0_f32
         } else {
@@ -398,12 +453,11 @@ impl StatusBar {
             0.0
         };
 
-        let gap_c = 12.0_f32;
-        let total_center_w = if show_capsule && capsule_w > 1.0 {
-            dots_w + gap_c + capsule_w
-        } else {
-            dots_w
-        };
+        let media_slot_w = (12.0 + full_media_w) * media_ease;
+        let osd_slot_w = (12.0 + target_osd_w) * osd_r;
+        let active_slot_w = media_slot_w + (osd_slot_w - media_slot_w) * osd_r;
+        let gap_c = 12.0_f32 * media_ease.max(osd_r);
+        let total_center_w = dots_w + active_slot_w;
         let cx0 = ((w - total_center_w) * 0.5).max(180.0);
         let cx1 = cx0 + total_center_w;
         self.center_span = (cx0 - 8.0, cx1 + 8.0);
@@ -443,29 +497,32 @@ impl StatusBar {
         }
 
         // 2b. Liquid Glass Media / OSD Capsule (strictly absent when no music & no OSD!)
-        if show_capsule && capsule_w > 8.0 {
-            let cap_alpha = if has_media {
-                1.0
-            } else {
-                (osd_r * 1.4).clamp(0.0, 1.0)
-            };
-            let pill_h = BAR_CAPSULE_H + 1.0 * osd_r;
+        let cap_alpha = (media_r.powf(1.35)).max(osd_r * 1.4).clamp(0.0, 1.0);
+        if show_capsule && cap_alpha > 0.015 && capsule_w >= pill_h * 0.9 {
             let pill_rad = pill_h * 0.5;
             let isl_r = RectF::new(cx0 + dots_w + gap_c, (h - pill_h) * 0.5, capsule_w, pill_h);
             self.osd.capsule_rect = isl_r;
 
-            if pal.glass && cap_alpha > 0.05 && isl_r.w >= 40.0 {
+            if pal.glass && cap_alpha > 0.05 && isl_r.w >= 32.0 {
                 canvas.draw_glass_shadow(isl_r, pill_rad, 8.0, 1.5, 0.12 * cap_alpha);
             }
             canvas.fill_round_rect(isl_r, pill_rad, pill_bg.with_alpha(cap_alpha));
             canvas.stroke_round_rect(isl_r, pill_rad, 1.0, pill_rim.with_alpha(cap_alpha));
 
-            let norm_alpha = if has_media {
-                ((0.55 - osd_r) / 0.55).clamp(0.0, 1.0)
+            let media_fade = ((media_r - 0.36) / 0.64).clamp(0.0, 1.0);
+            let norm_alpha = if has_media_visual {
+                media_fade * ((0.55 - osd_r) / 0.55).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            if norm_alpha > 0.01 {
+            if norm_alpha > 0.01 && isl_r.w >= 44.0 {
+                let inner_clip = RectF::new(
+                    isl_r.x + 5.0,
+                    isl_r.y,
+                    (isl_r.w - 10.0).max(1.0),
+                    isl_r.h,
+                );
+                canvas.set_clip_round_rect(Some((inner_clip, [pill_rad; 4])));
                 let mut tx = isl_r.x + 10.5;
                 let eq_cols = [
                     Rgba::hex(0xa855f7).with_alpha(norm_alpha),
@@ -473,8 +530,9 @@ impl StatusBar {
                     Rgba::hex(0x3b82f6).with_alpha(norm_alpha),
                 ];
                 let eq_base_y = (h + 10.0) * 0.5;
+                let is_playing = sys.media_playing || (live_media && self.cached_media_playing);
                 for (bi, &ec) in eq_cols.iter().enumerate() {
-                    let bh = if sys.media_playing {
+                    let bh = if is_playing {
                         let ph = self.anim_phase + (bi as f32) * 1.35;
                         3.0 + (ph.sin().abs()) * 7.5
                     } else {
@@ -490,12 +548,13 @@ impl StatusBar {
                 text.draw_in_rect(
                     canvas,
                     &media_part,
-                    RectF::new(tx, 0.0, media_tw + 6.0, h),
+                    RectF::new(tx, 0.0, MEDIA_MAX_TEXT_W, h),
                     BAR_FONT,
                     FontWeight::SemiBold,
                     bar_ink.with_alpha(norm_alpha),
                     Align::Left,
                 );
+                canvas.set_clip_round_rect(None);
             }
 
             let osd_alpha = ((osd_r - 0.28) / 0.72).clamp(0.0, 1.0);
@@ -585,7 +644,7 @@ impl StatusBar {
                 }
             }
 
-            if has_media && osd_r < 0.45 {
+            if live_media && media_r > 0.55 && osd_r < 0.45 {
                 self.hits.push((
                     RectF::new(isl_r.x, 2.0, isl_r.w, h - 4.0),
                     CenterHit::IslandPop,
@@ -750,6 +809,9 @@ impl StatusBar {
         }
         if prefs.dnd {
             status_icons.push(("moon_dnd", bar_ink_sub));
+        }
+        if prefs.keep_awake {
+            status_icons.push(("coffee", bar_ink_sub));
         }
 
         let min_rx = self.center_span.1 + 12.0;
@@ -949,16 +1011,6 @@ pub fn format_battery_power(sys: &SysSnapshot) -> String {
     }
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let cnt = s.chars().count();
-    if cnt <= max_chars {
-        s.to_string()
-    } else {
-        let sub: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{sub}…")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1111,5 +1163,92 @@ mod tests {
                 first.color0[3]
             );
         }
+    }
+
+    #[test]
+    fn topbar_long_cjk_media_title_never_overflows_220px_capsule() {
+        let mut bar = StatusBar::new();
+        let mut canvas = Canvas::new(2944, 72, 2.0);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let pal = Palette::for_skin(Skin::GlassLight);
+        let mut sys = SysSnapshot::default();
+        sys.media_playing = true;
+        sys.media_title = "【柳柳】小蛋糕制作教程大公开_哔哩哔哩_bilibili_超长中文标题测试".into();
+        sys.time_hm = "07:40".into();
+        bar.sync_media(&sys);
+        bar.media_reveal.snap(1.0);
+
+        bar.render(
+            &mut canvas,
+            &icons,
+            &mut text,
+            &pal,
+            &sys,
+            &NiriSnapshot::default(),
+            &ShellPrefs::default(),
+            0,
+        );
+
+        let cap = bar.osd.capsule_rect;
+        assert!(
+            (190.0..=220.0).contains(&cap.w),
+            "expected capsule width within 190..=220px, got {}",
+            cap.w
+        );
+        let cap_min_phys = (cap.x * canvas.scale).floor();
+        let cap_max_phys = ((cap.x + cap.w) * canvas.scale).ceil();
+        for inst in &canvas.instances {
+            let mode = inst.params[0];
+            if (mode - tb520fu_ui::canvas::MODE_R8_ATLAS).abs() < 1e-3 {
+                let gx = inst.rect[0];
+                let gw = inst.rect[2];
+                // Every glyph that starts inside the media capsule must end strictly inside it!
+                if gx >= cap_min_phys && gx < cap_max_phys + 80.0 {
+                    assert!(
+                        gx + gw <= cap_max_phys,
+                        "glyph [{gx}..{}] overflowed capsule right edge {cap_max_phys}",
+                        gx + gw
+                    );
+                }
+            }
+        }
+
+        // Closing media transitions smoothly via spring instead of snapping to 0 in 1 frame!
+        let idle_sys = SysSnapshot::default();
+        bar.sync_media(&idle_sys);
+        for _ in 0..8 {
+            bar.step(1.0 / 120.0, false, &NiriSnapshot::default());
+        }
+        bar.render(
+            &mut canvas,
+            &icons,
+            &mut text,
+            &pal,
+            &idle_sys,
+            &NiriSnapshot::default(),
+            &ShellPrefs::default(),
+            0,
+        );
+        assert!(
+            bar.osd.capsule_rect.w > 60.0 && bar.osd.capsule_rect.w < cap.w - 4.0,
+            "media capsule must smoothly shrink on close, got {} (initial {})",
+            bar.osd.capsule_rect.w,
+            cap.w
+        );
+        for _ in 0..100 {
+            bar.step(1.0 / 120.0, false, &NiriSnapshot::default());
+        }
+        bar.render(
+            &mut canvas,
+            &icons,
+            &mut text,
+            &pal,
+            &idle_sys,
+            &NiriSnapshot::default(),
+            &ShellPrefs::default(),
+            0,
+        );
+        assert_eq!(bar.osd.capsule_rect.w, 0.0);
     }
 }

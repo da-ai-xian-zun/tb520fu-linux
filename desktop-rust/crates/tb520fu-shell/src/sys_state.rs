@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,10 +13,13 @@ use tb520fu_ui::color::{AccentColor, Skin};
 use tb520fu_ui::widgets::BitmapIcon;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-use crate::niri_ipc::{set_dsi_refresh_hz, set_dsi_transform};
+pub use tb520fu_sys::bluetooth::{BtDevKind, BtPeripheral};
+pub use tb520fu_sys::daemon::compute_bat_charging;
+pub use tb520fu_sys::shell_prefs::{is_hm_in_window, parse_hm_minutes};
+
+use crate::niri_ipc::set_dsi_transform;
 use crate::notifications::{HwOsdCmd, ShellBusEvent};
 
-const DAEMON_SOCK: &str = "/run/tb520fu-daemon.sock";
 
 fn default_true() -> bool {
     true
@@ -48,6 +51,13 @@ fn default_banner_timeout_ms() -> u32 {
 
 fn default_seen_notif_apps() -> Vec<String> {
     vec!["系统通知".into(), "日历".into()]
+}
+
+fn default_cc_tiles() -> Vec<String> {
+    tb520fu_sys::config::DEFAULT_CC_TILES
+        .iter()
+        .map(|&s| s.to_string())
+        .collect()
 }
 
 static LIVE_PREFS_SNAP: OnceLock<Mutex<ShellPrefs>> = OnceLock::new();
@@ -140,7 +150,8 @@ pub struct ShellPrefs {
     #[serde(default)]
     pub reading_mode: bool,
     #[serde(default = "default_true")]
-    pub high_refresh_144: bool,
+    #[serde(alias = "high_refresh_144")]
+    pub high_refresh: bool,
     /// Bottom corner stylus/touch hotkeys — OFF by default per user spec!
     #[serde(default)]
     pub pen_corners: bool,
@@ -153,13 +164,23 @@ pub struct ShellPrefs {
     pub launch_mode: LaunchMode,
     #[serde(default = "default_win_width_presets")]
     pub win_width_presets: Vec<u8>,
+    #[serde(default = "default_true")]
+    pub aspect_locked_presets: bool,
+    #[serde(default)]
+    pub keep_awake: bool,
+    #[serde(default = "default_true")]
+    pub keep_awake_persist: bool,
+    #[serde(default = "default_true")]
+    pub dsi_hdr: bool,
+    #[serde(default = "default_cc_tiles")]
+    pub cc_tiles: Vec<String>,
     pub favorites: Vec<String>,
 }
 
 impl Default for ShellPrefs {
     fn default() -> Self {
         Self {
-            skin: Skin::GlassDark,
+            skin: Skin::GlassLight,
             accent: AccentColor::Blue,
             wallpaper: default_wallpaper_spec(),
             auto_rotate: true,
@@ -175,12 +196,17 @@ impl Default for ShellPrefs {
             standby_companion: true,
             night_light: false,
             reading_mode: false,
-            high_refresh_144: true,
+            high_refresh: true,
             pen_corners: false,
             pen_orb: false,
             live_captions: false,
             launch_mode: LaunchMode::NewCol,
             win_width_presets: default_win_width_presets(),
+            aspect_locked_presets: true,
+            keep_awake: false,
+            keep_awake_persist: true,
+            dsi_hdr: true,
+            cc_tiles: default_cc_tiles(),
             favorites: vec![
                 "fyi.tb520fu.Settings".into(),
                 "foot".into(),
@@ -194,50 +220,11 @@ impl Default for ShellPrefs {
     }
 }
 
-fn parse_bool_pref(v: &str) -> Option<bool> {
-    match v.trim() {
-        "true" | "1" | "\"true\"" => Some(true),
-        "false" | "0" | "\"false\"" => Some(false),
-        _ => None,
-    }
-}
-
-fn parse_width_presets_input(raw: &str) -> Option<Vec<u8>> {
-    let trimmed = raw.trim();
-    let nums: Vec<u16> = if let Ok(v) = serde_json::from_str::<Vec<u16>>(trimmed) {
-        v
-    } else if let Ok(s) = serde_json::from_str::<String>(trimmed) {
-        s.split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|tok| !tok.is_empty())
-            .map(|tok| tok.trim_end_matches('%').parse::<u16>())
-            .collect::<Result<Vec<u16>, _>>()
-            .ok()?
-    } else {
-        trimmed
-            .trim_matches(|c| c == '[' || c == ']')
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|tok| !tok.is_empty())
-            .map(|tok| tok.trim_end_matches('%').parse::<u16>())
-            .collect::<Result<Vec<u16>, _>>()
-            .ok()?
-    };
-    let mut cleaned: Vec<u8> = nums
-        .into_iter()
-        .map(|n| n.clamp(20, 100) as u8)
-        .collect();
-    cleaned.sort_unstable();
-    cleaned.dedup();
-    if !(2..=5).contains(&cleaned.len()) {
-        return None;
-    }
-    Some(cleaned)
-}
-
 pub fn cached_prefs_json() -> String {
     let guard = LIVE_PREFS_SNAP
         .get_or_init(|| Mutex::new(ShellPrefs::default()))
         .lock()
-        .unwrap();
+        .unwrap_or_else(|e| e.into_inner());
     serde_json::to_string(&*guard).unwrap_or_else(|_| "{}".into())
 }
 
@@ -245,7 +232,7 @@ pub fn current_lock_notif_mode() -> String {
     LIVE_PREFS_SNAP
         .get_or_init(|| Mutex::new(ShellPrefs::default()))
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .lock_notif_mode
         .clone()
 }
@@ -254,36 +241,8 @@ pub fn current_accent() -> AccentColor {
     LIVE_PREFS_SNAP
         .get_or_init(|| Mutex::new(ShellPrefs::default()))
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .accent
-}
-
-pub fn parse_hm_minutes(hm: &str) -> Option<u16> {
-    let (h_s, m_s) = hm.trim().split_once(':')?;
-    let h: u16 = h_s.parse().ok()?;
-    let m: u16 = m_s.parse().ok()?;
-    if h >= 24 || m >= 60 {
-        return None;
-    }
-    Some(h * 60 + m)
-}
-
-pub fn is_hm_in_window(now_mins: u16, start_hm: &str, end_hm: &str) -> bool {
-    let Some(s) = parse_hm_minutes(start_hm) else {
-        return false;
-    };
-    let Some(e) = parse_hm_minutes(end_hm) else {
-        return false;
-    };
-    if s == e {
-        return false;
-    }
-    if s < e {
-        now_mins >= s && now_mins < e
-    } else {
-        // Overnight span (e.g., 23:00 -> 07:30)
-        now_mins >= s || now_mins < e
-    }
 }
 
 pub fn local_minutes_of_day() -> u16 {
@@ -298,7 +257,7 @@ pub fn local_minutes_of_day() -> u16 {
 
 pub fn validate_and_stage_set_pref(key: &str, value_json: &str) -> bool {
     let slot = LIVE_PREFS_SNAP.get_or_init(|| Mutex::new(ShellPrefs::default()));
-    let mut guard = slot.lock().unwrap();
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     let mut candidate = guard.clone();
     if !candidate.apply_set_pref(key, value_json) {
         return false;
@@ -309,192 +268,111 @@ pub fn validate_and_stage_set_pref(key: &str, value_json: &str) -> bool {
 
 impl ShellPrefs {
     pub fn path() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        PathBuf::from(home).join(".config/tb520fu/shell.json")
+        tb520fu_sys::config::config_path()
+    }
+
+    pub fn from_unified(c: &tb520fu_sys::config::UnifiedConfig) -> Self {
+        let launch_mode = match c.window.launch_mode.as_str() {
+            "stack" => LaunchMode::Stack,
+            "new-ws" => LaunchMode::NewWs,
+            _ => LaunchMode::NewCol,
+        };
+        Self {
+            skin: Skin::from_name(&c.appearance.skin),
+            accent: AccentColor::from_name(&c.appearance.accent),
+            wallpaper: c.appearance.wallpaper.clone(),
+            auto_rotate: c.display.auto_rotate,
+            dnd: c.notifications.dnd,
+            dnd_fullscreen: c.notifications.dnd_fullscreen,
+            dnd_schedule_enabled: c.notifications.dnd_schedule_enabled,
+            dnd_start: c.notifications.dnd_start.clone(),
+            dnd_end: c.notifications.dnd_end.clone(),
+            lock_notif_mode: c.notifications.lock_notif_mode.clone(),
+            banner_timeout_ms: c.notifications.banner_timeout_ms,
+            seen_notif_apps: c.notifications.seen_apps.clone(),
+            muted_notif_apps: c.notifications.muted_apps.clone(),
+            standby_companion: c.power.standby_companion,
+            night_light: c.display.night_light,
+            reading_mode: c.display.reading_mode,
+            high_refresh: c.display.high_refresh,
+            pen_corners: c.input.pen_corners,
+            pen_orb: c.input.pen_orb,
+            live_captions: false,
+            launch_mode,
+            win_width_presets: tb520fu_sys::config::normalize_width_presets(&c.window.width_presets),
+            aspect_locked_presets: c.window.aspect_locked_presets,
+            keep_awake: c.power.keep_awake,
+            keep_awake_persist: c.power.keep_awake_persist,
+            dsi_hdr: c.display.hdr,
+            cc_tiles: tb520fu_sys::config::normalize_cc_tiles(&c.control_center.tiles),
+            favorites: c.control_center.favorites.clone(),
+        }
+    }
+
+    pub fn apply_to_unified(&self, c: &mut tb520fu_sys::config::UnifiedConfig) {
+        c.appearance.skin = self.skin.as_str().into();
+        c.appearance.accent = self.accent.as_str().into();
+        c.appearance.wallpaper = self.wallpaper.clone();
+        c.display.auto_rotate = self.auto_rotate;
+        c.display.night_light = self.night_light;
+        c.display.reading_mode = self.reading_mode;
+        c.display.high_refresh = self.high_refresh;
+        c.display.hdr = self.dsi_hdr;
+        c.notifications.dnd = self.dnd;
+        c.notifications.dnd_fullscreen = self.dnd_fullscreen;
+        c.notifications.dnd_schedule_enabled = self.dnd_schedule_enabled;
+        c.notifications.dnd_start = self.dnd_start.clone();
+        c.notifications.dnd_end = self.dnd_end.clone();
+        c.notifications.lock_notif_mode = self.lock_notif_mode.clone();
+        c.notifications.banner_timeout_ms = self.banner_timeout_ms;
+        c.notifications.seen_apps = self.seen_notif_apps.clone();
+        c.notifications.muted_apps = self.muted_notif_apps.clone();
+        c.power.standby_companion = self.standby_companion;
+        c.power.keep_awake = self.keep_awake;
+        c.power.keep_awake_persist = self.keep_awake_persist;
+        c.input.pen_corners = self.pen_corners;
+        c.input.pen_orb = self.pen_orb;
+        c.window.launch_mode = match self.launch_mode {
+            LaunchMode::NewCol => "new-col".into(),
+            LaunchMode::Stack => "stack".into(),
+            LaunchMode::NewWs => "new-ws".into(),
+        };
+        c.window.width_presets = self.normalized_width_presets();
+        c.window.aspect_locked_presets = self.aspect_locked_presets;
+        c.control_center.tiles = tb520fu_sys::config::normalize_cc_tiles(&self.cc_tiles);
+        c.control_center.favorites = self.favorites.clone();
     }
 
     pub fn normalized_width_presets(&self) -> Vec<u8> {
-        let mut out: Vec<u8> = self
-            .win_width_presets
-            .iter()
-            .map(|&n| n.clamp(20, 100))
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        out.truncate(5);
-        if out.len() < 2 {
-            default_win_width_presets()
-        } else {
-            out
-        }
+        tb520fu_sys::config::normalize_width_presets(&self.win_width_presets)
     }
 
     pub fn preset_pct_to_proportion(pct: u8) -> f64 {
-        match pct {
-            33 => 33.3333,
-            67 => 66.6667,
-            p => (p.clamp(20, 100)) as f64,
-        }
+        tb520fu_sys::config::base_pct_to_proportion_100(pct)
+    }
+
+    pub fn effective_preset_proportion(&self, pct: u8, sw: f64, sh: f64) -> f64 {
+        tb520fu_sys::config::effective_preset_pct(pct, self.aspect_locked_presets, sw, sh)
     }
 
     pub fn apply_set_pref(&mut self, key: &str, value_json: &str) -> bool {
-        let trimmed = value_json.trim();
-        match key.trim() {
-            "skin" => {
-                if let Ok(sk) = serde_json::from_str::<Skin>(trimmed) {
-                    self.skin = sk;
-                    true
-                } else {
-                    match trimmed {
-                        "glass-dark" => {
-                            self.skin = Skin::GlassDark;
-                            true
-                        }
-                        "glass-light" => {
-                            self.skin = Skin::GlassLight;
-                            true
-                        }
-                        "solid-dark" => {
-                            self.skin = Skin::SolidDark;
-                            true
-                        }
-                        "solid-light" => {
-                            self.skin = Skin::SolidLight;
-                            true
-                        }
-                        _ => false,
-                    }
-                }
-            }
-            "auto_rotate" => parse_bool_pref(trimmed).map(|v| self.auto_rotate = v).is_some(),
-            "dnd" => parse_bool_pref(trimmed).map(|v| self.dnd = v).is_some(),
-            "standby_companion" => parse_bool_pref(trimmed)
-                .map(|v| self.standby_companion = v)
-                .is_some(),
-            "night_light" => parse_bool_pref(trimmed).map(|v| self.night_light = v).is_some(),
-            "reading_mode" => parse_bool_pref(trimmed).map(|v| self.reading_mode = v).is_some(),
-            "high_refresh_144" => parse_bool_pref(trimmed)
-                .map(|v| self.high_refresh_144 = v)
-                .is_some(),
-            "pen_corners" => parse_bool_pref(trimmed).map(|v| self.pen_corners = v).is_some(),
-            "pen_orb" => parse_bool_pref(trimmed).map(|v| self.pen_orb = v).is_some(),
-            "live_captions" => parse_bool_pref(trimmed)
+        // Shell-only field not stored in UnifiedConfig — handle locally.
+        if key.trim() == "live_captions" {
+            return tb520fu_sys::shell_prefs::parse_bool_pref(value_json)
                 .map(|v| self.live_captions = v)
-                .is_some(),
-            "launch_mode" => {
-                if let Ok(lm) = serde_json::from_str::<LaunchMode>(trimmed) {
-                    self.launch_mode = lm;
-                    true
-                } else {
-                    match trimmed {
-                        "new-col" => {
-                            self.launch_mode = LaunchMode::NewCol;
-                            true
-                        }
-                        "stack" => {
-                            self.launch_mode = LaunchMode::Stack;
-                            true
-                        }
-                        "new-ws" => {
-                            self.launch_mode = LaunchMode::NewWs;
-                            true
-                        }
-                        _ => false,
-                    }
-                }
-            }
-            "win_width_presets" => {
-                let Some(presets) = parse_width_presets_input(trimmed) else {
-                    return false;
-                };
-                self.win_width_presets = presets;
-                true
-            }
-            "favorites" => {
-                let Ok(favs) = serde_json::from_str::<Vec<String>>(trimmed) else {
-                    return false;
-                };
-                self.favorites = favs;
-                true
-            }
-            "accent" => {
-                let raw = serde_json::from_str::<String>(trimmed)
-                    .unwrap_or_else(|_| trimmed.trim_matches('"').to_string());
-                if !matches!(
-                    raw.trim(),
-                    "blue" | "indigo" | "teal" | "amber" | "rose" | "emerald"
-                ) {
-                    return false;
-                }
-                self.accent = AccentColor::from_name(&raw);
-                true
-            }
-            "wallpaper" => {
-                let raw = serde_json::from_str::<String>(trimmed)
-                    .unwrap_or_else(|_| trimmed.trim_matches('"').to_string());
-                let clean = raw.trim();
-                if clean.is_empty() || clean.len() > 512 {
-                    return false;
-                }
-                self.wallpaper = clean.to_string();
-                true
-            }
-            "dnd_fullscreen" => parse_bool_pref(trimmed)
-                .map(|v| self.dnd_fullscreen = v)
-                .is_some(),
-            "dnd_schedule_enabled" => parse_bool_pref(trimmed)
-                .map(|v| self.dnd_schedule_enabled = v)
-                .is_some(),
-            "dnd_start" => {
-                let raw = serde_json::from_str::<String>(trimmed)
-                    .unwrap_or_else(|_| trimmed.trim_matches('"').to_string());
-                if parse_hm_minutes(&raw).is_none() {
-                    return false;
-                }
-                self.dnd_start = raw.trim().to_string();
-                true
-            }
-            "dnd_end" => {
-                let raw = serde_json::from_str::<String>(trimmed)
-                    .unwrap_or_else(|_| trimmed.trim_matches('"').to_string());
-                if parse_hm_minutes(&raw).is_none() {
-                    return false;
-                }
-                self.dnd_end = raw.trim().to_string();
-                true
-            }
-            "lock_notif_mode" => {
-                let raw = serde_json::from_str::<String>(trimmed)
-                    .unwrap_or_else(|_| trimmed.trim_matches('"').to_string());
-                if !matches!(raw.trim(), "full" | "redact" | "hide") {
-                    return false;
-                }
-                self.lock_notif_mode = raw.trim().to_string();
-                true
-            }
-            "banner_timeout_ms" => {
-                let Ok(ms) = trimmed.trim_matches('"').parse::<u32>() else {
-                    return false;
-                };
-                self.banner_timeout_ms = ms.clamp(1500, 15000);
-                true
-            }
-            "muted_notif_apps" => {
-                let Ok(list) = serde_json::from_str::<Vec<String>>(trimmed) else {
-                    return false;
-                };
-                self.muted_notif_apps = list;
-                true
-            }
-            "seen_notif_apps" => {
-                let Ok(list) = serde_json::from_str::<Vec<String>>(trimmed) else {
-                    return false;
-                };
-                self.seen_notif_apps = list;
-                true
-            }
-            _ => false,
+                .is_some();
         }
+        // Delegate to the shared strict validator (single source in tb520fu-sys),
+        // round-tripping through UnifiedConfig; preserve shell-only live_captions.
+        let saved_live_captions = self.live_captions;
+        let mut c = tb520fu_sys::config::UnifiedConfig::default();
+        self.apply_to_unified(&mut c);
+        if !tb520fu_sys::shell_prefs::apply_pref_kv(&mut c, key, value_json) {
+            return false;
+        }
+        *self = ShellPrefs::from_unified(&c);
+        self.live_captions = saved_live_captions;
+        true
     }
 
     pub fn is_app_muted(&self, app_name: &str) -> bool {
@@ -536,43 +414,12 @@ impl ShellPrefs {
         false
     }
 
-    pub fn load() -> Self {
-        let mut loaded: Self = fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        loaded.win_width_presets = loaded.normalized_width_presets();
+    pub fn sync_in_memory_snapshot(&self) {
         *LIVE_PREFS_SNAP
-            .get_or_init(|| Mutex::new(loaded.clone()))
+            .get_or_init(|| Mutex::new(self.clone()))
             .lock()
-            .unwrap() = loaded.clone();
-        if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(&loaded) {
-            *EMITTED_PREFS_JSON
-                .get_or_init(|| Mutex::new(None))
-                .lock()
-                .unwrap() = Some(map);
-        }
-        loaded
-    }
-
-    pub fn save(&self) {
-        let mut normalized = self.clone();
-        normalized.win_width_presets = normalized.normalized_width_presets();
-
-        let p = Self::path();
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(js) = serde_json::to_string_pretty(&normalized) {
-            let _ = fs::write(p, js);
-        }
-
-        *LIVE_PREFS_SNAP
-            .get_or_init(|| Mutex::new(normalized.clone()))
-            .lock()
-            .unwrap() = normalized.clone();
-
-        if let Ok(serde_json::Value::Object(new_map)) = serde_json::to_value(&normalized) {
+            .unwrap() = self.clone();
+        if let Ok(serde_json::Value::Object(new_map)) = serde_json::to_value(self) {
             let mut prev_guard = EMITTED_PREFS_JSON
                 .get_or_init(|| Mutex::new(None))
                 .lock()
@@ -597,74 +444,34 @@ impl ShellPrefs {
             }
         }
     }
-}
 
-/// Device category priority for Bluetooth peripheral tie-breaking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum BtDevKind {
-    Stylus = 0,
-    Keyboard = 1,
-    Mouse = 2,
-    Audio = 3,
-    Gamepad = 4,
-    Other = 5,
-}
-
-impl BtDevKind {
-    pub fn icon_name(self) -> &'static str {
-        match self {
-            Self::Stylus => "stylus",
-            Self::Keyboard => "keyboard",
-            Self::Mouse => "mouse",
-            Self::Audio => "headphones",
-            Self::Gamepad => "gamepad",
-            Self::Other => "bluetooth",
+    pub fn load() -> Self {
+        let mut cfg = tb520fu_sys::config::load_or_migrate();
+        if !cfg.power.keep_awake_persist && cfg.power.keep_awake {
+            cfg.power.keep_awake = false;
+            let _ = tb520fu_sys::config::mutate(|c| c.power.keep_awake = false);
         }
+        let loaded = Self::from_unified(&cfg);
+        *LIVE_PREFS_SNAP
+            .get_or_init(|| Mutex::new(loaded.clone()))
+            .lock()
+            .unwrap() = loaded.clone();
+        if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(&loaded) {
+            *EMITTED_PREFS_JSON
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap() = Some(map);
+        }
+        loaded
     }
 
-    pub fn from_bluez_hints(icon_hint: &str, name: &str) -> Self {
-        let ic = icon_hint.to_ascii_lowercase();
-        let nm = name.to_ascii_lowercase();
-        if nm.contains("pen") || nm.contains("stylus") || nm.contains("pencil") || ic.contains("tablet") {
-            Self::Stylus
-        } else if ic.contains("keyboard") || nm.contains("keyboard") || nm.contains("keychron") || nm.contains("hhkb") {
-            Self::Keyboard
-        } else if ic.contains("mouse") || nm.contains("mouse") || nm.contains("mx master") || nm.contains("trackpad") {
-            Self::Mouse
-        } else if ic.contains("audio") || ic.contains("headset") || ic.contains("headphones") || nm.contains("buds") || nm.contains("xm") || nm.contains("airpods") {
-            Self::Audio
-        } else if ic.contains("gaming") || ic.contains("joypad") || nm.contains("controller") || nm.contains("xbox") || nm.contains("dualsense") {
-            Self::Gamepad
-        } else {
-            Self::Other
-        }
-    }
-}
+    pub fn save(&self) {
+        let mut normalized = self.clone();
+        normalized.win_width_presets = normalized.normalized_width_presets();
+        normalized.cc_tiles = tb520fu_sys::config::normalize_cc_tiles(&normalized.cc_tiles);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BtPeripheral {
-    pub name: String,
-    pub mac: String,
-    pub kind: BtDevKind,
-    pub battery_pct: Option<u8>,
-    pub official_pen: bool,
-    pub paired: bool,
-    pub connected: bool,
-    pub charging: bool,
-}
-
-impl BtPeripheral {
-    pub fn short_label(&self) -> String {
-        if self.official_pen {
-            return "Tab Pen".into();
-        }
-        let trimmed = self.name.trim();
-        if trimmed.chars().count() <= 12 {
-            trimmed.to_string()
-        } else {
-            let s: String = trimmed.chars().take(11).collect();
-            format!("{s}…")
-        }
+        let _ = tb520fu_sys::config::mutate(|c| normalized.apply_to_unified(c));
+        normalized.sync_in_memory_snapshot();
     }
 }
 
@@ -852,62 +659,13 @@ impl SysSnapshot {
     /// 2. Other connected Bluetooth peripherals sorted by ascending remaining battery `%`
     ///    (`None` after known percentages), tie-broken by `BtDevKind` then `name`.
     pub fn sorted_topbar_peripherals(&self) -> Vec<BtPeripheral> {
-        let mut out: Vec<BtPeripheral> = Vec::new();
-
-        // 1. Official Lenovo Tab Pen Pro/Plus:
-        //    - While physically docked (`pen_docked == true`), use Qi wireless cradle telemetry
-        //      (`pen_pct`, real-time over coil and unaffected by BLE sleep/flapping on dock).
-        //    - Once removed (`pen_docked == false`), NEVER overwrite BLE with Qi's stale last-docked
-        //      firmware value; use BlueZ `org.bluez.Battery1` real-time reading (`ble_pen.battery_pct`).
-        if let Some(ble_pen) = self
-            .bt_peripherals
-            .iter()
-            .find(|d| d.official_pen && d.connected)
-        {
-            let mut p = ble_pen.clone();
-            if self.pen_docked && self.pen_pct >= 0 {
-                p.battery_pct = Some(self.pen_pct.clamp(0, 100) as u8);
-            }
-            p.charging = self.pen_docked && self.pen_charging;
-            out.push(p);
-        } else if self.pen_docked {
-            let paired_pen_name = self
-                .bt_peripherals
-                .iter()
-                .find(|d| d.official_pen)
-                .map(|d| d.name.clone())
-                .unwrap_or_else(|| "Lenovo Tab Pen Pro".into());
-            out.push(BtPeripheral {
-                name: paired_pen_name,
-                mac: "QI:PEN".into(),
-                kind: BtDevKind::Stylus,
-                battery_pct: (self.pen_pct >= 0).then_some(self.pen_pct.clamp(0, 100) as u8),
-                official_pen: true,
-                paired: true,
-                connected: true,
-                charging: self.pen_charging,
-            });
-        }
-
-        // 2. Other connected Bluetooth peripherals sorted by ascending battery %, then kind, then name
-        if self.bt_on {
-            let mut others: Vec<BtPeripheral> = self
-                .bt_peripherals
-                .iter()
-                .filter(|d| d.connected && !d.official_pen)
-                .cloned()
-                .collect();
-            others.sort_by(|a, b| {
-                let pa = a.battery_pct.unwrap_or(255);
-                let pb = b.battery_pct.unwrap_or(255);
-                pa.cmp(&pb)
-                    .then_with(|| a.kind.cmp(&b.kind))
-                    .then_with(|| a.name.cmp(&b.name))
-            });
-            out.extend(others);
-        }
-
-        out
+        tb520fu_sys::bluetooth::sort_topbar_peripherals(
+            self.bt_on,
+            &self.bt_peripherals,
+            self.pen_docked,
+            self.pen_charging,
+            self.pen_pct,
+        )
     }
 }
 
@@ -934,55 +692,8 @@ pub fn format_local_clock() -> (String, String, String) {
     (hm, ds, dl)
 }
 
-fn read_i64_file(p: &str) -> Option<i64> {
-    fs::read_to_string(p).ok()?.trim().parse().ok()
-}
-
-static DAEMON_CONN: OnceLock<Mutex<Option<(UnixStream, BufReader<UnixStream>)>>> = OnceLock::new();
-
-fn try_daemon_roundtrip(
-    conn: &mut (UnixStream, BufReader<UnixStream>),
-    line: &str,
-) -> Option<serde_json::Value> {
-    conn.0.write_all(line.as_bytes()).ok()?;
-    conn.0.flush().ok()?;
-    let mut out = String::new();
-    let n = conn.1.read_line(&mut out).ok()?;
-    if n == 0 {
-        return None;
-    }
-    serde_json::from_str(&out).ok()
-}
-
-fn open_daemon_conn() -> Option<(UnixStream, BufReader<UnixStream>)> {
-    let s = UnixStream::connect(DAEMON_SOCK).ok()?;
-    let _ = s.set_read_timeout(Some(Duration::from_millis(350)));
-    let _ = s.set_write_timeout(Some(Duration::from_millis(350)));
-    let r = BufReader::new(s.try_clone().ok()?);
-    Some((s, r))
-}
-
-fn call_daemon_json(payload: &str) -> Option<serde_json::Value> {
-    let mut line = payload.trim().to_string();
-    line.push('\n');
-    let slot = DAEMON_CONN.get_or_init(|| Mutex::new(None));
-    let mut guard = slot.lock().ok()?;
-    if let Some(ref mut conn) = *guard {
-        if let Some(v) = try_daemon_roundtrip(conn, &line) {
-            return Some(v);
-        }
-    }
-    *guard = open_daemon_conn();
-    let conn = guard.as_mut()?;
-    let res = try_daemon_roundtrip(conn, &line);
-    if res.is_none() {
-        *guard = None;
-    }
-    res
-}
-
 /// Write `/run/user/$UID/tb520fu-display-ctl` for Niri's DRM CRTC CTM hook (Night Light + Grayscale Reading Mode)
-/// and sync `DSI-1` refresh rate (`144Hz` normal vs `120Hz` power-save or `240Hz`-aligned Stylus hover!).
+/// and sync `DSI-1` refresh rate (`120Hz` high-refresh vs `60Hz` power-save).
 pub fn sync_display_ctm_and_hz(prefs: &ShellPrefs, pen_hover: bool) {
     let uid = unsafe { libc::getuid() };
     let ctl_path = format!("/run/user/{uid}/tb520fu-display-ctl");
@@ -996,15 +707,12 @@ pub fn sync_display_ctm_and_hz(prefs: &ShellPrefs, pen_hover: bool) {
         let _ = fs::rename(&tmp_path, &ctl_path);
     }
 
-    let target_hz = if !prefs.high_refresh_144 {
-        60.0
-    } else if pen_hover {
-        120.0
-    } else {
-        144.0
-    };
+    // high_refresh ON -> dynamic 120/60/30 Hz in tb520fu-tuned; OFF -> pinned 60 Hz.
+    // tb520fu-tuned is the single runtime refresh-rate arbiter (avoids racing Niri Mode IPC).
+    let high_refresh = prefs.high_refresh;
+    let _ = pen_hover;
     std::thread::spawn(move || {
-        set_dsi_refresh_hz(target_hz);
+        let _ = tb520fu_sys::daemon::set_high_refresh(high_refresh);
     });
 }
 
@@ -1013,10 +721,6 @@ static PENDING_BRI_PCT: std::sync::atomic::AtomicI16 = std::sync::atomic::Atomic
 static LAST_VOL_DRAG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_BRI_DRAG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_GPU_BOOST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static CMD_DAEMON_CONN: OnceLock<Mutex<Option<(UnixStream, BufReader<UnixStream>)>>> =
-    OnceLock::new();
-static BOOST_DAEMON_CONN: OnceLock<Mutex<Option<UnixStream>>> = OnceLock::new();
-
 fn mono_millis() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -1034,69 +738,6 @@ pub fn is_bri_drag_recent() -> bool {
             < 450
 }
 
-fn call_cmd_daemon_json(payload: &str) -> Option<serde_json::Value> {
-    let mut line = payload.trim().to_string();
-    line.push('\n');
-    let slot = CMD_DAEMON_CONN.get_or_init(|| Mutex::new(None));
-    let mut guard = slot.lock().ok()?;
-    if let Some(ref mut conn) = *guard {
-        if let Some(v) = try_daemon_roundtrip(conn, &line) {
-            return Some(v);
-        }
-    }
-    *guard = open_daemon_conn();
-    let conn = guard.as_mut()?;
-    let res = try_daemon_roundtrip(conn, &line);
-    if res.is_none() {
-        *guard = None;
-    }
-    res
-}
-
-fn send_daemon_boost_now(duration_ms: u16) {
-    let line = format!("{{\"cmd\":\"gpu_boost\",\"duration_ms\":{duration_ms}}}\n");
-    let slot = BOOST_DAEMON_CONN.get_or_init(|| Mutex::new(None));
-    let Ok(mut guard) = slot.lock() else {
-        return;
-    };
-    if let Some(ref mut s) = *guard {
-        if s.write_all(line.as_bytes()).is_ok() {
-            return;
-        }
-    }
-    if let Ok(mut s) = UnixStream::connect(DAEMON_SOCK) {
-        let _ = s.set_write_timeout(Some(Duration::from_millis(25)));
-        if s.write_all(line.as_bytes()).is_ok() {
-            *guard = Some(s);
-            return;
-        }
-    }
-    *guard = None;
-}
-
-fn apply_brightness_blocking(pct: u8) {
-    let p = pct.clamp(1, 100);
-    if call_cmd_daemon_json(&format!("{{\"cmd\":\"set_brightness\",\"percent\":{p}}}")).is_some() {
-        return;
-    }
-    let max_b =
-        read_i64_file("/sys/class/backlight/ktz8866-backlight/max_brightness").unwrap_or(2047);
-    let raw = (((p as i64) * max_b + 50) / 100).clamp(1, max_b);
-    let _ = Command::new("busctl")
-        .args([
-            "call",
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1/session/auto",
-            "org.freedesktop.login1.Session",
-            "SetBrightness",
-            "ssu",
-            "backlight",
-            "ktz8866-backlight",
-            &raw.to_string(),
-        ])
-        .output();
-}
-
 pub fn set_brightness_pct(pct: u8) {
     let p = pct.clamp(1, 100);
     LAST_BRI_DRAG_MS.store(mono_millis(), std::sync::atomic::Ordering::Relaxed);
@@ -1107,32 +748,28 @@ pub fn set_brightness_pct(pct: u8) {
         }
     } else {
         let _ = PENDING_BRI_PCT.swap(-1, std::sync::atomic::Ordering::AcqRel);
-        std::thread::spawn(move || apply_brightness_blocking(p));
+        std::thread::spawn(move || tb520fu_sys::daemon::set_brightness_with_fallback(p));
     }
 }
 
 pub fn set_autobright(on: bool) {
     LAST_BRI_DRAG_MS.store(mono_millis(), std::sync::atomic::Ordering::Relaxed);
+    let _ = tb520fu_sys::config::mutate(|c| c.hardware.autobright = on);
     if !send_async_bus_cmd(AsyncBusCmd::SetAutobright(on)) {
-        std::thread::spawn(move || {
-            let _ = call_cmd_daemon_json(&format!("{{\"cmd\":\"set_autobright\",\"enabled\":{on}}}"));
-        });
+        std::thread::spawn(move || tb520fu_sys::daemon::set_autobright_fast(on));
     }
 }
 
 pub fn toggle_torch() {
     if !send_async_bus_cmd(AsyncBusCmd::ToggleTorch) {
-        std::thread::spawn(|| {
-            let _ = call_cmd_daemon_json("{\"cmd\":\"toggle_torch\"}");
-        });
+        std::thread::spawn(tb520fu_sys::daemon::toggle_torch_fast);
     }
 }
 
 pub fn set_charge_limit(limit: u8) {
+    let _ = tb520fu_sys::config::mutate(|c| c.hardware.charge_limit = limit.clamp(50, 100));
     if !send_async_bus_cmd(AsyncBusCmd::SetChargeLimit(limit)) {
-        std::thread::spawn(move || {
-            let _ = call_cmd_daemon_json(&format!("{{\"cmd\":\"set_charge_limit\",\"limit\":{limit}}}"));
-        });
+        std::thread::spawn(move || tb520fu_sys::daemon::set_charge_limit_fast(limit));
     }
 }
 
@@ -1146,33 +783,21 @@ pub fn set_volume_pct(pct: u8) {
         }
     } else {
         let _ = PENDING_VOL_PCT.swap(-1, std::sync::atomic::Ordering::AcqRel);
-        std::thread::spawn(move || {
-            let _ = Command::new("wpctl")
-                .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{p}%")])
-                .status();
-        });
+        std::thread::spawn(move || tb520fu_sys::audio::set_output_volume_raw(p));
     }
 }
 
 pub fn toggle_mute() {
     LAST_VOL_DRAG_MS.store(mono_millis(), std::sync::atomic::Ordering::Relaxed);
     if !send_async_bus_cmd(AsyncBusCmd::ToggleMute) {
-        std::thread::spawn(|| {
-            let _ = Command::new("wpctl")
-                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-                .status();
-        });
+        std::thread::spawn(tb520fu_sys::audio::toggle_output_mute);
     }
 }
 
 pub fn toggle_mic_mute() {
     LAST_VOL_DRAG_MS.store(mono_millis(), std::sync::atomic::Ordering::Relaxed);
     if !send_async_bus_cmd(AsyncBusCmd::ToggleMicMute) {
-        std::thread::spawn(|| {
-            let _ = Command::new("wpctl")
-                .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
-                .status();
-        });
+        std::thread::spawn(tb520fu_sys::audio::toggle_mic_mute);
     }
 }
 
@@ -1215,10 +840,11 @@ pub(crate) fn parse_shell_ctrl_line(line: &str) -> Option<ShellBusEvent> {
             )))
         }
         "lock" => Some(ShellBusEvent::LockRequested),
-        "unlock" => Some(ShellBusEvent::UnlockRequested),
+        // No unauthenticated `"unlock"` over user ctrl socket: unlock only via PAM or system logind.
         "standby" => Some(ShellBusEvent::StartStandby),
         "console" | "control-center" => Some(ShellBusEvent::ToggleControlCenter),
         "notifications" => Some(ShellBusEvent::ToggleNotifications),
+        "close" | "dismiss" => Some(ShellBusEvent::DismissOverlays),
         "annot" => Some(ShellBusEvent::StartAnnot),
         "quicknote" => Some(ShellBusEvent::ToggleQuickNote),
         "win-menu" => {
@@ -1248,7 +874,7 @@ pub(crate) fn parse_shell_ctrl_line(line: &str) -> Option<ShellBusEvent> {
                 return None;
             }
             let val = rest.join(",");
-            parse_width_presets_input(&val)?;
+            tb520fu_sys::shell_prefs::parse_width_presets_input(&val)?;
             Some(ShellBusEvent::SetPref {
                 key: "win_width_presets".into(),
                 value_json: val,
@@ -1572,37 +1198,14 @@ pub fn request_gpu_boost(duration_ms: u16) {
     let _ = send_async_bus_cmd(AsyncBusCmd::GpuBoost(duration_ms));
 }
 
-fn sync_pogo_keyboard_leds(sink_muted: bool, source_muted: bool) {
-    let Ok(entries) = fs::read_dir("/sys/class/leds") else {
-        return;
-    };
-    for e in entries.flatten() {
-        let dir_name = e.file_name();
-        let name = dir_name.to_string_lossy();
-        let target = if name.ends_with("::mute") {
-            Some(sink_muted)
-        } else if name.ends_with("::misc") || name.ends_with("::micmute") {
-            Some(source_muted)
-        } else {
-            None
-        };
-        let Some(on) = target else { continue };
-        let dev_name = fs::read_to_string(e.path().join("device/name")).unwrap_or_default();
-        if dev_name.trim() != "Lenovo Keyboard Pack For Yoga Tab" {
-            continue;
-        }
-        let want = if on { "1" } else { "0" };
-        let bpath = e.path().join("brightness");
-        if fs::read_to_string(&bpath).map(|s| s.trim() == want).unwrap_or(false) {
-            continue;
-        }
-        let _ = fs::write(&bpath, format!("{want}\n"));
+pub fn set_waydroid_active(active: bool) {
+    if !send_async_bus_cmd(AsyncBusCmd::SetWaydroidActive(active)) {
+        std::thread::spawn(move || tb520fu_sys::daemon::set_waydroid_active_fast(active));
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum AsyncBusCmd {
-    OskMethod(&'static str),
     SetWifiEnabled(bool),
     TriggerWifiScan,
     ConnectWifi {
@@ -1625,6 +1228,7 @@ pub enum AsyncBusCmd {
     ToggleMicMute,
     UnlockLogindSession,
     GpuBoost(u16),
+    SetWaydroidActive(bool),
     EmitPrefsChanged { key: String, value_json: String },
 }
 
@@ -1641,22 +1245,13 @@ pub fn send_async_bus_cmd(cmd: AsyncBusCmd) -> bool {
 
 pub fn set_wifi_enabled(on: bool) {
     if !send_async_bus_cmd(AsyncBusCmd::SetWifiEnabled(on)) {
-        let arg = if on { "on" } else { "off" };
-        std::thread::spawn(move || {
-            let _ = Command::new("nmcli").args(["radio", "wifi", arg]).status();
-        });
+        std::thread::spawn(move || tb520fu_sys::wifi::set_wifi_enabled(on));
     }
 }
 
 pub fn trigger_wifi_scan() {
     if !send_async_bus_cmd(AsyncBusCmd::TriggerWifiScan) {
-        std::thread::spawn(|| {
-            if call_cmd_daemon_json("{\"cmd\":\"wifi_rescan\"}").is_none() {
-                let _ = Command::new("nmcli")
-                    .args(["device", "wifi", "rescan"])
-                    .status();
-            }
-        });
+        std::thread::spawn(tb520fu_sys::wifi::trigger_wifi_scan);
     }
 }
 
@@ -1666,16 +1261,7 @@ pub fn connect_wifi_ssid(ssid: String) {
         password: None,
     }) {
         std::thread::spawn(move || {
-            let payload = serde_json::json!({
-                "cmd": "wifi_connect",
-                "ssid": ssid,
-            })
-            .to_string();
-            if call_cmd_daemon_json(&payload).is_none() {
-                let _ = Command::new("nmcli")
-                    .args(["device", "wifi", "connect", &ssid])
-                    .status();
-            }
+            tb520fu_sys::wifi::connect_wifi(&ssid, None);
         });
     }
 }
@@ -1686,17 +1272,7 @@ pub fn connect_wifi_with_password(ssid: String, password: String) {
         password: Some(password.clone()),
     }) {
         std::thread::spawn(move || {
-            let payload = serde_json::json!({
-                "cmd": "wifi_connect",
-                "ssid": ssid,
-                "password": password,
-            })
-            .to_string();
-            if call_cmd_daemon_json(&payload).is_none() {
-                let _ = Command::new("nmcli")
-                    .args(["device", "wifi", "connect", &ssid, "password", &password])
-                    .status();
-            }
+            tb520fu_sys::wifi::connect_wifi(&ssid, Some(&password));
         });
     }
 }
@@ -1753,7 +1329,7 @@ pub fn toggle_bt_device_mac(mac: String, currently_connected: bool, paired: bool
 
 pub fn system_poweroff() {
     std::thread::spawn(|| {
-        if call_cmd_daemon_json("{\"cmd\":\"power_off\"}").is_none() {
+        if !tb520fu_sys::daemon::power_off_fast() {
             let _ = Command::new("systemctl").arg("poweroff").status();
         }
     });
@@ -1761,7 +1337,7 @@ pub fn system_poweroff() {
 
 pub fn system_reboot() {
     std::thread::spawn(|| {
-        if call_cmd_daemon_json("{\"cmd\":\"reboot\"}").is_none() {
+        if !tb520fu_sys::daemon::reboot_fast() {
             let _ = Command::new("systemctl").arg("reboot").status();
         }
     });
@@ -1769,22 +1345,14 @@ pub fn system_reboot() {
 
 pub fn system_reboot_android() {
     std::thread::spawn(|| {
-        if call_cmd_daemon_json("{\"cmd\":\"reboot_android\"}").is_none() {
+        if !tb520fu_sys::daemon::reboot_android_fast() {
             let _ = Command::new("/usr/local/sbin/reboot-to-android").status();
         }
     });
 }
 
 pub fn adjust_brightness_via_daemon(delta: i8) -> bool {
-    let Some(st) = call_cmd_daemon_json("{\"cmd\":\"status\"}") else {
-        return false;
-    };
-    let cur = st
-        .get("brightness_pct")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(50) as i16;
-    let next = (cur + delta as i16).clamp(1, 100) as u8;
-    call_cmd_daemon_json(&format!("{{\"cmd\":\"set_brightness\",\"percent\":{next}}}")).is_some()
+    tb520fu_sys::daemon::adjust_brightness_delta_fast(delta)
 }
 
 pub fn media_cmd(cmd: &'static str) {
@@ -1825,46 +1393,6 @@ pub fn open_system_settings_page(page: Option<&'static str>) {
     });
 }
 
-/// Read kernel HID/BLE peripheral battery lookup map (`model_name/lower -> capacity`).
-fn read_sysfs_hid_batteries() -> Vec<(String, u8)> {
-    let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir("/sys/class/power_supply") else {
-        return out;
-    };
-    for e in rd.flatten() {
-        let dir_name = e.file_name().to_string_lossy().into_owned();
-        // Exclude tablet battery/charger nodes and `lenovo-pen` (ADSP Qi register retains stale
-        // last-docked percentage when undocked; BLE GATT `org.bluez.Battery1` is used instead).
-        if dir_name.starts_with("qcom-battmgr")
-            || dir_name.starts_with("ucsi-")
-            || dir_name == "lenovo-pen"
-        {
-            continue;
-        }
-        let p = e.path();
-        if fs::read_to_string(p.join("present"))
-            .ok()
-            .is_some_and(|s| s.trim() == "0")
-        {
-            continue;
-        }
-        let Some(cap) = fs::read_to_string(p.join("capacity"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u8>().ok())
-        else {
-            continue;
-        };
-        let model = fs::read_to_string(p.join("model_name"))
-            .unwrap_or(dir_name)
-            .trim()
-            .to_ascii_lowercase();
-        if !model.is_empty() {
-            out.push((model, cap.min(100)));
-        }
-    }
-    out
-}
-
 #[inline]
 fn wake_fd(wakeup_fd: Option<i32>) {
     if let Some(fd) = wakeup_fd {
@@ -1880,7 +1408,7 @@ fn update_shared_sys(
     wakeup_fd: Option<i32>,
     mutate: impl FnOnce(&mut SysSnapshot),
 ) {
-    let mut guard = shared.lock().unwrap();
+    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
     let before = guard.clone();
     mutate(&mut guard);
     let changed = *guard != before;
@@ -1890,213 +1418,79 @@ fn update_shared_sys(
     }
 }
 
-/// Determines whether the battery cell is actively charging (`true`) or in bypass / idle (`false`).
-///
-/// On TB520FU, when Lenovo ADSP charge protection (`HQ prop 29 = 85090`, stop at 90%, recharge below 85%)
-/// halts cell charging at 90%, `/sys/class/power_supply/qcom-battmgr-bat/status` continues to report
-/// `"Charging"` even after `current_now` drops to `0 uA`. Checking `bat_pct >= charge_limit` and the
-/// `(charge_limit - 5)..charge_limit` zero-current hysteresis band distinguishes active charging
-/// (`正在充至90%`) from active bypass power (`旁路供电中`).
-pub fn compute_bat_charging(
-    raw_status: &str,
-    usb_online: bool,
-    bat_pct: u8,
-    charge_limit: u8,
-    current_ua: Option<i64>,
-) -> bool {
-    let s = raw_status.trim();
-    if !usb_online {
-        return false;
-    }
-    if charge_limit < 100 {
-        if bat_pct >= charge_limit {
-            return false;
-        }
-        let recharge_floor = charge_limit.saturating_sub(5);
-        if bat_pct >= recharge_floor && current_ua.is_some_and(|ua| ua <= 50_000) {
-            return false;
-        }
-        return s == "Charging";
-    }
-    s == "Charging" || s == "Full"
-}
-
-/// Pure in-process clock + sysfs battery + `/run/tb520fu-daemon.sock` Unix socket read (`0` child processes!).
+/// Pure in-process clock + sysfs battery + `/run/tb520fu-daemon.sock` Unix socket read (`0` child processes!),
+/// delegating all hardware/battery/bypass math to `tb520fu-sys::daemon`.
 fn poll_inprocess_hw_and_clock(prev: &mut SysSnapshot) {
     let (hm, ds, dl) = format_local_clock();
     prev.time_hm = hm;
     prev.date_short = ds;
     prev.date_long = dl;
 
-    // 1. Battery (`qcom-battmgr-bat`)
-    let bat_dir = "/sys/class/power_supply/qcom-battmgr-bat";
-    if let Some(cap) = read_i64_file(&format!("{bat_dir}/capacity")) {
-        prev.bat_pct = cap.clamp(0, 100) as u8;
-    }
-    let usb_on = read_i64_file("/sys/class/power_supply/qcom-battmgr-usb/online").unwrap_or(0) > 0
-        || read_i64_file("/sys/class/power_supply/ucsi-source-psy-pmic_glink.ucsi.01/online")
-            .unwrap_or(0)
-            > 0;
-    prev.usb_online = usb_on;
-    let raw_bat_status = fs::read_to_string(format!("{bat_dir}/status")).unwrap_or_default();
-    let current_ua = read_i64_file(&format!("{bat_dir}/current_now"));
-    // qcom-battmgr exposes `power_now` but the SM8650 firmware always reports 0 there (seen
-    // 2026-11-16 while discharging at -2.26 A / 4.03 V), so a zero reading is treated as missing
-    // and the value is derived from `current_now × voltage_now` instead.
-    let power_uw = read_i64_file(&format!("{bat_dir}/power_now")).filter(|uw| *uw != 0);
-    let derived_uw = match (current_ua, read_i64_file(&format!("{bat_dir}/voltage_now"))) {
-        (Some(ua), Some(uv)) => Some(((ua.abs() as f64) * (uv.abs() as f64) / 1e6) as i64),
-        _ => None,
-    };
-    if let Some(uw) = power_uw.or(derived_uw) {
-        let w = (uw.abs() as f32) / 1_000_000.0;
-        prev.bat_watts = (w * 10.0).round() * 0.1;
-    }
-    if let Some(t10) = read_i64_file(&format!("{bat_dir}/temp")) {
-        let tc = (t10 as f32) / 10.0;
-        prev.bat_temp_c = (tc * 2.0).round() * 0.5;
-    }
-
-    // 2. Hardware daemon (`autobright`, `brightness`, `torch`, `charge_limit`, `pen`, `pen_hover`, `pen_action`)
-    let got_daemon = if let Some(v) = call_daemon_json("{\"cmd\":\"status\"}") {
+    // 1. Hardware daemon (`autobright`, `brightness`, `torch`, `charge_limit`, `pen`, `pen_hover`, `pen_action`)
+    if let Some(st) = tb520fu_sys::daemon::get_status_fast() {
         if !is_bri_drag_recent() {
-            prev.autobright = v
-                .get("autobright")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(prev.autobright);
-            prev.brightness_pct = v
-                .get("brightness_pct")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(prev.brightness_pct as u64) as u8;
+            prev.autobright = st.autobright;
+            prev.brightness_pct = st.brightness_pct;
         }
-        prev.lux = (v.get("lux").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32).round();
-        prev.torch = v.get("torch").and_then(|x| x.as_bool()).unwrap_or(false);
-        prev.charge_limit = v
-            .get("charge_limit")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(100) as u8;
-        prev.pen_docked = v.get("pen_docked").and_then(|x| x.as_bool()).unwrap_or(false);
+        prev.lux = (st.lux as f32).round();
+        prev.torch = st.torch;
+        prev.charge_limit = st.charge_limit;
+        prev.pen_docked = st.pen_docked;
         if prev.pen_docked {
-            let tx = v.get("pen_tx").and_then(|x| x.as_bool()).unwrap_or(false);
-            let iin = v.get("pen_iin_ma").and_then(|x| x.as_i64()).unwrap_or(0);
-            prev.pen_pct = v.get("pen_level").and_then(|x| x.as_i64()).unwrap_or(-1) as i32;
-            prev.pen_charging = v
-                .get("pen_charging")
-                .and_then(|x| x.as_bool())
-                .unwrap_or_else(|| tx && !(prev.pen_pct >= 100 && iin <= 5));
+            prev.pen_pct = st.pen_level;
+            prev.pen_charging = st.pen_charging
+                || (st.pen_tx && !(prev.pen_pct >= 100 && st.pen_iin_ma <= 5));
         } else {
             prev.pen_charging = false;
             prev.pen_pct = -1;
         }
-        prev.pen_hover = v.get("pen_hover").and_then(|x| x.as_bool()).unwrap_or(false);
-        prev.pen_action_seq = v
-            .get("pen_action_seq")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
-        prev.pen_action_code = v
-            .get("pen_action_code")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0) as u16;
-        true
+        prev.pen_hover = st.pen_hover;
+        prev.pen_action_seq = st.pen_action_seq;
+        prev.pen_action_code = st.pen_action_code;
     } else {
-        false
-    };
-
-    if !got_daemon {
         if !is_bri_drag_recent() {
-            if let (Some(b), Some(m)) = (
-                read_i64_file("/sys/class/backlight/ktz8866-backlight/brightness"),
-                read_i64_file("/sys/class/backlight/ktz8866-backlight/max_brightness"),
-            ) {
-                if m > 0 {
-                    prev.brightness_pct = ((b * 100 + m / 2) / m).clamp(1, 100) as u8;
-                }
+            if let Some(pct) = tb520fu_sys::daemon::read_backlight_pct_sysfs() {
+                prev.brightness_pct = pct;
             }
         }
-        let docked = fs::read_to_string("/sys/class/power_supply/lenovo-pen/present")
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false);
+        let (docked, pct) = tb520fu_sys::daemon::read_pen_qi_sysfs();
         prev.pen_docked = docked;
-        if docked {
-            prev.pen_pct = read_i64_file("/sys/class/power_supply/lenovo-pen/capacity")
-                .map(|p| p as i32)
-                .unwrap_or(-1);
-        } else {
-            prev.pen_pct = -1;
+        prev.pen_pct = pct;
+        if !docked {
             prev.pen_charging = false;
         }
     }
 
-    if !raw_bat_status.is_empty() {
-        prev.bat_charging = compute_bat_charging(
-            &raw_bat_status,
-            usb_on,
-            prev.bat_pct,
-            prev.charge_limit,
-            current_ua,
-        );
-    }
-}
-
-fn parse_wpctl_volume_line(s: &str) -> (Option<u8>, bool) {
-    let muted = s.contains("MUTED");
-    let pct = s
-        .split_whitespace()
-        .nth(1)
-        .and_then(|n| n.parse::<f32>().ok())
-        .map(|v| (v * 100.0).round().clamp(0.0, 100.0) as u8);
-    (pct, muted)
-}
-
-/// Match hardware/master sink, source, and server events from `pactl subscribe` while ignoring
-/// high-frequency per-stream `sink-input` / `source-output` / `client` playback churn!
-fn is_relevant_pactl_event(line: &str) -> bool {
-    line.contains("on sink ") || line.contains("on source ") || line.contains("on server ")
+    // 2. Battery (`qcom-battmgr-bat` + UCSI USB + ADSP 90%/85% bypass hysteresis)
+    let bat = tb520fu_sys::daemon::read_battery_snapshot(prev.charge_limit);
+    prev.bat_pct = bat.percent;
+    prev.usb_online = bat.usb_online;
+    prev.bat_watts = bat.watts;
+    prev.bat_temp_c = (bat.temp_c * 2.0).round() * 0.5;
+    prev.bat_charging = bat.charging;
 }
 
 async fn refresh_audio_wpctl(shared: &Arc<Mutex<SysSnapshot>>, wakeup_fd: Option<i32>) {
-    let mut vol_pct: Option<u8> = None;
-    let mut sink_muted: Option<bool> = None;
-    let mut source_muted: Option<bool> = None;
-
-    if let Ok(out) = tokio::process::Command::new("wpctl")
-        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-        .output()
-        .await
-    {
-        let s = String::from_utf8_lossy(&out.stdout);
-        let (p, m) = parse_wpctl_volume_line(&s);
-        vol_pct = p;
-        sink_muted = Some(m);
-    }
-    if let Ok(out) = tokio::process::Command::new("wpctl")
-        .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
-        .output()
-        .await
-    {
-        let s = String::from_utf8_lossy(&out.stdout);
-        source_muted = Some(s.contains("MUTED"));
-    }
-
+    let levels = tb520fu_sys::audio::read_default_levels_async().await;
     let (sm, srcm) = {
-        let cur = shared.lock().unwrap();
+        let cur = shared.lock().unwrap_or_else(|e| e.into_inner());
         (
-            sink_muted.unwrap_or(cur.muted),
-            source_muted.unwrap_or(cur.mic_muted),
+            levels.out_muted.unwrap_or(cur.muted),
+            levels.mic_muted.unwrap_or(cur.mic_muted),
         )
     };
-    sync_pogo_keyboard_leds(sm, srcm);
+    tb520fu_sys::audio::sync_pogo_keyboard_leds(sm, srcm);
 
     update_shared_sys(shared, wakeup_fd, |sys| {
         if !is_vol_drag_recent() {
-            if let Some(p) = vol_pct {
+            if let Some(p) = levels.out_vol_pct {
                 sys.volume_pct = p;
             }
-            if let Some(m) = sink_muted {
+            if let Some(m) = levels.out_muted {
                 sys.muted = m;
             }
         }
-        if let Some(mm) = source_muted {
+        if let Some(mm) = levels.mic_muted {
             sys.mic_muted = mm;
         }
     });
@@ -2153,92 +1547,14 @@ async fn dbus_get_all_props(
     reply.body().deserialize::<HashMap<String, OwnedValue>>().ok()
 }
 
-fn decode_ssid_bytes(val: &OwnedValue) -> String {
-    let v: &Value<'_> = val;
-    if let Value::Array(arr) = v {
-        let mut bytes = Vec::with_capacity(arr.len());
-        for elem in arr.iter() {
-            if let Ok(b) = u8::try_from(elem) {
-                bytes.push(b);
-            }
-        }
-        return String::from_utf8_lossy(&bytes).trim().to_string();
-    }
-    String::new()
-}
-
-async fn fetch_saved_wifi_ssids(conn: &zbus::Connection) -> std::collections::HashSet<String> {
-    let mut out = std::collections::HashSet::new();
-    let Ok(reply) = conn
-        .call_method(
-            Some("org.freedesktop.NetworkManager"),
-            "/org/freedesktop/NetworkManager/Settings",
-            Some("org.freedesktop.NetworkManager.Settings"),
-            "ListConnections",
-            &(),
-        )
-        .await
-    else {
-        return out;
-    };
-    let Ok(paths) = reply.body().deserialize::<Vec<OwnedObjectPath>>() else {
-        return out;
-    };
-    type ConnSettings = HashMap<String, HashMap<String, OwnedValue>>;
-    for p in paths.into_iter().take(48) {
-        let Ok(rep) = conn
-            .call_method(
-                Some("org.freedesktop.NetworkManager"),
-                p.as_str(),
-                Some("org.freedesktop.NetworkManager.Settings.Connection"),
-                "GetSettings",
-                &(),
-            )
-            .await
-        else {
-            continue;
-        };
-        let Ok(settings) = rep.body().deserialize::<ConnSettings>() else {
-            continue;
-        };
-        if let Some(wl) = settings.get("802-11-wireless") {
-            if let Some(ssid_val) = wl.get("ssid") {
-                let s = decode_ssid_bytes(ssid_val);
-                if !s.is_empty() {
-                    out.insert(s);
-                }
-            }
-            if let Some(conn_sec) = settings.get("connection") {
-                if let Some(id_str) = conn_sec.get("id").and_then(|v| <&str>::try_from(v).ok()) {
-                    let trimmed = id_str.trim();
-                    if !trimmed.is_empty() {
-                        out.insert(trimmed.to_string());
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 async fn refresh_nm_dbus(
     conn: &zbus::Connection,
-    cached_wifi_dev: &mut Option<String>,
+    cached_wifi_dev: &mut Option<OwnedObjectPath>,
     shared: &Arc<Mutex<SysSnapshot>>,
     wakeup_fd: Option<i32>,
 ) {
-    let wifi_on = dbus_get_prop(
-        conn,
-        "org.freedesktop.NetworkManager",
-        "/org/freedesktop/NetworkManager",
-        "org.freedesktop.NetworkManager",
-        "WirelessEnabled",
-    )
-    .await
-    .and_then(|v| bool::try_from(v).ok())
-    .unwrap_or(false);
-
-    if !wifi_on {
+    let state = tb520fu_sys::wifi::get_wifi_state_cached(conn, cached_wifi_dev, false).await;
+    if !state.enabled {
         update_shared_sys(shared, wakeup_fd, |sys| {
             sys.wifi_on = false;
             sys.wifi_ssid.clear();
@@ -2247,160 +1563,22 @@ async fn refresh_nm_dbus(
         return;
     }
 
-    // Locate `NM_DEVICE_TYPE_WIFI` (`DeviceType == 2`)
-    let mut wifi_dev = cached_wifi_dev.clone();
-    if let Some(ref p) = wifi_dev {
-        let dt = dbus_get_prop(
-            conn,
-            "org.freedesktop.NetworkManager",
-            p,
-            "org.freedesktop.NetworkManager.Device",
-            "DeviceType",
-        )
-        .await
-        .and_then(|v| u32::try_from(v).ok());
-        if dt != Some(2) {
-            wifi_dev = None;
-        }
-    }
-    if wifi_dev.is_none() {
-        if let Ok(reply) = conn
-            .call_method(
-                Some("org.freedesktop.NetworkManager"),
-                "/org/freedesktop/NetworkManager",
-                Some("org.freedesktop.NetworkManager"),
-                "GetDevices",
-                &(),
-            )
-            .await
-        {
-            if let Ok(devs) = reply.body().deserialize::<Vec<OwnedObjectPath>>() {
-                for d in devs {
-                    let p = d.as_str();
-                    let dt = dbus_get_prop(
-                        conn,
-                        "org.freedesktop.NetworkManager",
-                        p,
-                        "org.freedesktop.NetworkManager.Device",
-                        "DeviceType",
-                    )
-                    .await
-                    .and_then(|v| u32::try_from(v).ok());
-                    if dt == Some(2) {
-                        wifi_dev = Some(p.to_string());
-                        break;
-                    }
-                }
-            }
-        }
-        *cached_wifi_dev = wifi_dev.clone();
-    }
-
-    let saved_ssids = fetch_saved_wifi_ssids(conn).await;
-    let mut active_ssid = String::new();
-    let mut active_sig = 0u8;
-    let mut nets: Vec<WifiNetwork> = Vec::new();
-
-    if let Some(dev_path) = wifi_dev {
-        let active_ap = dbus_get_prop(
-            conn,
-            "org.freedesktop.NetworkManager",
-            &dev_path,
-            "org.freedesktop.NetworkManager.Device.Wireless",
-            "ActiveAccessPoint",
-        )
-        .await
-        .and_then(|v| OwnedObjectPath::try_from(v).ok())
-        .map(|o| o.to_string())
+    let (active_ssid, active_sig) = state
+        .active
+        .as_ref()
+        .map(|a| (a.ssid.clone(), a.signal))
         .unwrap_or_default();
-
-        let ap_paths: Vec<String> = dbus_get_prop(
-            conn,
-            "org.freedesktop.NetworkManager",
-            &dev_path,
-            "org.freedesktop.NetworkManager.Device.Wireless",
-            "AccessPoints",
-        )
-        .await
-        .map(|v| {
-            let mut vpaths = Vec::new();
-            let v_ref: &Value<'_> = &v;
-            if let Value::Array(arr) = v_ref {
-                for e in arr.iter() {
-                    if let Value::ObjectPath(op) = e {
-                        vpaths.push(op.as_str().to_string());
-                    }
-                }
-            }
-            vpaths
+    let nets: Vec<WifiNetwork> = state
+        .shell_networks(18)
+        .into_iter()
+        .map(|ap| WifiNetwork {
+            ssid: ap.ssid,
+            signal: ap.strength,
+            active: ap.in_use,
+            secured: ap.secure,
+            saved: ap.saved,
         })
-        .unwrap_or_default();
-
-        for ap in ap_paths.into_iter().take(64) {
-            if ap.is_empty() || ap == "/" {
-                continue;
-            }
-            let Some(props) = dbus_get_all_props(
-                conn,
-                "org.freedesktop.NetworkManager",
-                &ap,
-                "org.freedesktop.NetworkManager.AccessPoint",
-            )
-            .await
-            else {
-                continue;
-            };
-            let ssid = props.get("Ssid").map(decode_ssid_bytes).unwrap_or_default();
-            if ssid.is_empty() {
-                continue;
-            }
-            let sig = props
-                .get("Strength")
-                .and_then(|v| u8::try_from(v).ok())
-                .unwrap_or(0)
-                .min(100);
-            let flags = props
-                .get("Flags")
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(0);
-            let wpa_flags = props
-                .get("WpaFlags")
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(0);
-            let rsn_flags = props
-                .get("RsnFlags")
-                .and_then(|v| u32::try_from(v).ok())
-                .unwrap_or(0);
-            let secured = (flags & 1) != 0 || wpa_flags != 0 || rsn_flags != 0;
-            let is_saved = saved_ssids.contains(&ssid);
-            let is_act = ap == active_ap;
-            if is_act {
-                active_ssid = ssid.clone();
-                active_sig = sig;
-            }
-            if let Some(existing) = nets.iter_mut().find(|n| n.ssid == ssid) {
-                existing.signal = existing.signal.max(sig);
-                existing.active |= is_act;
-                existing.secured |= secured;
-                existing.saved |= is_saved;
-            } else {
-                nets.push(WifiNetwork {
-                    ssid,
-                    signal: sig,
-                    active: is_act,
-                    secured,
-                    saved: is_saved,
-                });
-            }
-        }
-        nets.sort_by(|a, b| {
-            b.active
-                .cmp(&a.active)
-                .then_with(|| b.saved.cmp(&a.saved))
-                .then_with(|| b.signal.cmp(&a.signal))
-        });
-        nets.truncate(18);
-    }
+        .collect();
 
     update_shared_sys(shared, wakeup_fd, |sys| {
         sys.wifi_on = true;
@@ -2410,63 +1588,21 @@ async fn refresh_nm_dbus(
     });
 }
 
-fn looks_like_raw_mac(s: &str) -> bool {
-    let t = s.trim();
-    if t.len() == 17 {
-        let parts: Vec<&str> = t.split(|c| c == ':' || c == '-').collect();
-        if parts.len() == 6
-            && parts
-                .iter()
-                .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
-        {
-            return true;
-        }
-    }
-    false
-}
-
 async fn refresh_bluez_dbus(
     conn: &zbus::Connection,
-    ble_pen_since: &mut HashMap<String, Instant>,
-    ble_pen_bat_cache: &mut HashMap<String, u8>,
+    bt_tracker: &Arc<tokio::sync::Mutex<tb520fu_sys::bluetooth::BtPenTracker>>,
     shared: &Arc<Mutex<SysSnapshot>>,
     wakeup_fd: Option<i32>,
 ) -> bool {
-    type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
-
-    let Ok(reply) = conn
-        .call_method(
-            Some("org.bluez"),
-            "/",
-            Some("org.freedesktop.DBus.ObjectManager"),
-            "GetManagedObjects",
-            &(),
-        )
-        .await
-    else {
+    let discovering = BT_DISCOVERING.load(std::sync::atomic::Ordering::Relaxed);
+    let snap = {
+        let mut tracker = bt_tracker.lock().await;
+        tb520fu_sys::bluetooth::query_bt_snapshot(conn, discovering, &mut tracker).await
+    };
+    let Some(snap) = snap else {
         return false;
     };
-    let Ok(objs) = reply.body().deserialize::<ManagedObjects>() else {
-        return false;
-    };
-
-    let mut bt_on = false;
-    for ifaces in objs.values() {
-        if let Some(adp) = ifaces.get("org.bluez.Adapter1") {
-            if adp
-                .get("Powered")
-                .and_then(|v| bool::try_from(v).ok())
-                .unwrap_or(false)
-            {
-                bt_on = true;
-                break;
-            }
-        }
-    }
-
-    if !bt_on {
-        ble_pen_since.clear();
-        ble_pen_bat_cache.clear();
+    if !snap.enabled {
         update_shared_sys(shared, wakeup_fd, |sys| {
             sys.bt_on = false;
             sys.bt_device.clear();
@@ -2475,140 +1611,8 @@ async fn refresh_bluez_dbus(
         return false;
     }
 
-    let sysfs_bats = read_sysfs_hid_batteries();
-    let mut peripherals: Vec<BtPeripheral> = Vec::new();
-    let mut pending_pen_recheck = false;
-    for ifaces in objs.values() {
-        let Some(dev) = ifaces.get("org.bluez.Device1") else {
-            continue;
-        };
-        let paired = dev
-            .get("Paired")
-            .and_then(|v| bool::try_from(v).ok())
-            .unwrap_or(false);
-        let connected = dev
-            .get("Connected")
-            .and_then(|v| bool::try_from(v).ok())
-            .unwrap_or(false);
-        let services_resolved = dev
-            .get("ServicesResolved")
-            .and_then(|v| bool::try_from(v).ok())
-            .unwrap_or(false);
-        let mac = dev
-            .get("Address")
-            .and_then(|v| <&str>::try_from(v).ok())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if mac.is_empty() {
-            continue;
-        }
-        let raw_name = dev
-            .get("Name")
-            .and_then(|v| <&str>::try_from(v).ok())
-            .unwrap_or("")
-            .trim();
-        let name = dev
-            .get("Alias")
-            .and_then(|v| <&str>::try_from(v).ok())
-            .or_else(|| dev.get("Name").and_then(|v| <&str>::try_from(v).ok()))
-            .unwrap_or("蓝牙设备")
-            .trim()
-            .to_string();
-        if !paired && !connected {
-            let discovering = BT_DISCOVERING.load(std::sync::atomic::Ordering::Relaxed);
-            if !discovering
-                || raw_name.is_empty()
-                || looks_like_raw_mac(&name)
-                || name.eq_ignore_ascii_case(&mac)
-            {
-                continue;
-            }
-        }
-        let icon_hint = dev
-            .get("Icon")
-            .and_then(|v| <&str>::try_from(v).ok())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let ble_bat = ifaces
-            .get("org.bluez.Battery1")
-            .and_then(|b| b.get("Percentage"))
-            .and_then(|v| u8::try_from(v).ok())
-            .map(|p| p.min(100));
-        let mut bat = ble_bat;
-
-        let nl = name.to_ascii_lowercase();
-        let official_pen = (nl.contains("lenovo") && nl.contains("pen"))
-            || nl.contains("tab pen")
-            || nl.contains("ap500u")
-            || nl.contains("ap501u");
-
-        if official_pen {
-            if let Some(p) = ble_bat {
-                ble_pen_bat_cache.insert(mac.clone(), p);
-            } else if connected {
-                bat = ble_pen_bat_cache.get(&mac).copied();
-            } else {
-                ble_pen_bat_cache.remove(&mac);
-            }
-        } else if bat.is_none() {
-            let mac_l = mac.to_ascii_lowercase();
-            for (m, cap) in &sysfs_bats {
-                if m.contains(&nl) || nl.contains(m) || m.contains(&mac_l) {
-                    bat = Some(*cap);
-                    break;
-                }
-            }
-        }
-
-        let kind = if official_pen {
-            BtDevKind::Stylus
-        } else {
-            BtDevKind::from_bluez_hints(&icon_hint, &name)
-        };
-        // Filter 2-second unauthenticated BLE flapping (`PIN or Key Missing` / `read_pnpid_cb`):
-        // - Once GATT services resolve or `org.bluez.Battery1` is present, encryption succeeded
-        //   and the BLE session is immediately valid (do not block behind a 2.8s timer deadlock).
-        // - Otherwise require `>= 2.8s` continuous link and schedule a follow-up recheck.
-        let stable_connected = if official_pen {
-            if !connected {
-                ble_pen_since.remove(&mac);
-                false
-            } else if ble_bat.is_some() || services_resolved {
-                ble_pen_since.entry(mac.clone()).or_insert_with(Instant::now);
-                true
-            } else {
-                let since = *ble_pen_since.entry(mac.clone()).or_insert_with(Instant::now);
-                if since.elapsed() >= Duration::from_millis(2800) {
-                    true
-                } else {
-                    pending_pen_recheck = true;
-                    false
-                }
-            }
-        } else {
-            connected
-        };
-        peripherals.push(BtPeripheral {
-            name,
-            mac,
-            kind,
-            battery_pct: bat,
-            official_pen,
-            paired,
-            connected: stable_connected,
-            charging: false,
-        });
-    }
-    peripherals.sort_by(|a, b| {
-        b.connected
-            .cmp(&a.connected)
-            .then_with(|| b.paired.cmp(&a.paired))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    let bt_device = peripherals
+    let bt_device = snap
+        .peripherals
         .iter()
         .find(|d| d.connected)
         .map(|d| d.name.clone())
@@ -2617,9 +1621,9 @@ async fn refresh_bluez_dbus(
     update_shared_sys(shared, wakeup_fd, |sys| {
         sys.bt_on = true;
         sys.bt_device = bt_device;
-        sys.bt_peripherals = peripherals;
+        sys.bt_peripherals = snap.peripherals;
     });
-    pending_pen_recheck
+    snap.pending_pen_recheck
 }
 
 async fn refresh_power_profile_dbus(
@@ -2627,29 +1631,7 @@ async fn refresh_power_profile_dbus(
     shared: &Arc<Mutex<SysSnapshot>>,
     wakeup_fd: Option<i32>,
 ) {
-    let mut profile = dbus_get_prop(
-        conn,
-        "org.freedesktop.UPower.PowerProfiles",
-        "/org/freedesktop/UPower/PowerProfiles",
-        "org.freedesktop.UPower.PowerProfiles",
-        "ActiveProfile",
-    )
-    .await
-    .and_then(|v| String::try_from(v).ok());
-
-    if profile.is_none() {
-        profile = dbus_get_prop(
-            conn,
-            "net.hadess.PowerProfiles",
-            "/net/hadess/PowerProfiles",
-            "net.hadess.PowerProfiles",
-            "ActiveProfile",
-        )
-        .await
-        .and_then(|v| String::try_from(v).ok());
-    }
-
-    if let Some(p) = profile.filter(|s| !s.is_empty()) {
+    if let Some(p) = tb520fu_sys::power_idle::get_power_profile_dbus(conn).await {
         update_shared_sys(shared, wakeup_fd, |sys| {
             sys.power_profile = p;
         });
@@ -2756,12 +1738,90 @@ async fn refresh_mpris_dbus(
         }
     }
 
-    *active_player.lock().unwrap() = chosen_dest;
+    *active_player.lock().unwrap_or_else(|e| e.into_inner()) = chosen_dest;
     update_shared_sys(shared, wakeup_fd, |sys| {
         sys.media_playing = chosen_playing;
         sys.media_title = chosen_title;
         sys.media_artist = chosen_artist;
     });
+}
+
+async fn acquire_mpris_sleep_inhibitor(conn: &zbus::Connection) -> Option<zbus::zvariant::OwnedFd> {
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.login1.Manager"),
+            "Inhibit",
+            &(
+                "sleep",
+                "tb520fu-shell",
+                "Pause active MPRIS media before suspend",
+                "delay",
+            ),
+        )
+        .await
+        .ok()?;
+    reply.body().deserialize::<zbus::zvariant::OwnedFd>().ok()
+}
+
+/// Pauses all actively playing `org.mpris.MediaPlayer2.*` players over session D-Bus
+/// (0 forks, bounded by a short timeout) so media does not blast behind the lockscreen
+/// on S3 wake. Hardware ALSA/Q6APM S3 teardown is handled natively in the kernel.
+async fn pause_active_mpris_before_sleep(ses_conn: &zbus::Connection) {
+    let _ = tokio::time::timeout(Duration::from_millis(800), async {
+        let Ok(reply) = ses_conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "ListNames",
+                &(),
+            )
+            .await
+        else {
+            return;
+        };
+        let Ok(names) = reply.body().deserialize::<Vec<String>>() else {
+            return;
+        };
+        for dest in names
+            .into_iter()
+            .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
+        {
+            let playing = tokio::time::timeout(
+                Duration::from_millis(200),
+                dbus_get_prop(
+                    ses_conn,
+                    &dest,
+                    "/org/mpris/MediaPlayer2",
+                    "org.mpris.MediaPlayer2.Player",
+                    "PlaybackStatus",
+                ),
+            )
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| String::try_from(v).ok())
+            .as_deref()
+            == Some("Playing");
+
+            if playing {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    ses_conn.call_method(
+                        Some(dest.as_str()),
+                        "/org/mpris/MediaPlayer2",
+                        Some("org.mpris.MediaPlayer2.Player"),
+                        "Pause",
+                        &(),
+                    ),
+                )
+                .await;
+            }
+        }
+    })
+    .await;
 }
 
 fn apply_sensor_orientation(orient: &str, last_orient: &mut String) {
@@ -2795,27 +1855,49 @@ pub fn spawn_shell_async_runtime(
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<AsyncBusCmd>();
     let _ = ASYNC_BUS_TX.set(cmd_tx);
 
+    if session_daemon {
+        let cfg_bus_tx = bus_tx.clone();
+        let cfg_wake = wakeup_fd;
+        let _ = std::thread::Builder::new()
+            .name("tb520fu-cfg-watch".into())
+            .spawn(move || {
+                let mut prev_cfg = tb520fu_sys::config::load_or_migrate();
+                tb520fu_sys::config::reconcile_downstream(None, &prev_cfg);
+                let Some(mut watcher) = tb520fu_sys::config::ConfigWatcher::new(true) else {
+                    return;
+                };
+                loop {
+                    if let Some(next_cfg) = watcher.read_next_change() {
+                        if next_cfg != prev_cfg {
+                            tb520fu_sys::config::reconcile_downstream(Some(&prev_cfg), &next_cfg);
+                            prev_cfg = next_cfg.clone();
+                            let _ = cfg_bus_tx.send(ShellBusEvent::ConfigReloaded(Box::new(next_cfg)));
+                            if let Some(fd) = cfg_wake {
+                                let one: u64 = 1;
+                                unsafe {
+                                    libc::write(fd, &one as *const u64 as *const libc::c_void, 8);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
     // Seed initial sysfs/clock/PipeWire snapshot synchronously so frame 1 already shows accurate clock, battery & volume
     {
-        let mut init = shared.lock().unwrap();
+        let mut init = shared.lock().unwrap_or_else(|e| e.into_inner());
         poll_inprocess_hw_and_clock(&mut init);
         if session_daemon {
-            if let Ok(out) = std::process::Command::new("wpctl")
-                .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-                .output()
-            {
-                let s = String::from_utf8_lossy(&out.stdout);
-                let (p, m) = parse_wpctl_volume_line(&s);
-                if let Some(v) = p {
-                    init.volume_pct = v;
-                }
+            let levels = tb520fu_sys::audio::read_default_levels();
+            if let Some(v) = levels.out_vol_pct {
+                init.volume_pct = v;
+            }
+            if let Some(m) = levels.out_muted {
                 init.muted = m;
             }
-            if let Ok(out) = std::process::Command::new("wpctl")
-                .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
-                .output()
-            {
-                init.mic_muted = String::from_utf8_lossy(&out.stdout).contains("MUTED");
+            if let Some(mm) = levels.mic_muted {
+                init.mic_muted = mm;
             }
         }
     }
@@ -2910,7 +1992,7 @@ pub fn spawn_shell_async_runtime(
                                 let Ok(Some(line)) = lines.next_line().await else {
                                     break;
                                 };
-                                if !is_relevant_pactl_event(&line) {
+                                if !tb520fu_sys::audio::is_relevant_pactl_event(&line) {
                                     continue;
                                 }
                                 // 28ms debounce window coalescing volume-slider bursts
@@ -2928,12 +2010,15 @@ pub fn spawn_shell_async_runtime(
                 }
 
                 // 3. System D-Bus tasks (`NetworkManager`, `BlueZ`, `PowerProfiles`, `logind`, `SensorProxy`)
+                let shared_bt_tracker = Arc::new(tokio::sync::Mutex::new(
+                    tb520fu_sys::bluetooth::BtPenTracker::new(),
+                ));
                 if let Some(ref sc) = sys_conn {
                     // 3a. NetworkManager
                     let sc_nm = sc.clone();
                     let shared_nm = shared.clone();
                     tokio::task::spawn_local(async move {
-                        let mut cached_dev: Option<String> = None;
+                        let mut cached_dev: Option<OwnedObjectPath> = None;
                         refresh_nm_dbus(&sc_nm, &mut cached_dev, &shared_nm, wakeup_fd).await;
                         let Ok(rule) = zbus::MatchRule::builder()
                             .msg_type(zbus::message::Type::Signal)
@@ -2968,16 +2053,14 @@ pub fn spawn_shell_async_runtime(
                         }
                     });
 
-                    // 3b. BlueZ (`GetManagedObjects`)
+                    // 3b. BlueZ (`GetManagedObjects` via `tb520fu-sys::bluetooth`)
                     let sc_bz = sc.clone();
                     let shared_bz = shared.clone();
+                    let bt_tracker_watch = shared_bt_tracker.clone();
                     tokio::task::spawn_local(async move {
-                        let mut ble_pen_since: HashMap<String, Instant> = HashMap::new();
-                        let mut ble_pen_bat_cache: HashMap<String, u8> = HashMap::new();
                         let mut pending_recheck = refresh_bluez_dbus(
                             &sc_bz,
-                            &mut ble_pen_since,
-                            &mut ble_pen_bat_cache,
+                            &bt_tracker_watch,
                             &shared_bz,
                             wakeup_fd,
                         )
@@ -3037,8 +2120,7 @@ pub fn spawn_shell_async_runtime(
                             last_bz_refresh = Instant::now();
                             pending_recheck = refresh_bluez_dbus(
                                 &sc_bz,
-                                &mut ble_pen_since,
-                                &mut ble_pen_bat_cache,
+                                &bt_tracker_watch,
                                 &shared_bz,
                                 wakeup_fd,
                             )
@@ -3155,8 +2237,12 @@ pub fn spawn_shell_async_runtime(
                         }
                     });
 
-                    // 3d-ii. `PrepareForSleep(false)` instant clock/battery/DPMS sync on S3 resume
+                    // 3d-ii. `PrepareForSleep`:
+                    //   - `true` (entering S3): pause active MPRIS players over session D-Bus
+                    //     (0 forks) and immediately drop our `sleep` delay inhibitor;
+                    //   - `false` (S3 resume): re-arm delay inhibitor + instant clock/battery/DPMS sync.
                     let sc_resume = sc.clone();
+                    let ses_sleep = ses_conn.clone();
                     let shared_resume = shared.clone();
                     let tx_resume = bus_tx.clone();
                     tokio::task::spawn_local(async move {
@@ -3173,16 +2259,35 @@ pub fn spawn_shell_async_runtime(
                         else {
                             return;
                         };
+                        let mut sleep_inhibit = if ses_sleep.is_some() {
+                            acquire_mpris_sleep_inhibitor(&sc_resume).await
+                        } else {
+                            None
+                        };
                         while let Some(msg) = next_bus_msg(&mut stream).await {
-                            if msg.body().deserialize::<bool>() == Ok(false) {
-                                update_shared_sys(
-                                    &shared_resume,
-                                    wakeup_fd,
-                                    poll_inprocess_hw_and_clock,
-                                );
-                                let _ = tx_resume
-                                    .send(crate::notifications::ShellBusEvent::SystemResumed);
-                                wake_fd(wakeup_fd);
+                            match msg.body().deserialize::<bool>() {
+                                Ok(true) => {
+                                    if let Some(ref ses) = ses_sleep {
+                                        pause_active_mpris_before_sleep(ses).await;
+                                    }
+                                    // Always release the delay lock so logind proceeds into S3.
+                                    sleep_inhibit = None;
+                                }
+                                Ok(false) => {
+                                    if ses_sleep.is_some() && sleep_inhibit.is_none() {
+                                        sleep_inhibit =
+                                            acquire_mpris_sleep_inhibitor(&sc_resume).await;
+                                    }
+                                    update_shared_sys(
+                                        &shared_resume,
+                                        wakeup_fd,
+                                        poll_inprocess_hw_and_clock,
+                                    );
+                                    let _ = tx_resume
+                                        .send(crate::notifications::ShellBusEvent::SystemResumed);
+                                    wake_fd(wakeup_fd);
+                                }
+                                Err(_) => {}
                             }
                         }
                     });
@@ -3207,9 +2312,8 @@ pub fn spawn_shell_async_runtime(
                         };
 
                         loop {
-                            let panel_on = fs::read_to_string("/sys/class/drm/card1-DSI-1/dpms")
-                                .map(|s| s.trim() == "On")
-                                .unwrap_or(true);
+                            let panel_on =
+                                tb520fu_sys::daemon::read_dsi_panel_dpms_on().unwrap_or(true);
                             let want = auto_rotate_flag.load(std::sync::atomic::Ordering::Relaxed)
                                 && panel_on;
                             if want != claimed {
@@ -3353,58 +2457,30 @@ pub fn spawn_shell_async_runtime(
                 let bri_flushing = std::rc::Rc::new(std::cell::Cell::new(false));
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
-                        AsyncBusCmd::OskMethod(method) => {
-                            if let Some(ref ses) = ses_conn {
-                                let _ = ses
-                                    .call_method(
-                                        Some("fyi.tb520fu.Osk"),
-                                        "/Osk",
-                                        Some("fyi.tb520fu.Osk"),
-                                        method,
-                                        &(),
-                                    )
-                                    .await;
-                            }
-                        }
                         AsyncBusCmd::SetWifiEnabled(on) => {
-                            let mut ok = false;
-                            if let Some(ref sc) = sys_conn {
-                                ok = sc
-                                    .call_method(
-                                        Some("org.freedesktop.NetworkManager"),
-                                        "/org/freedesktop/NetworkManager",
-                                        Some("org.freedesktop.DBus.Properties"),
-                                        "Set",
-                                        &(
-                                            "org.freedesktop.NetworkManager",
-                                            "WirelessEnabled",
-                                            Value::from(on),
-                                        ),
-                                    )
-                                    .await
-                                    .is_ok();
-                            }
+                            let ok = match sys_conn {
+                                Some(ref sc) => tb520fu_sys::wifi::set_wifi_enabled_dbus(sc, on).await,
+                                None => false,
+                            };
                             if !ok {
-                                let arg = if on { "on" } else { "off" };
-                                let _ = tokio::process::Command::new("nmcli")
-                                    .args(["radio", "wifi", arg])
-                                    .status()
-                                    .await;
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    tb520fu_sys::wifi::set_wifi_enabled(on);
+                                })
+                                .await;
                             }
                         }
                         AsyncBusCmd::TriggerWifiScan => {
-                            let _ = tokio::task::spawn_blocking(|| {
-                                if call_cmd_daemon_json("{\"cmd\":\"wifi_rescan\"}").is_none() {
-                                    let _ = Command::new("nmcli")
-                                        .args(["device", "wifi", "rescan"])
-                                        .status();
-                                }
-                            });
                             if let Some(ref sc) = sys_conn {
                                 let sc_scan = sc.clone();
                                 let shared_scan = shared.clone();
                                 tokio::task::spawn_local(async move {
-                                    let mut dev_cache: Option<String> = None;
+                                    if !tb520fu_sys::wifi::trigger_wifi_scan_dbus(&sc_scan).await {
+                                        let _ = tokio::task::spawn_blocking(
+                                            tb520fu_sys::wifi::trigger_wifi_scan,
+                                        )
+                                        .await;
+                                    }
+                                    let mut dev_cache: Option<OwnedObjectPath> = None;
                                     for delay_ms in [1200u64, 1500, 1600] {
                                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                                         refresh_nm_dbus(
@@ -3416,49 +2492,36 @@ pub fn spawn_shell_async_runtime(
                                         .await;
                                     }
                                 });
+                            } else {
+                                let _ = tokio::task::spawn_blocking(
+                                    tb520fu_sys::wifi::trigger_wifi_scan,
+                                );
                             }
                         }
                         AsyncBusCmd::ConnectWifi { ssid, password } => {
                             let sc_opt = sys_conn.clone();
                             let shared_cw = shared.clone();
                             tokio::task::spawn_local(async move {
-                                let s_cl = ssid.clone();
-                                let pw_cl = password.clone();
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    let payload = serde_json::json!({
-                                        "cmd": "wifi_connect",
-                                        "ssid": s_cl,
-                                        "password": pw_cl,
+                                let dbus_ok = if let Some(ref sc) = sc_opt {
+                                    tb520fu_sys::wifi::connect_wifi_dbus(
+                                        sc,
+                                        &ssid,
+                                        password.as_deref(),
+                                    )
+                                    .await
+                                } else {
+                                    false
+                                };
+                                if !dbus_ok {
+                                    let s_cl = ssid.clone();
+                                    let pw_cl = password.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        tb520fu_sys::wifi::connect_wifi(&s_cl, pw_cl.as_deref());
                                     })
-                                    .to_string();
-                                    if call_cmd_daemon_json(&payload).is_none() {
-                                        if let Some(pw) = pw_cl.filter(|p| !p.is_empty()) {
-                                            let _ = Command::new("nmcli")
-                                                .args([
-                                                    "device",
-                                                    "wifi",
-                                                    "connect",
-                                                    &s_cl,
-                                                    "password",
-                                                    &pw,
-                                                ])
-                                                .status();
-                                        } else {
-                                            let ok = Command::new("nmcli")
-                                                .args(["connection", "up", &s_cl])
-                                                .status()
-                                                .is_ok_and(|st| st.success());
-                                            if !ok {
-                                                let _ = Command::new("nmcli")
-                                                    .args(["device", "wifi", "connect", &s_cl])
-                                                    .status();
-                                            }
-                                        }
-                                    }
-                                })
-                                .await;
+                                    .await;
+                                }
                                 if let Some(sc) = sc_opt {
-                                    let mut dev_cache: Option<String> = None;
+                                    let mut dev_cache: Option<OwnedObjectPath> = None;
                                     refresh_nm_dbus(&sc, &mut dev_cache, &shared_cw, wakeup_fd)
                                         .await;
                                     tokio::time::sleep(Duration::from_millis(2200)).await;
@@ -3468,19 +2531,10 @@ pub fn spawn_shell_async_runtime(
                             });
                         }
                         AsyncBusCmd::SetBtEnabled(on) => {
-                            let mut ok = false;
-                            if let Some(ref sc) = sys_conn {
-                                ok = sc
-                                    .call_method(
-                                        Some("org.bluez"),
-                                        "/org/bluez/hci0",
-                                        Some("org.freedesktop.DBus.Properties"),
-                                        "Set",
-                                        &("org.bluez.Adapter1", "Powered", Value::from(on)),
-                                    )
-                                    .await
-                                    .is_ok();
-                            }
+                            let ok = match sys_conn {
+                                Some(ref sc) => tb520fu_sys::bluetooth::set_bt_enabled(sc, on).await,
+                                None => false,
+                            };
                             if !ok {
                                 let arg = if on { "on" } else { "off" };
                                 let _ = tokio::process::Command::new("bluetoothctl")
@@ -3491,29 +2545,14 @@ pub fn spawn_shell_async_runtime(
                         }
                         AsyncBusCmd::SetBtDiscovery(active) => {
                             if let Some(ref sc) = sys_conn {
-                                let method = if active {
-                                    "StartDiscovery"
-                                } else {
-                                    "StopDiscovery"
-                                };
-                                let _ = sc
-                                    .call_method(
-                                        Some("org.bluez"),
-                                        "/org/bluez/hci0",
-                                        Some("org.bluez.Adapter1"),
-                                        method,
-                                        &(),
-                                    )
-                                    .await;
+                                let _ = tb520fu_sys::bluetooth::set_bt_discovery(sc, active).await;
                                 let sc_ref = sc.clone();
                                 let shared_ref = shared.clone();
+                                let tracker_ref = shared_bt_tracker.clone();
                                 tokio::task::spawn_local(async move {
-                                    let mut pen_s = HashMap::new();
-                                    let mut pen_c = HashMap::new();
                                     let _ = refresh_bluez_dbus(
                                         &sc_ref,
-                                        &mut pen_s,
-                                        &mut pen_c,
+                                        &tracker_ref,
                                         &shared_ref,
                                         wakeup_fd,
                                     )
@@ -3529,8 +2568,7 @@ pub fn spawn_shell_async_runtime(
                                                 .await;
                                             let _ = refresh_bluez_dbus(
                                                 &sc_ref,
-                                                &mut pen_s,
-                                                &mut pen_c,
+                                                &tracker_ref,
                                                 &shared_ref,
                                                 wakeup_fd,
                                             )
@@ -3547,61 +2585,20 @@ pub fn spawn_shell_async_runtime(
                         } => {
                             let sc_opt = sys_conn.clone();
                             let shared_bt = shared.clone();
+                            let tracker_ref = shared_bt_tracker.clone();
                             tokio::task::spawn_local(async move {
-                                let dev_path = format!(
-                                    "/org/bluez/hci0/dev_{}",
-                                    mac.trim().replace(':', "_").to_ascii_uppercase()
-                                );
-                                let mut ok = false;
-                                if let Some(ref sc) = sc_opt {
-                                    if disconnect {
-                                        ok = sc
-                                            .call_method(
-                                                Some("org.bluez"),
-                                                dev_path.as_str(),
-                                                Some("org.bluez.Device1"),
-                                                "Disconnect",
-                                                &(),
-                                            )
-                                            .await
-                                            .is_ok();
-                                    } else {
-                                        if !paired {
-                                            let _ = sc
-                                                .call_method(
-                                                    Some("org.bluez"),
-                                                    dev_path.as_str(),
-                                                    Some("org.bluez.Device1"),
-                                                    "Pair",
-                                                    &(),
-                                                )
-                                                .await;
-                                            let _ = sc
-                                                .call_method(
-                                                    Some("org.bluez"),
-                                                    dev_path.as_str(),
-                                                    Some("org.freedesktop.DBus.Properties"),
-                                                    "Set",
-                                                    &(
-                                                        "org.bluez.Device1",
-                                                        "Trusted",
-                                                        Value::from(true),
-                                                    ),
-                                                )
-                                                .await;
-                                        }
-                                        ok = sc
-                                            .call_method(
-                                                Some("org.bluez"),
-                                                dev_path.as_str(),
-                                                Some("org.bluez.Device1"),
-                                                "Connect",
-                                                &(),
-                                            )
-                                            .await
-                                            .is_ok();
+                                let ok = match sc_opt {
+                                    Some(ref sc) => {
+                                        tb520fu_sys::bluetooth::toggle_bt_device_by_mac(
+                                            sc,
+                                            &mac,
+                                            disconnect,
+                                            paired,
+                                        )
+                                        .await
                                     }
-                                }
+                                    None => false,
+                                };
                                 if !ok {
                                     if disconnect {
                                         let _ = tokio::process::Command::new("bluetoothctl")
@@ -3626,12 +2623,9 @@ pub fn spawn_shell_async_runtime(
                                     }
                                 }
                                 if let Some(ref sc) = sc_opt {
-                                    let mut pen_s = HashMap::new();
-                                    let mut pen_c = HashMap::new();
                                     let _ = refresh_bluez_dbus(
                                         sc,
-                                        &mut pen_s,
-                                        &mut pen_c,
+                                        &tracker_ref,
                                         &shared_bt,
                                         wakeup_fd,
                                     )
@@ -3645,7 +2639,10 @@ pub fn spawn_shell_async_runtime(
                                 "next" => "Next",
                                 _ => "PlayPause",
                             };
-                            let dest = active_mpris.lock().unwrap().clone();
+                            let dest = active_mpris
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
                             let mut ok = false;
                             if let (Some(ref ses), Some(ref player)) = (&ses_conn, &dest) {
                                 ok = ses
@@ -3681,19 +2678,15 @@ pub fn spawn_shell_async_runtime(
                                             break;
                                         }
                                         let v_u8 = (v as u8).min(100);
-                                        shared_vol.lock().unwrap().volume_pct = v_u8;
+                                        shared_vol
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .volume_pct = v_u8;
                                         LAST_VOL_DRAG_MS.store(
                                             mono_millis(),
                                             std::sync::atomic::Ordering::Relaxed,
                                         );
-                                        let _ = tokio::process::Command::new("wpctl")
-                                            .args([
-                                                "set-volume",
-                                                "@DEFAULT_AUDIO_SINK@",
-                                                &format!("{v_u8}%"),
-                                            ])
-                                            .status()
-                                            .await;
+                                        tb520fu_sys::audio::set_output_volume_raw_async(v_u8).await;
                                         LAST_VOL_DRAG_MS.store(
                                             mono_millis(),
                                             std::sync::atomic::Ordering::Relaxed,
@@ -3716,13 +2709,16 @@ pub fn spawn_shell_async_runtime(
                                             break;
                                         }
                                         let b_u8 = (b as u8).clamp(1, 100);
-                                        shared_bri.lock().unwrap().brightness_pct = b_u8;
+                                        shared_bri
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .brightness_pct = b_u8;
                                         LAST_BRI_DRAG_MS.store(
                                             mono_millis(),
                                             std::sync::atomic::Ordering::Relaxed,
                                         );
                                         let _ = tokio::task::spawn_blocking(move || {
-                                            apply_brightness_blocking(b_u8);
+                                            tb520fu_sys::daemon::set_brightness_with_fallback(b_u8);
                                         })
                                         .await;
                                         LAST_BRI_DRAG_MS.store(
@@ -3735,44 +2731,34 @@ pub fn spawn_shell_async_runtime(
                             }
                         }
                         AsyncBusCmd::SetAutobright(on) => {
-                            shared.lock().unwrap().autobright = on;
+                            shared.lock().unwrap_or_else(|e| e.into_inner()).autobright = on;
                             LAST_BRI_DRAG_MS
                                 .store(mono_millis(), std::sync::atomic::Ordering::Relaxed);
                             let _ = tokio::task::spawn_blocking(move || {
-                                let _ = call_cmd_daemon_json(&format!(
-                                    "{{\"cmd\":\"set_autobright\",\"enabled\":{on}}}"
-                                ));
+                                tb520fu_sys::daemon::set_autobright_fast(on);
                             })
                             .await;
                             LAST_BRI_DRAG_MS
                                 .store(mono_millis(), std::sync::atomic::Ordering::Relaxed);
                         }
                         AsyncBusCmd::ToggleTorch => {
-                            let _ = tokio::task::spawn_blocking(|| {
-                                let _ = call_cmd_daemon_json("{\"cmd\":\"toggle_torch\"}");
-                            })
+                            let _ = tokio::task::spawn_blocking(
+                                tb520fu_sys::daemon::toggle_torch_fast,
+                            )
                             .await;
                         }
                         AsyncBusCmd::SetChargeLimit(limit) => {
                             let _ = tokio::task::spawn_blocking(move || {
-                                let _ = call_cmd_daemon_json(&format!(
-                                    "{{\"cmd\":\"set_charge_limit\",\"limit\":{limit}}}"
-                                ));
+                                tb520fu_sys::daemon::set_charge_limit_fast(limit);
                             })
                             .await;
                         }
                         AsyncBusCmd::ToggleMute => {
-                            let _ = tokio::process::Command::new("wpctl")
-                                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
-                                .status()
-                                .await;
+                            tb520fu_sys::audio::toggle_output_mute_async().await;
                             refresh_audio_wpctl(&shared, wakeup_fd).await;
                         }
                         AsyncBusCmd::ToggleMicMute => {
-                            let _ = tokio::process::Command::new("wpctl")
-                                .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
-                                .status()
-                                .await;
+                            tb520fu_sys::audio::toggle_mic_mute_async().await;
                             refresh_audio_wpctl(&shared, wakeup_fd).await;
                         }
                         AsyncBusCmd::UnlockLogindSession => {
@@ -3783,7 +2769,12 @@ pub fn spawn_shell_async_runtime(
                         }
                         AsyncBusCmd::GpuBoost(ms) => {
                             let _ = tokio::task::spawn_blocking(move || {
-                                send_daemon_boost_now(ms);
+                                tb520fu_sys::daemon::boost_now(ms);
+                            });
+                        }
+                        AsyncBusCmd::SetWaydroidActive(active) => {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                tb520fu_sys::daemon::set_waydroid_active_fast(active);
                             });
                         }
                         AsyncBusCmd::EmitPrefsChanged { key, value_json } => {
@@ -4258,20 +3249,20 @@ mod tests {
 
     #[test]
     fn pactl_filter_matches_sink_and_ignores_sink_input_stream_churn() {
-        assert!(is_relevant_pactl_event("Event 'change' on sink #52"));
-        assert!(is_relevant_pactl_event("Event 'change' on source #53"));
-        assert!(is_relevant_pactl_event("Event 'change' on server #0"));
-        assert!(!is_relevant_pactl_event("Event 'change' on sink-input #91"));
-        assert!(!is_relevant_pactl_event("Event 'new' on source-output #12"));
-        assert!(!is_relevant_pactl_event("Event 'change' on client #44"));
+        assert!(tb520fu_sys::audio::is_relevant_pactl_event("Event 'change' on sink #52"));
+        assert!(tb520fu_sys::audio::is_relevant_pactl_event("Event 'change' on source #53"));
+        assert!(tb520fu_sys::audio::is_relevant_pactl_event("Event 'change' on server #0"));
+        assert!(!tb520fu_sys::audio::is_relevant_pactl_event("Event 'change' on sink-input #91"));
+        assert!(!tb520fu_sys::audio::is_relevant_pactl_event("Event 'new' on source-output #12"));
+        assert!(!tb520fu_sys::audio::is_relevant_pactl_event("Event 'change' on client #44"));
     }
 
     #[test]
     fn wpctl_volume_parser_handles_normal_and_muted() {
-        assert_eq!(parse_wpctl_volume_line("Volume: 0.40\n"), (Some(40), false));
+        assert_eq!(tb520fu_sys::audio::parse_wpctl_volume("Volume: 0.40\n"), Some((40, false)));
         assert_eq!(
-            parse_wpctl_volume_line("Volume: 0.62 [MUTED]\n"),
-            (Some(62), true)
+            tb520fu_sys::audio::parse_wpctl_volume("Volume: 0.62 [MUTED]\n"),
+            Some((62, true))
         );
     }
 
@@ -4335,6 +3326,12 @@ mod tests {
                 ref value_json,
             }) if key == "night_light" && value_json == "true"
         ));
+        assert!(matches!(
+            parse_shell_ctrl_line("lock"),
+            Some(ShellBusEvent::LockRequested)
+        ));
+        // Unauthenticated `unlock` over the user ctrl socket must remain permanently rejected.
+        assert!(parse_shell_ctrl_line("unlock").is_none());
     }
 
     #[test]

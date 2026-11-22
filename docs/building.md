@@ -20,11 +20,11 @@ Niri 和相机组件在平板上的 Debian 里直接编译。
 
 | 目录 | 内容 |
 |---|---|
-| [`kernel/patches/`](../kernel/patches/) | 补丁系列：`0001` 是设备移植，之后是 TEE、SELinux、视频硬件解码、Waydroid 容器所需的修改 |
-| [`kernel/configs/`](../kernel/configs/) | 内核配置，当前使用 `config-7.3.3-full4` |
+| [`kernel/patches/`](../kernel/patches/) | 11 个按子系统拆分的主题补丁（`0001`–`0011`，详见 [`kernel/patches/README.md`](../kernel/patches/README.md)） |
+| [`kernel/configs/`](../kernel/configs/) | 内核配置，当前使用 `config-7.3.3-tb1` |
 | [`kernel/initramfs/`](../kernel/initramfs/) | 内嵌的 initramfs |
 | [`kernel/scripts/`](../kernel/scripts/) | 写入蓝牙地址的 `set-bdaddr.sh` |
-| [`kernel/dts/`](../kernel/dts/)、[`kernel/drivers/`](../kernel/drivers/) | 设备树和几个驱动的单独副本，便于阅读（补丁里已包含） |
+| [`kernel/dts/`](../kernel/dts/)、[`kernel/drivers/`](../kernel/drivers/) | 设备树和几个核心驱动的单独副本，便于阅读（补丁里已包含） |
 
 取得源码：
 
@@ -32,7 +32,7 @@ Niri 和相机组件在平板上的 Debian 里直接编译。
 tar -xf linux-7.3.3.tar.xz && cd linux-7.3.3
 git init -q && git add -A && git commit -q -m "Linux 7.3.3"
 git am --keep-cr <本仓库>/kernel/patches/*.patch
-cp <本仓库>/kernel/configs/config-7.3.3-full4 .config
+cp <本仓库>/kernel/configs/config-7.3.3-tb1 .config
 ```
 
 部分厂商驱动的源文件使用 CRLF 行尾，`--keep-cr` 让它们保持原样。
@@ -62,7 +62,7 @@ make LOCALVERSION= INSTALL_MOD_PATH=<输出目录> INSTALL_MOD_STRIP=1 modules_i
 
 内核没有开启模块版本校验（`MODVERSIONS`）。只刷新内核、不换模块，新内核可能加载结构不兼容的旧模块，直接崩溃。建议：
 
-- 每种配置用不同的 `CONFIG_LOCALVERSION`（例如 `-full4`），让模块装进各自的 `/usr/lib/modules/<版本>/`；
+- 每种配置用不同的 `CONFIG_LOCALVERSION`（例如 `-tb1`、`-tb2`），让模块装进各自的 `/usr/lib/modules/<版本>/`；
 - 先把新模块装到平板上，再刷新的开机镜像；旧版本的模块目录保留，便于回退。
 
 ## 开机镜像（boot_a）
@@ -92,22 +92,25 @@ fastboot reboot
 
 [`niri/build-niri-hdr.sh`](../niri/build-niri-hdr.sh) 在平板上以 root 运行：安装依赖，取 `losnoco/niri` 和 `losnoco/smithay` 的固定提交，打上 [`niri/patches/`](../niri/patches/) 的补丁后编译安装。需要 Rust 1.87 以上；Debian 13 自带的版本太旧，脚本会从 `trixie-backports` 安装。
 
-补丁内容：
+补丁内容（详见 [`niri/README.md`](../niri/README.md)）：
 
 | 补丁 | 内容 |
 |---|---|
 | `0001` | 内屏 HDR：用背光余量在 SDR 屏幕上显示 HDR 高光 |
 | `0002`–`0005` | 多指触控手势、护眼和阅读模式（硬件色彩矩阵）、触控拖动窗口、触控板手势 |
+| `0006` | `scale-to-fit`：等比缩放固定分辨率客户端（如 Waydroid）并保持 1:1 指针/触控/笔坐标 |
+| `0007` | 窗口顶栏胶囊智能避让与明暗自适应对比度 |
+| `0008` + `smithay-0001` | IME 输入光标坐标共享（支持 120 Hz 光标跟随拼音候选栏）与手写笔点按自动唤起软键盘 |
 
 内屏 HDR 还需要在 Niri 配置中打开，见 [硬件说明](hardware.md#hdr)。
 
 ## 相机
 
-[`camera/libcamera/build.sh`](../camera/libcamera/build.sh) 在平板上以桌面用户运行：取固定版本的上游 libcamera，打上补丁，编译安装到 `/opt/libcamera-tb520fu`；再按系统中的 PipeWire 版本重新编译它的 libcamera 插件，通过 systemd 用户服务的配置让 PipeWire 优先使用新插件，不覆盖系统文件。调校文件在 [`camera/tuning/`](../camera/tuning/)。
+[`camera/libcamera/build.sh`](../camera/libcamera/build.sh) 在平板上以桌面用户运行：取固定版本的上游 libcamera，打上补丁，编译安装到 `/opt/libcamera-tb520fu`；再按系统中的 PipeWire 版本重新编译它的 libcamera 插件，通过 systemd 用户服务的配置让 PipeWire 优先使用新插件，不覆盖系统文件。注意 `apt upgrade` 前请锁定对应版本的 PipeWire（或升级后重跑此脚本同步重建插件），避免 SPA ABI 失配。调校文件在 [`camera/tuning/`](../camera/tuning/)。
 
 ## 视频硬件解码
 
-需要 [radxa-pkg/qcom-va-driver](https://github.com/radxa-pkg/qcom-va-driver) 的 VA-API 驱动，以及内核补丁系列中的 `0004`–`0008`。说明见 [`video/iris-vaapi/`](../video/iris-vaapi/)。
+需要 [radxa-pkg/qcom-va-driver](https://github.com/radxa-pkg/qcom-va-driver) 的 VA-API 驱动，以及内核补丁系列中的 `0009`（Iris HFI gen2 VA-API 支持）。说明见 [`video/iris-vaapi/`](../video/iris-vaapi/)。
 
 ## 桌面
 

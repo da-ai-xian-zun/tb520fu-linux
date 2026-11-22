@@ -1,0 +1,6450 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TB520FU Port <tb520fu@local>
+Date: Sun, 22 Nov 2026 07:15:51 -0500
+Subject: [PATCH 08/11] media/regulator: add TB520FU cameras
+ (GC13A0/GC13A2/SC202CS), CAMSS and WL2868C
+
+Front/rear camera sensor drivers, CAMSS CSID gen3 updates, and WL2868C
+camera PMIC regulator driver with on-demand power gating.
+---
+ drivers/media/i2c/Kconfig                     |   30 +
+ drivers/media/i2c/Makefile                    |    3 +
+ drivers/media/i2c/dw9768.c                    |  197 ++-
+ drivers/media/i2c/gc13a0-y700-regs.h          |  511 +++++++
+ drivers/media/i2c/gc13a0.c                    |  884 ++++++++++++
+ drivers/media/i2c/gc13a2-lapis-regs.h         | 1229 +++++++++++++++++
+ drivers/media/i2c/gc13a2.c                    |  910 ++++++++++++
+ drivers/media/i2c/sc202cs-y700-regs.h         |  126 ++
+ drivers/media/i2c/sc820cs-y700-regs.h         |  448 ++++++
+ drivers/media/i2c/y700-smartsens.c            | 1067 ++++++++++++++
+ .../platform/qcom/camss/camss-csid-gen3.c     |   64 +-
+ .../media/platform/qcom/camss/camss-csid.c    |   52 +-
+ drivers/regulator/Kconfig                     |    8 +
+ drivers/regulator/Makefile                    |    1 +
+ drivers/regulator/wl2868c-regulator.c         |  510 +++++++
+ 15 files changed, 5948 insertions(+), 92 deletions(-)
+ create mode 100644 drivers/media/i2c/gc13a0-y700-regs.h
+ create mode 100644 drivers/media/i2c/gc13a0.c
+ create mode 100644 drivers/media/i2c/gc13a2-lapis-regs.h
+ create mode 100644 drivers/media/i2c/gc13a2.c
+ create mode 100644 drivers/media/i2c/sc202cs-y700-regs.h
+ create mode 100644 drivers/media/i2c/sc820cs-y700-regs.h
+ create mode 100644 drivers/media/i2c/y700-smartsens.c
+ create mode 100644 drivers/regulator/wl2868c-regulator.c
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 5c52007f9..1ecff7660 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -100,6 +100,36 @@ config VIDEO_GC08A3
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called gc08a3.
+ 
++config VIDEO_GC13A0
++	tristate "GalaxyCore GC13A0 sensor support"
++	select V4L2_CCI_I2C
++	help
++	  This is a minimal Video4Linux2 bring-up driver for the GalaxyCore
++	  GC13A0 camera.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called gc13a0.
++
++config VIDEO_GC13A2
++	tristate "GalaxyCore GC13A2 sensor support"
++	select V4L2_CCI_I2C
++	help
++	  This is a Video4Linux2 subdev driver for the GalaxyCore GC13A2
++	  camera sensor found on the Lenovo Yoga Pad Pro 12.7 (TB520FU).
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called gc13a2.
++
++config VIDEO_Y700_SMARTSENS
++	tristate "Lenovo Y700 SmartSens sensor support"
++	select V4L2_CCI_I2C
++	help
++	  This is a minimal Video4Linux2 bring-up driver for the SmartSens
++	  SC202CS and SC820CS cameras found on the Lenovo Y700.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called y700-smartsens.
++
+ config VIDEO_GC2145
+ 	select V4L2_CCI_I2C
+ 	tristate "GalaxyCore GC2145 sensor support"
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index d04bd5724..8c97fc2ed 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -41,6 +41,9 @@ obj-$(CONFIG_VIDEO_GC0308) += gc0308.o
+ obj-$(CONFIG_VIDEO_GC0310) += gc0310.o
+ obj-$(CONFIG_VIDEO_GC05A2) += gc05a2.o
+ obj-$(CONFIG_VIDEO_GC08A3) += gc08a3.o
++obj-$(CONFIG_VIDEO_GC13A0) += gc13a0.o
++obj-$(CONFIG_VIDEO_GC13A2) += gc13a2.o
++obj-$(CONFIG_VIDEO_Y700_SMARTSENS) += y700-smartsens.o
+ obj-$(CONFIG_VIDEO_GC2145) += gc2145.o
+ obj-$(CONFIG_VIDEO_HI556) += hi556.o
+ obj-$(CONFIG_VIDEO_HI846) += hi846.o
+diff --git a/drivers/media/i2c/dw9768.c b/drivers/media/i2c/dw9768.c
+index d037d3009..5c06a000e 100644
+--- a/drivers/media/i2c/dw9768.c
++++ b/drivers/media/i2c/dw9768.c
+@@ -4,6 +4,7 @@
+ #include <linux/delay.h>
+ #include <linux/i2c.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ #include <media/v4l2-async.h>
+@@ -108,6 +109,7 @@ struct dw9768 {
+ 	u32 aac_timing;
+ 	u32 clock_presc;
+ 	u32 move_delay_us;
++	bool is_gt9772b;
+ };
+ 
+ static inline struct dw9768 *sd_to_dw9768(struct v4l2_subdev *subdev)
+@@ -194,26 +196,117 @@ static inline u32 dw9768_cal_move_delay(u32 aac_mode_param, u32 presc_param,
+ 	return Tvib_us * ot_multi_base100 / 100;
+ }
+ 
++static int dw9768_write_u8(struct dw9768 *dw9768, u8 reg, u8 val,
++			   const char *label)
++{
++	struct i2c_client *client = v4l2_get_subdevdata(&dw9768->sd);
++	int ret;
++
++	ret = i2c_smbus_write_byte_data(client, reg, val);
++	if (ret < 0)
++		dev_err(&client->dev,
++			"%s: write reg 0x%02x=0x%02x failed: %d\n",
++			label, reg, val, ret);
++
++	return ret;
++}
++
+ static int dw9768_mod_reg(struct dw9768 *dw9768, u8 reg, u8 mask, u8 val)
+ {
+ 	struct i2c_client *client = v4l2_get_subdevdata(&dw9768->sd);
+ 	int ret;
+ 
+ 	ret = i2c_smbus_read_byte_data(client, reg);
+-	if (ret < 0)
++	if (ret < 0) {
++		dev_err(&client->dev,
++			"mod reg 0x%02x: read failed: %d\n", reg, ret);
+ 		return ret;
++	}
+ 
+ 	val = ((unsigned char)ret & ~mask) | (val & mask);
+ 
+-	return i2c_smbus_write_byte_data(client, reg, val);
++	ret = i2c_smbus_write_byte_data(client, reg, val);
++	if (ret < 0)
++		dev_err(&client->dev,
++			"mod reg 0x%02x: write 0x%02x failed: %d\n",
++			reg, val, ret);
++
++	return ret;
+ }
+ 
+ static int dw9768_set_dac(struct dw9768 *dw9768, u16 val)
+ {
+ 	struct i2c_client *client = v4l2_get_subdevdata(&dw9768->sd);
++	u8 buf[3];
++	int ret;
++
++	if (dw9768->is_gt9772b) {
++		buf[0] = DW9768_MSB_ADDR;
++		buf[1] = val >> 8;
++		buf[2] = val & 0xff;
++
++		ret = i2c_master_send(client, buf, sizeof(buf));
++		if (ret == sizeof(buf))
++			return 0;
++
++		dev_err(&client->dev,
++			"gt9772b dac write val=%u bytes=%d failed: %d\n",
++			val, ret, ret < 0 ? ret : -EIO);
++		return ret < 0 ? ret : -EIO;
++	}
+ 
+ 	/* Write VCM position to registers */
+-	return i2c_smbus_write_word_swapped(client, DW9768_MSB_ADDR, val);
++	ret = i2c_smbus_write_word_swapped(client, DW9768_MSB_ADDR, val);
++	if (ret < 0)
++		dev_err(&client->dev, "dac write val=%u failed: %d\n",
++			val, ret);
++
++	return ret;
++}
++
++static int gt9772b_sensormodule_init(struct dw9768 *dw9768)
++{
++	struct i2c_client *client = v4l2_get_subdevdata(&dw9768->sd);
++	static const struct {
++		u8 reg;
++		u8 val;
++		u32 delay_us;
++	} init[] = {
++		/*
++		 * Android com.qti.sensormodule.kirby_lce_gc13a0_main.bin
++		 * actuatorDriver gt9772b initSettings:
++		 *   0x0b <- 0x53, delay 0x3e8
++		 *   0x02 <- 0x02
++		 *   0x06 <- 0x00
++		 *   0x07 <- 0x7c
++		 *
++		 * Keep this as a probe-only path until the unlinked VCM node
++		 * ACKs and movement is confirmed. It intentionally does not
++		 * reattach lens-focus to the production GC13A0 graph.
++		 */
++		{ 0x0b, 0x53, 1000 },
++		{ 0x02, 0x02, 0 },
++		{ 0x06, 0x00, 0 },
++		{ 0x07, 0x7c, 0 },
++	};
++	unsigned int i;
++	int ret;
++
++	dev_dbg(&client->dev,
++		 "gt9772b sensormodule-init addr=0x%02x writes=%zu\n",
++		 client->addr, ARRAY_SIZE(init));
++
++	for (i = 0; i < ARRAY_SIZE(init); i++) {
++		ret = dw9768_write_u8(dw9768, init[i].reg, init[i].val,
++				      "gt9772b-sensormodule-init");
++		if (ret < 0)
++			return ret;
++		if (init[i].delay_us)
++			usleep_range(init[i].delay_us, init[i].delay_us + 500);
++	}
++
++	dev_dbg(&client->dev, "gt9772b sensormodule-init complete\n");
++	return 0;
+ }
+ 
+ static int dw9768_init(struct dw9768 *dw9768)
+@@ -221,9 +314,21 @@ static int dw9768_init(struct dw9768 *dw9768)
+ 	struct i2c_client *client = v4l2_get_subdevdata(&dw9768->sd);
+ 	int ret, val;
+ 
++	dev_dbg(&client->dev,
++		 "init addr=0x%02x gt9772b=%d focus=%d move_delay_us=%u\n",
++		 client->addr, dw9768->is_gt9772b, dw9768->focus->val,
++		 dw9768->move_delay_us);
++
++	if (dw9768->is_gt9772b) {
++		ret = gt9772b_sensormodule_init(dw9768);
++		if (ret < 0)
++			return ret;
++		return 0;
++	}
++
+ 	/* Reset DW9768_RING_PD_CONTROL_REG to default status 0x00 */
+-	ret = i2c_smbus_write_byte_data(client, DW9768_RING_PD_CONTROL_REG,
+-					DW9768_PD_MODE_OFF);
++	ret = dw9768_write_u8(dw9768, DW9768_RING_PD_CONTROL_REG,
++			      DW9768_PD_MODE_OFF, "power-down-off");
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -234,33 +339,36 @@ static int dw9768_init(struct dw9768 *dw9768)
+ 	usleep_range(DW9768_T_OPR_US, DW9768_T_OPR_US + 100);
+ 
+ 	/* Set DW9768_RING_PD_CONTROL_REG to DW9768_AAC_MODE_EN(0x01) */
+-	ret = i2c_smbus_write_byte_data(client, DW9768_RING_PD_CONTROL_REG,
+-					DW9768_AAC_MODE_EN);
+-	if (ret < 0)
+-		return ret;
+-
+-	/* Set AAC mode */
+-	ret = dw9768_mod_reg(dw9768, DW9768_AAC_PRESC_REG,
+-			     DW9768_AAC_MODE_SEL_MASK,
+-			     dw9768->aac_mode << 5);
++	ret = dw9768_write_u8(dw9768, DW9768_RING_PD_CONTROL_REG,
++			      DW9768_AAC_MODE_EN, "aac-mode-enable");
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	/* Set clock presc */
+-	if (dw9768->clock_presc != DW9768_CLOCK_PRE_SCALE_DEFAULT) {
++	if (!dw9768->is_gt9772b) {
++		/* Set AAC mode */
+ 		ret = dw9768_mod_reg(dw9768, DW9768_AAC_PRESC_REG,
+-				     DW9768_CLOCK_PRE_SCALE_SEL_MASK,
+-				     dw9768->clock_presc);
++				     DW9768_AAC_MODE_SEL_MASK,
++				     dw9768->aac_mode << 5);
+ 		if (ret < 0)
+ 			return ret;
+-	}
+ 
+-	/* Set AAC Timing */
+-	if (dw9768->aac_timing != DW9768_AAC_TIME_DEFAULT) {
+-		ret = i2c_smbus_write_byte_data(client, DW9768_AAC_TIME_REG,
+-						dw9768->aac_timing);
+-		if (ret < 0)
+-			return ret;
++		/* Set clock presc */
++		if (dw9768->clock_presc != DW9768_CLOCK_PRE_SCALE_DEFAULT) {
++			ret = dw9768_mod_reg(dw9768, DW9768_AAC_PRESC_REG,
++					     DW9768_CLOCK_PRE_SCALE_SEL_MASK,
++					     dw9768->clock_presc);
++			if (ret < 0)
++				return ret;
++		}
++
++		/* Set AAC Timing */
++		if (dw9768->aac_timing != DW9768_AAC_TIME_DEFAULT) {
++			ret = dw9768_write_u8(dw9768, DW9768_AAC_TIME_REG,
++					      dw9768->aac_timing,
++					      "aac-timing");
++			if (ret < 0)
++				return ret;
++		}
+ 	}
+ 
+ 	for (val = dw9768->focus->val % DW9768_MOVE_STEPS;
+@@ -275,6 +383,8 @@ static int dw9768_init(struct dw9768 *dw9768)
+ 			     dw9768->move_delay_us + 1000);
+ 	}
+ 
++	dev_dbg(&client->dev, "init complete\n");
++
+ 	return 0;
+ }
+ 
+@@ -283,6 +393,9 @@ static int dw9768_release(struct dw9768 *dw9768)
+ 	struct i2c_client *client = v4l2_get_subdevdata(&dw9768->sd);
+ 	int ret, val;
+ 
++	if (dw9768->is_gt9772b)
++		return 0;
++
+ 	val = round_down(dw9768->focus->val, DW9768_MOVE_STEPS);
+ 	for ( ; val >= 0; val -= DW9768_MOVE_STEPS) {
+ 		ret = dw9768_set_dac(dw9768, val);
+@@ -294,8 +407,8 @@ static int dw9768_release(struct dw9768 *dw9768)
+ 			     dw9768->move_delay_us + 1000);
+ 	}
+ 
+-	ret = i2c_smbus_write_byte_data(client, DW9768_RING_PD_CONTROL_REG,
+-					DW9768_PD_MODE_EN);
++	ret = dw9768_write_u8(dw9768, DW9768_RING_PD_CONTROL_REG,
++			      DW9768_PD_MODE_EN, "power-down-on");
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -313,6 +426,7 @@ static int dw9768_runtime_suspend(struct device *dev)
+ 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+ 	struct dw9768 *dw9768 = sd_to_dw9768(sd);
+ 
++	dev_dbg(dev, "runtime suspend\n");
+ 	dw9768_release(dw9768);
+ 	regulator_bulk_disable(ARRAY_SIZE(dw9768_supply_names),
+ 			       dw9768->supplies);
+@@ -333,6 +447,8 @@ static int dw9768_runtime_resume(struct device *dev)
+ 		return ret;
+ 	}
+ 
++	dev_dbg(dev, "runtime resume regulators enabled\n");
++
+ 	/*
+ 	 * The datasheet refers to t_OPR that needs to be waited before sending
+ 	 * I2C commands after power-up.
+@@ -340,8 +456,10 @@ static int dw9768_runtime_resume(struct device *dev)
+ 	usleep_range(DW9768_T_OPR_US, DW9768_T_OPR_US + 100);
+ 
+ 	ret = dw9768_init(dw9768);
+-	if (ret < 0)
++	if (ret < 0) {
++		dev_err(dev, "failed to initialize VCM: %d\n", ret);
+ 		goto disable_regulator;
++	}
+ 
+ 	return 0;
+ 
+@@ -357,6 +475,12 @@ static int dw9768_set_ctrl(struct v4l2_ctrl *ctrl)
+ 	struct dw9768 *dw9768 = container_of(ctrl->handler,
+ 					     struct dw9768, ctrls);
+ 
++	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE) {
++		struct i2c_client *client = v4l2_get_subdevdata(&dw9768->sd);
++
++		dev_dbg(&client->dev, "set focus=%d\n", ctrl->val);
++	}
++
+ 	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
+ 		return dw9768_set_dac(dw9768, ctrl->val);
+ 
+@@ -420,6 +544,9 @@ static int dw9768_probe(struct i2c_client *client)
+ 	/* Initialize subdev */
+ 	v4l2_i2c_subdev_init(&dw9768->sd, client, &dw9768_ops);
+ 
++	dw9768->is_gt9772b = of_device_is_compatible(dev->of_node,
++						     "giantec,gt9772b");
++
+ 	dw9768->aac_mode = DW9768_AAC_MODE_DEFAULT;
+ 	dw9768->aac_timing = DW9768_AAC_TIME_DEFAULT;
+ 	dw9768->clock_presc = DW9768_CLOCK_PRE_SCALE_DEFAULT;
+@@ -440,6 +567,12 @@ static int dw9768_probe(struct i2c_client *client)
+ 						      dw9768->clock_presc,
+ 						      dw9768->aac_timing);
+ 
++	dev_dbg(dev,
++		 "probe addr=0x%02x gt9772b=%d aac_mode=%u clock_presc=%u aac_timing=%u move_delay_us=%u\n",
++		 client->addr, dw9768->is_gt9772b, dw9768->aac_mode,
++		 dw9768->clock_presc, dw9768->aac_timing,
++		 dw9768->move_delay_us);
++
+ 	for (i = 0; i < ARRAY_SIZE(dw9768_supply_names); i++)
+ 		dw9768->supplies[i].supply = dw9768_supply_names[i];
+ 
+@@ -481,6 +614,8 @@ static int dw9768_probe(struct i2c_client *client)
+ 			goto err_clean_entity;
+ 		}
+ 		pm_runtime_set_active(dev);
++	} else {
++		pm_runtime_set_suspended(dev);
+ 	}
+ 
+ 	pm_runtime_enable(dev);
+@@ -492,7 +627,10 @@ static int dw9768_probe(struct i2c_client *client)
+ 
+ 	pm_runtime_set_autosuspend_delay(dev, 1000);
+ 	pm_runtime_use_autosuspend(dev);
+-	pm_runtime_idle(dev);
++	if (full_power)
++		pm_runtime_idle(dev);
++
++	dev_dbg(dev, "registered V4L2 lens subdev\n");
+ 
+ 	return 0;
+ 
+@@ -530,6 +668,7 @@ static void dw9768_remove(struct i2c_client *client)
+ static const struct of_device_id dw9768_of_table[] = {
+ 	{ .compatible = "dongwoon,dw9768" },
+ 	{ .compatible = "giantec,gt9769" },
++	{ .compatible = "giantec,gt9772b" },
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(of, dw9768_of_table);
+diff --git a/drivers/media/i2c/gc13a0-y700-regs.h b/drivers/media/i2c/gc13a0-y700-regs.h
+new file mode 100644
+index 000000000..449189e67
+--- /dev/null
++++ b/drivers/media/i2c/gc13a0-y700-regs.h
+@@ -0,0 +1,511 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Lenovo Legion Tab Y700 TB321FU GC13A0 register tables.
++ *
++ * Decoded from Android
++ * com.qti.sensormodule.kirby_lce_gc13a0_main.bin using the CamX/QTI
++ * Parameter Parser layout from camera.qcom.so.
++ */
++
++static const struct cci_reg_sequence gc13a0_y700_init_regs[] = {
++	{ CCI_REG8(0x031c), 0x20 },
++	{ CCI_REG8(0x0337), 0x04 },
++	{ CCI_REG8(0x0335), 0x01 },
++	{ CCI_REG8(0x0253), 0x04 },
++	{ CCI_REG8(0x0254), 0x84 },
++	{ CCI_REG8(0x0336), 0x7e },
++	{ CCI_REG8(0x0321), 0x10 },
++	{ CCI_REG8(0x031a), 0x00 },
++	{ CCI_REG8(0x0315), 0xd7 },
++	{ CCI_REG8(0x0c0d), 0x30 },
++	{ CCI_REG8(0x0c0c), 0x4f },
++	{ CCI_REG8(0x0c0e), 0x20 },
++	{ CCI_REG8(0x0314), 0x11 },
++	{ CCI_REG8(0x03a2), 0x0f },
++	{ CCI_REG8(0x0334), 0x40 },
++	{ CCI_REG8(0x0c0d), 0xb0 },
++	{ CCI_REG8(0x031c), 0x9f },
++	{ CCI_REG8(0x0c08), 0x18 },
++	{ CCI_REG8(0x0059), 0x11 },
++	{ CCI_REG8(0x0057), 0x08 },
++	{ CCI_REG8(0x0084), 0x30 },
++	{ CCI_REG8(0x0087), 0x51 },
++	{ CCI_REG8(0x05a0), 0x02 },
++	{ CCI_REG8(0x0074), 0x0b },
++	{ CCI_REG8(0x0218), 0x00 },
++	{ CCI_REG8(0x0241), 0x88 },
++	{ CCI_REG8(0x0101), 0x00 },
++	{ CCI_REG8(0x00a1), 0x0d },
++	{ CCI_REG8(0x0c17), 0x12 },
++	{ CCI_REG8(0x0c16), 0x24 },
++	{ CCI_REG8(0x0c15), 0x04 },
++	{ CCI_REG8(0x0c57), 0x12 },
++	{ CCI_REG8(0x0c56), 0x24 },
++	{ CCI_REG8(0x0c55), 0x04 },
++	{ CCI_REG8(0x0346), 0x00 },
++	{ CCI_REG8(0x0347), 0x04 },
++	{ CCI_REG8(0x0348), 0x10 },
++	{ CCI_REG8(0x0349), 0x80 },
++	{ CCI_REG8(0x034a), 0x0c },
++	{ CCI_REG8(0x034b), 0x40 },
++	{ CCI_REG8(0x0244), 0x17 },
++	{ CCI_REG8(0x0245), 0x17 },
++	{ CCI_REG8(0x0202), 0x0b },
++	{ CCI_REG8(0x0203), 0x64 },
++	{ CCI_REG8(0x0342), 0x07 },
++	{ CCI_REG8(0x0343), 0x9e },
++	{ CCI_REG8(0x0340), 0x0c },
++	{ CCI_REG8(0x0341), 0xa8 },
++	{ CCI_REG8(0x0210), 0x53 },
++	{ CCI_REG8(0x0225), 0x04 },
++	{ CCI_REG8(0x0226), 0x00 },
++	{ CCI_REG8(0x0227), 0x30 },
++	{ CCI_REG8(0x0219), 0x05 },
++	{ CCI_REG8(0x0e0a), 0x01 },
++	{ CCI_REG8(0x0e0b), 0x01 },
++	{ CCI_REG8(0x0220), 0x08 },
++	{ CCI_REG8(0x0e22), 0x04 },
++	{ CCI_REG8(0x0e23), 0x08 },
++	{ CCI_REG8(0x0e01), 0x64 },
++	{ CCI_REG8(0x0e15), 0x58 },
++	{ CCI_REG8(0x0e16), 0x84 },
++	{ CCI_REG8(0x0e0c), 0x38 },
++	{ CCI_REG8(0x0e28), 0x38 },
++	{ CCI_REG8(0x0e49), 0x6a },
++	{ CCI_REG8(0x0e18), 0x68 },
++	{ CCI_REG8(0x0e17), 0x66 },
++	{ CCI_REG8(0x0e1a), 0x48 },
++	{ CCI_REG8(0x0e19), 0x46 },
++	{ CCI_REG8(0x0e2b), 0x64 },
++	{ CCI_REG8(0x0e35), 0x80 },
++	{ CCI_REG8(0x0e36), 0x06 },
++	{ CCI_REG8(0x0e33), 0x4c },
++	{ CCI_REG8(0x025c), 0x40 },
++	{ CCI_REG8(0x0e37), 0x30 },
++	{ CCI_REG8(0x0e38), 0x30 },
++	{ CCI_REG8(0x0c47), 0x3e },
++	{ CCI_REG8(0x02b8), 0x04 },
++	{ CCI_REG8(0x02b5), 0x74 },
++	{ CCI_REG8(0x02b6), 0x87 },
++	{ CCI_REG8(0x0e4f), 0x00 },
++	{ CCI_REG8(0x0e44), 0x00 },
++	{ CCI_REG8(0x0e42), 0x0f },
++	{ CCI_REG8(0x0e43), 0x80 },
++	{ CCI_REG8(0x0c41), 0x0b },
++	{ CCI_REG8(0x0c45), 0x9f },
++	{ CCI_REG8(0x0c46), 0xfd },
++	{ CCI_REG8(0x0c09), 0x24 },
++	{ CCI_REG8(0x0c07), 0x14 },
++	{ CCI_REG8(0x0c05), 0xff },
++	{ CCI_REG8(0x02b7), 0x09 },
++	{ CCI_REG8(0x031c), 0x80 },
++	{ CCI_REG8(0x03fe), 0x10 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x9f },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x80 },
++	{ CCI_REG8(0x03fe), 0x10 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x9f },
++	{ CCI_REG8(0x0360), 0x01 },
++	{ CCI_REG8(0x0360), 0x00 },
++	{ CCI_REG8(0x0316), 0x01 },
++	{ CCI_REG8(0x0a67), 0x80 },
++	{ CCI_REG8(0x0313), 0x00 },
++	{ CCI_REG8(0x0a53), 0x04 },
++	{ CCI_REG8(0x0a65), 0x05 },
++	{ CCI_REG8(0x0a68), 0x11 },
++	{ CCI_REG8(0x0a58), 0x00 },
++	{ CCI_REG8(0x0a4f), 0x00 },
++	{ CCI_REG8(0x00a4), 0x00 },
++	{ CCI_REG8(0x00a5), 0x01 },
++	{ CCI_REG8(0x00a2), 0x00 },
++	{ CCI_REG8(0x00a3), 0x00 },
++	{ CCI_REG8(0x00ab), 0x00 },
++	{ CCI_REG8(0x00ac), 0x00 },
++	{ CCI_REG8(0x00a7), 0x0c },
++	{ CCI_REG8(0x00a8), 0x40 },
++	{ CCI_REG8(0x00a9), 0x10 },
++	{ CCI_REG8(0x00aa), 0x80 },
++	{ CCI_REG8(0x0a8a), 0x00 },
++	{ CCI_REG8(0x0a8b), 0xe0 },
++	{ CCI_REG8(0x0a8c), 0x1b },
++	{ CCI_REG8(0x0a8d), 0xf0 },
++	{ CCI_REG8(0x0a90), 0x0a },
++	{ CCI_REG8(0x0a91), 0x19 },
++	{ CCI_REG8(0x0a92), 0xf8 },
++	{ CCI_REG8(0x0a71), 0x52 },
++	{ CCI_REG8(0x0a72), 0x22 },
++	{ CCI_REG8(0x0a73), 0x64 },
++	{ CCI_REG8(0x0a75), 0x41 },
++	{ CCI_REG8(0x0a70), 0x07 },
++	{ CCI_REG8(0x0313), 0x80 },
++	{ CCI_REG8(0x0311), 0xb0 },
++	{ CCI_REG8(0x02db), 0x01 },
++	{ CCI_REG8(0x0b00), 0x0f },
++	{ CCI_REG8(0x0b01), 0xa2 },
++	{ CCI_REG8(0x0b02), 0x03 },
++	{ CCI_REG8(0x0b03), 0x07 },
++	{ CCI_REG8(0x0b04), 0x11 },
++	{ CCI_REG8(0x0b05), 0x14 },
++	{ CCI_REG8(0x0b06), 0x03 },
++	{ CCI_REG8(0x0b07), 0x07 },
++	{ CCI_REG8(0x0b08), 0xb0 },
++	{ CCI_REG8(0x0b09), 0x0d },
++	{ CCI_REG8(0x0b0a), 0x0c },
++	{ CCI_REG8(0x0b0b), 0x07 },
++	{ CCI_REG8(0x0b0c), 0x40 },
++	{ CCI_REG8(0x0b0d), 0x34 },
++	{ CCI_REG8(0x0b0e), 0x03 },
++	{ CCI_REG8(0x0b0f), 0x07 },
++	{ CCI_REG8(0x0b10), 0x80 },
++	{ CCI_REG8(0x0b11), 0x1c },
++	{ CCI_REG8(0x0b12), 0x03 },
++	{ CCI_REG8(0x0b13), 0x07 },
++	{ CCI_REG8(0x0b14), 0x10 },
++	{ CCI_REG8(0x0b15), 0xfe },
++	{ CCI_REG8(0x0b16), 0x03 },
++	{ CCI_REG8(0x0b17), 0x07 },
++	{ CCI_REG8(0x0b18), 0x00 },
++	{ CCI_REG8(0x0b19), 0xfe },
++	{ CCI_REG8(0x0b1a), 0x03 },
++	{ CCI_REG8(0x0b1b), 0x07 },
++	{ CCI_REG8(0x0b1c), 0x9f },
++	{ CCI_REG8(0x0b1d), 0x1c },
++	{ CCI_REG8(0x0b1e), 0x03 },
++	{ CCI_REG8(0x0b1f), 0x07 },
++	{ CCI_REG8(0x0b20), 0x00 },
++	{ CCI_REG8(0x0b21), 0xfe },
++	{ CCI_REG8(0x0b22), 0x03 },
++	{ CCI_REG8(0x0b23), 0x07 },
++	{ CCI_REG8(0x0b24), 0x00 },
++	{ CCI_REG8(0x0b25), 0xfe },
++	{ CCI_REG8(0x0b26), 0x03 },
++	{ CCI_REG8(0x0b27), 0x07 },
++	{ CCI_REG8(0x0b28), 0x80 },
++	{ CCI_REG8(0x0b29), 0x1c },
++	{ CCI_REG8(0x0b2a), 0x03 },
++	{ CCI_REG8(0x0b2b), 0x07 },
++	{ CCI_REG8(0x0b2c), 0x10 },
++	{ CCI_REG8(0x0b2d), 0xfe },
++	{ CCI_REG8(0x0b2e), 0x03 },
++	{ CCI_REG8(0x0b2f), 0x07 },
++	{ CCI_REG8(0x0b30), 0x00 },
++	{ CCI_REG8(0x0b31), 0xfe },
++	{ CCI_REG8(0x0b32), 0x03 },
++	{ CCI_REG8(0x0b33), 0x07 },
++	{ CCI_REG8(0x0b34), 0x9f },
++	{ CCI_REG8(0x0b35), 0x1c },
++	{ CCI_REG8(0x0b36), 0x03 },
++	{ CCI_REG8(0x0b37), 0x07 },
++	{ CCI_REG8(0x0b38), 0x44 },
++	{ CCI_REG8(0x0b39), 0x80 },
++	{ CCI_REG8(0x0b3a), 0x01 },
++	{ CCI_REG8(0x0b3b), 0x07 },
++	{ CCI_REG8(0x0b3c), 0x99 },
++	{ CCI_REG8(0x0b3d), 0x02 },
++	{ CCI_REG8(0x0b3e), 0x01 },
++	{ CCI_REG8(0x0b3f), 0x07 },
++	{ CCI_REG8(0x0b40), 0xd9 },
++	{ CCI_REG8(0x0b41), 0x02 },
++	{ CCI_REG8(0x0b42), 0x01 },
++	{ CCI_REG8(0x0b43), 0x07 },
++	{ CCI_REG8(0x0b44), 0x00 },
++	{ CCI_REG8(0x0b45), 0xfe },
++	{ CCI_REG8(0x0b46), 0x03 },
++	{ CCI_REG8(0x0b47), 0x07 },
++	{ CCI_REG8(0x0b48), 0x06 },
++	{ CCI_REG8(0x0b49), 0x14 },
++	{ CCI_REG8(0x0b4a), 0x03 },
++	{ CCI_REG8(0x0b4b), 0x07 },
++	{ CCI_REG8(0x0b4c), 0x30 },
++	{ CCI_REG8(0x0b4d), 0x0d },
++	{ CCI_REG8(0x0b4e), 0x0c },
++	{ CCI_REG8(0x0b4f), 0x07 },
++	{ CCI_REG8(0x0b50), 0x00 },
++	{ CCI_REG8(0x0b51), 0x34 },
++	{ CCI_REG8(0x0b52), 0x03 },
++	{ CCI_REG8(0x0b53), 0x07 },
++	{ CCI_REG8(0x0b54), 0xe0 },
++	{ CCI_REG8(0x0b55), 0x1c },
++	{ CCI_REG8(0x0b56), 0x03 },
++	{ CCI_REG8(0x0b57), 0x07 },
++	{ CCI_REG8(0x0b58), 0x04 },
++	{ CCI_REG8(0x0b59), 0x80 },
++	{ CCI_REG8(0x0b5a), 0x01 },
++	{ CCI_REG8(0x0b5b), 0x07 },
++	{ CCI_REG8(0x0b5c), 0x07 },
++	{ CCI_REG8(0x0b5d), 0xa2 },
++	{ CCI_REG8(0x0b5e), 0x03 },
++	{ CCI_REG8(0x0b5f), 0x07 },
++	{ CCI_REG8(0x0aab), 0x09 },
++	{ CCI_REG8(0x0aa8), 0xb0 },
++	{ CCI_REG8(0x0264), 0x00 },
++	{ CCI_REG8(0x0265), 0x04 },
++	{ CCI_REG8(0x0266), 0x1c },
++	{ CCI_REG8(0x0267), 0x80 },
++	{ CCI_REG8(0x0aa9), 0x10 },
++	{ CCI_REG8(0x0aaa), 0x18 },
++	{ CCI_REG8(0x05a0), 0x82 },
++	{ CCI_REG8(0x05ac), 0x00 },
++	{ CCI_REG8(0x05ad), 0x01 },
++	{ CCI_REG8(0x05ae), 0x00 },
++	{ CCI_REG8(0x059a), 0x00 },
++	{ CCI_REG8(0x059b), 0x00 },
++	{ CCI_REG8(0x059c), 0x01 },
++	{ CCI_REG8(0x0597), 0x0d },
++	{ CCI_REG8(0x0598), 0x00 },
++	{ CCI_REG8(0x05ab), 0x09 },
++	{ CCI_REG8(0x05a4), 0x01 },
++	{ CCI_REG8(0x05a3), 0x05 },
++	{ CCI_REG8(0x0800), 0x0b },
++	{ CCI_REG8(0x0801), 0x16 },
++	{ CCI_REG8(0x0802), 0x2c },
++	{ CCI_REG8(0x0803), 0x3e },
++	{ CCI_REG8(0x0804), 0x0e },
++	{ CCI_REG8(0x0805), 0x33 },
++	{ CCI_REG8(0x0806), 0x31 },
++	{ CCI_REG8(0x0807), 0x25 },
++	{ CCI_REG8(0x0808), 0x1b },
++	{ CCI_REG8(0x0809), 0x14 },
++	{ CCI_REG8(0x080a), 0x10 },
++	{ CCI_REG8(0x080b), 0x00 },
++	{ CCI_REG8(0x080c), 0x00 },
++	{ CCI_REG8(0x080d), 0x01 },
++	{ CCI_REG8(0x080e), 0x00 },
++	{ CCI_REG8(0x080f), 0x01 },
++	{ CCI_REG8(0x0810), 0x00 },
++	{ CCI_REG8(0x0811), 0x00 },
++	{ CCI_REG8(0x0812), 0x02 },
++	{ CCI_REG8(0x0813), 0x01 },
++	{ CCI_REG8(0x0814), 0x6b },
++	{ CCI_REG8(0x0815), 0x00 },
++	{ CCI_REG8(0x0816), 0x03 },
++	{ CCI_REG8(0x0817), 0x01 },
++	{ CCI_REG8(0x0818), 0xfa },
++	{ CCI_REG8(0x0819), 0x00 },
++	{ CCI_REG8(0x081a), 0x04 },
++	{ CCI_REG8(0x081b), 0x02 },
++	{ CCI_REG8(0x081c), 0xd2 },
++	{ CCI_REG8(0x081d), 0x00 },
++	{ CCI_REG8(0x081e), 0x05 },
++	{ CCI_REG8(0x081f), 0x03 },
++	{ CCI_REG8(0x0820), 0xf1 },
++	{ CCI_REG8(0x0821), 0x00 },
++	{ CCI_REG8(0x0822), 0x06 },
++	{ CCI_REG8(0x0823), 0x05 },
++	{ CCI_REG8(0x0824), 0x8a },
++	{ CCI_REG8(0x0825), 0x09 },
++	{ CCI_REG8(0x0826), 0x36 },
++	{ CCI_REG8(0x0827), 0x07 },
++	{ CCI_REG8(0x0828), 0xe4 },
++	{ CCI_REG8(0x0829), 0x10 },
++	{ CCI_REG8(0x082a), 0x06 },
++	{ CCI_REG8(0x082b), 0x0b },
++	{ CCI_REG8(0x082c), 0x10 },
++	{ CCI_REG8(0x082d), 0x14 },
++	{ CCI_REG8(0x082e), 0xa6 },
++	{ CCI_REG8(0x082f), 0x0f },
++	{ CCI_REG8(0x0830), 0x80 },
++	{ CCI_REG8(0x0831), 0x17 },
++	{ CCI_REG8(0x0832), 0xf6 },
++	{ CCI_REG8(0x05ac), 0x01 },
++	{ CCI_REG8(0x05a0), 0xc2 },
++	{ CCI_REG8(0x0207), 0xc4 },
++	{ CCI_REG8(0x0089), 0x03 },
++	{ CCI_REG8(0x0080), 0xd8 },
++	{ CCI_REG8(0x009a), 0x00 },
++	{ CCI_REG8(0x0040), 0x22 },
++	{ CCI_REG8(0x0047), 0xf0 },
++	{ CCI_REG8(0x0048), 0x0f },
++	{ CCI_REG8(0x004b), 0x0f },
++	{ CCI_REG8(0x004c), 0x00 },
++	{ CCI_REG8(0x0046), 0x0a },
++	{ CCI_REG8(0x0041), 0x20 },
++	{ CCI_REG8(0x0043), 0x50 },
++	{ CCI_REG8(0x0044), 0x00 },
++	{ CCI_REG8(0x005b), 0x02 },
++	{ CCI_REG8(0x0082), 0x00 },
++	{ CCI_REG8(0x009b), 0x40 },
++	{ CCI_REG8(0x0208), 0x01 },
++	{ CCI_REG8(0x0209), 0x5a },
++	{ CCI_REG8(0x0204), 0x04 },
++	{ CCI_REG8(0x0205), 0x00 },
++	{ CCI_REG8(0x0096), 0x81 },
++	{ CCI_REG8(0x0097), 0x08 },
++	{ CCI_REG8(0x0098), 0x87 },
++	{ CCI_REG8(0x00c0), 0x00 },
++	{ CCI_REG8(0x00c1), 0x80 },
++	{ CCI_REG8(0x00c2), 0x11 },
++	{ CCI_REG8(0x0460), 0x04 },
++	{ CCI_REG8(0x0462), 0x08 },
++	{ CCI_REG8(0x0464), 0x0a },
++	{ CCI_REG8(0x0466), 0x0a },
++	{ CCI_REG8(0x0468), 0x12 },
++	{ CCI_REG8(0x046a), 0x12 },
++	{ CCI_REG8(0x046c), 0x10 },
++	{ CCI_REG8(0x046e), 0x0c },
++	{ CCI_REG8(0x0461), 0x03 },
++	{ CCI_REG8(0x0463), 0x03 },
++	{ CCI_REG8(0x0465), 0x03 },
++	{ CCI_REG8(0x0467), 0x03 },
++	{ CCI_REG8(0x0469), 0x04 },
++	{ CCI_REG8(0x046b), 0x04 },
++	{ CCI_REG8(0x046d), 0x04 },
++	{ CCI_REG8(0x046f), 0x04 },
++	{ CCI_REG8(0x0470), 0x04 },
++	{ CCI_REG8(0x0472), 0x10 },
++	{ CCI_REG8(0x0474), 0x38 },
++	{ CCI_REG8(0x0476), 0x38 },
++	{ CCI_REG8(0x0478), 0x20 },
++	{ CCI_REG8(0x047a), 0x30 },
++	{ CCI_REG8(0x047c), 0x38 },
++	{ CCI_REG8(0x047e), 0x60 },
++	{ CCI_REG8(0x0471), 0x05 },
++	{ CCI_REG8(0x0473), 0x05 },
++	{ CCI_REG8(0x0475), 0x05 },
++	{ CCI_REG8(0x0477), 0x05 },
++	{ CCI_REG8(0x0479), 0x04 },
++	{ CCI_REG8(0x047b), 0x04 },
++	{ CCI_REG8(0x047d), 0x04 },
++	{ CCI_REG8(0x047f), 0x04 },
++	{ CCI_REG8(0x0351), 0x00 },
++	{ CCI_REG8(0x0352), 0x08 },
++	{ CCI_REG8(0x0353), 0x00 },
++	{ CCI_REG8(0x0354), 0x08 },
++	{ CCI_REG8(0x034c), 0x10 },
++	{ CCI_REG8(0x034d), 0x70 },
++	{ CCI_REG8(0x034e), 0x0c },
++	{ CCI_REG8(0x034f), 0x30 },
++	{ CCI_REG8(0x00e6), 0x11 },
++	{ CCI_REG8(0x00e0), 0x20 },
++	{ CCI_REG8(0x00e1), 0x10 },
++	{ CCI_REG8(0x00e2), 0x20 },
++	{ CCI_REG8(0x00e3), 0x0c },
++	{ CCI_REG8(0x00e4), 0x30 },
++	{ CCI_REG8(0x00e5), 0x08 },
++	{ CCI_REG8(0x00a0), 0x11 },
++	{ CCI_REG8(0x00c3), 0x00 },
++	{ CCI_REG8(0x0114), 0x03 },
++	{ CCI_REG8(0x0115), 0x30 },
++	{ CCI_REG8(0x0180), 0x44 },
++	{ CCI_REG8(0x0181), 0xf0 },
++	{ CCI_REG8(0x0184), 0x5d },
++	{ CCI_REG8(0x0185), 0x40 },
++	{ CCI_REG8(0x00a4), 0x80 },
++	{ CCI_REG8(0x0a70), 0x00 },
++	{ CCI_REG8(0x0316), 0x00 },
++	{ CCI_REG8(0x0a67), 0x00 },
++	{ CCI_REG8(0x0084), 0x10 },
++	{ CCI_REG8(0x0102), 0x09 },
++	{ CCI_REG8(0x0103), 0x04 },
++	{ CCI_REG8(0x011b), 0x12 },
++	{ CCI_REG8(0x011c), 0x12 },
++};
++
++static const struct cci_reg_sequence gc13a0_y700_mode_4208x3120_regs[] = {
++	{ CCI_REG8(0x031c), 0x20 },
++	{ CCI_REG8(0x0337), 0x04 },
++	{ CCI_REG8(0x0335), 0x01 },
++	{ CCI_REG8(0x0253), 0x04 },
++	{ CCI_REG8(0x0254), 0x84 },
++	{ CCI_REG8(0x0336), 0x7b },
++	{ CCI_REG8(0x0321), 0x10 },
++	{ CCI_REG8(0x031a), 0x00 },
++	{ CCI_REG8(0x0315), 0xd7 },
++	{ CCI_REG8(0x0c0d), 0x30 },
++	{ CCI_REG8(0x0c0c), 0x4f },
++	{ CCI_REG8(0x0c0e), 0x20 },
++	{ CCI_REG8(0x0314), 0x11 },
++	{ CCI_REG8(0x03a2), 0x0f },
++	{ CCI_REG8(0x0334), 0x40 },
++	{ CCI_REG8(0x0c0d), 0xb0 },
++	{ CCI_REG8(0x031c), 0x9f },
++	{ CCI_REG8(0x0218), 0x00 },
++	{ CCI_REG8(0x0241), 0x88 },
++	{ CCI_REG8(0x0c17), 0x12 },
++	{ CCI_REG8(0x0c16), 0x24 },
++	{ CCI_REG8(0x0c15), 0x04 },
++	{ CCI_REG8(0x0c57), 0x12 },
++	{ CCI_REG8(0x0c56), 0x24 },
++	{ CCI_REG8(0x0c55), 0x04 },
++	{ CCI_REG8(0x0346), 0x00 },
++	{ CCI_REG8(0x0347), 0x04 },
++	{ CCI_REG8(0x0348), 0x10 },
++	{ CCI_REG8(0x0349), 0x80 },
++	{ CCI_REG8(0x034a), 0x0c },
++	{ CCI_REG8(0x034b), 0x40 },
++	{ CCI_REG8(0x0202), 0x0b },
++	{ CCI_REG8(0x0203), 0x64 },
++	{ CCI_REG8(0x0342), 0x07 },
++	{ CCI_REG8(0x0343), 0x9e },
++	{ CCI_REG8(0x0340), 0x0c },
++	{ CCI_REG8(0x0341), 0xa8 },
++	{ CCI_REG8(0x0210), 0x53 },
++	{ CCI_REG8(0x0225), 0x04 },
++	{ CCI_REG8(0x0226), 0x00 },
++	{ CCI_REG8(0x0227), 0x30 },
++	{ CCI_REG8(0x031c), 0x80 },
++	{ CCI_REG8(0x03fe), 0x10 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x9f },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x80 },
++	{ CCI_REG8(0x03fe), 0x10 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x9f },
++	{ CCI_REG8(0x00a2), 0x00 },
++	{ CCI_REG8(0x00a3), 0x00 },
++	{ CCI_REG8(0x00ab), 0x00 },
++	{ CCI_REG8(0x00ac), 0x00 },
++	{ CCI_REG8(0x0089), 0x03 },
++	{ CCI_REG8(0x0080), 0xd8 },
++	{ CCI_REG8(0x004f), 0x0a },
++	{ CCI_REG8(0x0050), 0x40 },
++	{ CCI_REG8(0x0051), 0x20 },
++	{ CCI_REG8(0x0052), 0x18 },
++	{ CCI_REG8(0x0204), 0x04 },
++	{ CCI_REG8(0x0205), 0x00 },
++	{ CCI_REG8(0x00c0), 0x00 },
++	{ CCI_REG8(0x0351), 0x00 },
++	{ CCI_REG8(0x0352), 0x08 },
++	{ CCI_REG8(0x0353), 0x00 },
++	{ CCI_REG8(0x0354), 0x08 },
++	{ CCI_REG8(0x034c), 0x10 },
++	{ CCI_REG8(0x034d), 0x70 },
++	{ CCI_REG8(0x034e), 0x0c },
++	{ CCI_REG8(0x034f), 0x30 },
++	{ CCI_REG8(0x0316), 0x01 },
++	{ CCI_REG8(0x0a67), 0x80 },
++	{ CCI_REG8(0x0a70), 0x11 },
++	{ CCI_REG8(0x0313), 0x80 },
++	{ CCI_REG8(0x00e6), 0x11 },
++	{ CCI_REG8(0x00e0), 0x20 },
++	{ CCI_REG8(0x00e1), 0x10 },
++	{ CCI_REG8(0x00e2), 0x20 },
++	{ CCI_REG8(0x00e3), 0x0c },
++	{ CCI_REG8(0x00e4), 0x30 },
++	{ CCI_REG8(0x00e5), 0x08 },
++	{ CCI_REG8(0x00a0), 0x11 },
++	{ CCI_REG8(0x00c3), 0x00 },
++	{ CCI_REG8(0x0121), 0x0e },
++	{ CCI_REG8(0x0122), 0x0c },
++	{ CCI_REG8(0x0123), 0x28 },
++	{ CCI_REG8(0x0124), 0x02 },
++	{ CCI_REG8(0x0125), 0x10 },
++	{ CCI_REG8(0x0126), 0x0d },
++	{ CCI_REG8(0x0129), 0x0c },
++	{ CCI_REG8(0x012a), 0x12 },
++	{ CCI_REG8(0x012b), 0x0e },
++	{ CCI_REG8(0x0a70), 0x00 },
++	{ CCI_REG8(0x0316), 0x00 },
++	{ CCI_REG8(0x0a67), 0x00 },
++	{ CCI_REG8(0x0084), 0x10 },
++	{ CCI_REG8(0x0102), 0x09 },
++};
+diff --git a/drivers/media/i2c/gc13a0.c b/drivers/media/i2c/gc13a0.c
+new file mode 100644
+index 000000000..6dda24004
+--- /dev/null
++++ b/drivers/media/i2c/gc13a0.c
+@@ -0,0 +1,884 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * V4L2 subdev driver for the GalaxyCore GC13A0 image sensor
++ *
++ * Copyright 2024 MediaTek
++ *
++ * Zhi Mao <zhi.mao@mediatek.com>
++ */
++#include <linux/array_size.h>
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/container_of.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/gpio/consumer.h>
++#include <linux/math64.h>
++#include <linux/mod_devicetable.h>
++#include <linux/pm_runtime.h>
++#include <linux/property.h>
++#include <linux/regulator/consumer.h>
++#include <linux/types.h>
++#include <linux/units.h>
++
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#define GC13A0_REG_TEST_PATTERN_EN CCI_REG8(0x008c)
++#define GC13A0_REG_TEST_PATTERN_IDX CCI_REG8(0x008d)
++#define GC13A0_TEST_PATTERN_EN 0x01
++
++#define GC13A0_STREAMING_REG CCI_REG8(0x0100)
++
++#define GC13A0_FLIP_REG CCI_REG8(0x0101)
++#define GC13A0_FLIP_H_MASK BIT(0)
++#define GC13A0_FLIP_V_MASK BIT(1)
++
++#define GC13A0_EXP_REG CCI_REG16(0x0202)
++#define GC13A0_EXP_MARGIN 16
++#define GC13A0_EXP_MIN 4
++#define GC13A0_EXP_STEP 1
++
++#define GC13A0_AGAIN_REG CCI_REG16(0x0204)
++#define GC13A0_AGAIN_MIN 1024
++#define GC13A0_AGAIN_MAX (1024 * 16)
++#define GC13A0_AGAIN_STEP 1
++
++#define GC13A0_FRAME_LENGTH_REG CCI_REG16(0x0340)
++#define GC13A0_VTS_MAX 0xfff0
++
++#define GC13A0_REG_CHIP_ID CCI_REG16(0x03f0)
++#define GC13A0_CHIP_ID 0x13a0
++
++#define GC13A0_NATIVE_WIDTH 4208
++#define GC13A0_NATIVE_HEIGHT 3120
++
++#define GC13A0_DEFAULT_CLK_FREQ 19200000
++#define GC13A0_MBUS_CODE MEDIA_BUS_FMT_SGRBG10_1X10
++#define GC13A0_DATA_LANES 4
++
++#define GC13A0_RGB_DEPTH 10
++
++#define GC13A0_SLEEP_US  (2 * USEC_PER_MSEC)
++
++static const char *const gc13a0_test_pattern_menu[] = {
++	"No Pattern", "Solid Black", "Colour Bar", "Solid White",
++	"Solid Red", "Solid Green", "Solid Blue", "Solid Yellow",
++};
++
++static const s64 gc13a0_link_freq_menu_items[] = {
++	(560 * HZ_PER_MHZ),
++};
++
++static const char *const gc13a0_supply_name[] = {
++	"avdd",
++	"dvdd",
++	"dovdd",
++};
++
++struct gc13a0 {
++	struct device *dev;
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++
++	struct clk *xclk;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(gc13a0_supply_name)];
++	struct gpio_desc *reset_gpio;
++
++	struct v4l2_ctrl_handler ctrls;
++	struct v4l2_ctrl *pixel_rate;
++	struct v4l2_ctrl *link_freq;
++	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *vblank;
++	struct v4l2_ctrl *hblank;
++	struct v4l2_ctrl *hflip;
++	struct v4l2_ctrl *vflip;
++
++	struct regmap *regmap;
++	unsigned long link_freq_bitmap;
++	const struct gc13a0_mode *cur_mode;
++};
++
++struct gc13a0_reg_list {
++	u32 num_of_regs;
++	const struct cci_reg_sequence *regs;
++};
++
++#include "gc13a0-y700-regs.h"
++
++struct gc13a0_mode {
++	u32 width;
++	u32 height;
++	const struct gc13a0_reg_list reg_list;
++
++	u32 hts; /* Horizontal timining size */
++	u32 vts_def; /* Default vertical timining size */
++	u32 vts_min; /* Min vertical timining size */
++};
++
++/* Declare modes in order, from biggest to smallest height. */
++static const struct gc13a0_mode gc13a0_modes[] = {
++	{
++		.width = GC13A0_NATIVE_WIDTH,
++		.height = GC13A0_NATIVE_HEIGHT,
++		.reg_list = {
++			.num_of_regs = ARRAY_SIZE(gc13a0_y700_mode_4208x3120_regs),
++			.regs = gc13a0_y700_mode_4208x3120_regs,
++		},
++		.hts = 4704,
++		.vts_def = 3240,
++		.vts_min = 3240,
++	},
++};
++
++static inline struct gc13a0 *to_gc13a0(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct gc13a0, sd);
++}
++
++static int gc13a0_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct gc13a0 *gc13a0 = to_gc13a0(sd);
++	int ret;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(gc13a0_supply_name),
++				    gc13a0->supplies);
++	if (ret < 0) {
++		dev_err(gc13a0->dev, "failed to enable regulators: %d\n", ret);
++		return ret;
++	}
++
++	ret = clk_prepare_enable(gc13a0->xclk);
++	if (ret < 0) {
++		regulator_bulk_disable(ARRAY_SIZE(gc13a0_supply_name),
++				       gc13a0->supplies);
++		dev_err(gc13a0->dev, "clk prepare enable failed\n");
++		return ret;
++	}
++
++	fsleep(GC13A0_SLEEP_US);
++
++	gpiod_set_value_cansleep(gc13a0->reset_gpio, 0);
++	fsleep(GC13A0_SLEEP_US);
++
++	return 0;
++}
++
++static int gc13a0_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct gc13a0 *gc13a0 = to_gc13a0(sd);
++
++	clk_disable_unprepare(gc13a0->xclk);
++	gpiod_set_value_cansleep(gc13a0->reset_gpio, 1);
++	regulator_bulk_disable(ARRAY_SIZE(gc13a0_supply_name),
++			       gc13a0->supplies);
++
++	return 0;
++}
++
++static int gc13a0_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *sd_state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index > 0)
++		return -EINVAL;
++
++	code->code = GC13A0_MBUS_CODE;
++
++	return 0;
++}
++
++static int gc13a0_enum_frame_size(struct v4l2_subdev *subdev,
++				  struct v4l2_subdev_state *sd_state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->code != GC13A0_MBUS_CODE)
++		return -EINVAL;
++
++	if (fse->index >= ARRAY_SIZE(gc13a0_modes))
++		return -EINVAL;
++
++	fse->min_width = gc13a0_modes[fse->index].width;
++	fse->max_width = gc13a0_modes[fse->index].width;
++	fse->min_height = gc13a0_modes[fse->index].height;
++	fse->max_height = gc13a0_modes[fse->index].height;
++
++	return 0;
++}
++
++static int gc13a0_update_cur_mode_controls(struct gc13a0 *gc13a0,
++					   const struct gc13a0_mode *mode)
++{
++	s64 exposure_max, h_blank;
++	int ret;
++
++	ret = __v4l2_ctrl_modify_range(gc13a0->vblank,
++				       mode->vts_min - mode->height,
++				       GC13A0_VTS_MAX - mode->height, 1,
++				       mode->vts_def - mode->height);
++	if (ret) {
++		dev_err(gc13a0->dev, "VB ctrl range update failed\n");
++		return ret;
++	}
++
++	h_blank = mode->hts - mode->width;
++	ret = __v4l2_ctrl_modify_range(gc13a0->hblank, h_blank, h_blank, 1,
++				       h_blank);
++	if (ret) {
++		dev_err(gc13a0->dev, "HB ctrl range update failed\n");
++		return ret;
++	}
++
++	exposure_max = mode->vts_def - GC13A0_EXP_MARGIN;
++	ret = __v4l2_ctrl_modify_range(gc13a0->exposure, GC13A0_EXP_MIN,
++				       exposure_max, GC13A0_EXP_STEP,
++				       exposure_max);
++	if (ret) {
++		dev_err(gc13a0->dev, "exposure ctrl range update failed\n");
++		return ret;
++	}
++
++	return 0;
++}
++
++static void gc13a0_update_pad_format(struct gc13a0 *gc13a0,
++				     const struct gc13a0_mode *mode,
++				     struct v4l2_mbus_framefmt *fmt)
++{
++	fmt->width = mode->width;
++	fmt->height = mode->height;
++	fmt->code = GC13A0_MBUS_CODE;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_RAW;
++	fmt->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(fmt->colorspace);
++	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
++}
++
++static int gc13a0_set_format(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state,
++			     struct v4l2_subdev_format *fmt)
++{
++	struct gc13a0 *gc13a0 = to_gc13a0(sd);
++	struct v4l2_mbus_framefmt *mbus_fmt;
++	struct v4l2_rect *crop;
++	const struct gc13a0_mode *mode;
++
++	mode = v4l2_find_nearest_size(gc13a0_modes, ARRAY_SIZE(gc13a0_modes),
++				      width, height, fmt->format.width,
++				      fmt->format.height);
++
++	/* update crop info to subdev state */
++	crop = v4l2_subdev_state_get_crop(state, 0);
++	crop->width = mode->width;
++	crop->height = mode->height;
++
++	/* update fmt info to subdev state */
++	gc13a0_update_pad_format(gc13a0, mode, &fmt->format);
++	mbus_fmt = v4l2_subdev_state_get_format(state, 0);
++	*mbus_fmt = fmt->format;
++
++	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
++		return 0;
++
++	gc13a0->cur_mode = mode;
++	gc13a0_update_cur_mode_controls(gc13a0, mode);
++
++	return 0;
++}
++
++static int gc13a0_get_selection(struct v4l2_subdev *sd,
++				struct v4l2_subdev_state *state,
++				struct v4l2_subdev_selection *sel)
++{
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP:
++		sel->r = *v4l2_subdev_state_get_crop(state, 0);
++		break;
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		sel->r.top = 0;
++		sel->r.left = 0;
++		sel->r.width = GC13A0_NATIVE_WIDTH;
++		sel->r.height = GC13A0_NATIVE_HEIGHT;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int gc13a0_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	struct v4l2_subdev_format fmt = {
++		.which = V4L2_SUBDEV_FORMAT_TRY,
++		.pad = 0,
++		.format = {
++			.code = GC13A0_MBUS_CODE,
++			.width = gc13a0_modes[0].width,
++			.height = gc13a0_modes[0].height,
++		},
++	};
++
++	gc13a0_set_format(sd, state, &fmt);
++
++	return 0;
++}
++
++static int gc13a0_set_ctrl_hflip(struct gc13a0 *gc13a0, u32 ctrl_val)
++{
++	int ret;
++	u64 val;
++
++	ret = cci_read(gc13a0->regmap, GC13A0_FLIP_REG, &val, NULL);
++	if (ret) {
++		dev_err(gc13a0->dev, "read hflip register failed: %d\n", ret);
++		return ret;
++	}
++
++	return cci_update_bits(gc13a0->regmap, GC13A0_FLIP_REG,
++			       GC13A0_FLIP_H_MASK,
++			       ctrl_val ? GC13A0_FLIP_H_MASK : 0, NULL);
++}
++
++static int gc13a0_set_ctrl_vflip(struct gc13a0 *gc13a0, u32 ctrl_val)
++{
++	int ret;
++	u64 val;
++
++	ret = cci_read(gc13a0->regmap, GC13A0_FLIP_REG, &val, NULL);
++	if (ret) {
++		dev_err(gc13a0->dev, "read vflip register failed: %d\n", ret);
++		return ret;
++	}
++
++	return cci_update_bits(gc13a0->regmap, GC13A0_FLIP_REG,
++			       GC13A0_FLIP_V_MASK,
++			       ctrl_val ? GC13A0_FLIP_V_MASK : 0, NULL);
++}
++
++static int gc13a0_test_pattern(struct gc13a0 *gc13a0, u32 pattern_menu)
++{
++	u32 pattern;
++	int ret;
++
++	if (pattern_menu) {
++		switch (pattern_menu) {
++		case 1:
++			pattern = 0x00;
++			break;
++		case 2:
++			pattern = 0x10;
++			break;
++		case 3:
++		case 4:
++		case 5:
++		case 6:
++		case 7:
++			pattern = pattern_menu + 1;
++			break;
++		default:
++			pattern = 0x00;
++			break;
++		}
++
++		ret = cci_write(gc13a0->regmap, GC13A0_REG_TEST_PATTERN_IDX,
++				pattern, NULL);
++		if (ret)
++			return ret;
++
++		return cci_write(gc13a0->regmap, GC13A0_REG_TEST_PATTERN_EN,
++				 GC13A0_TEST_PATTERN_EN, NULL);
++	} else {
++		return cci_write(gc13a0->regmap, GC13A0_REG_TEST_PATTERN_EN,
++				 0x00, NULL);
++	}
++}
++
++static int gc13a0_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct gc13a0 *gc13a0 =
++		container_of(ctrl->handler, struct gc13a0, ctrls);
++	int ret = 0;
++	s64 exposure_max;
++	struct v4l2_subdev_state *state;
++	const struct v4l2_mbus_framefmt *format;
++
++	state = v4l2_subdev_get_locked_active_state(&gc13a0->sd);
++	format = v4l2_subdev_state_get_format(state, 0);
++
++	if (ctrl->id == V4L2_CID_VBLANK) {
++		/* Update max exposure while meeting expected vblanking */
++		exposure_max = format->height + ctrl->val - GC13A0_EXP_MARGIN;
++		__v4l2_ctrl_modify_range(gc13a0->exposure,
++					 gc13a0->exposure->minimum,
++					 exposure_max, gc13a0->exposure->step,
++					 exposure_max);
++	}
++
++	/*
++	 * Applying V4L2 control value only happens
++	 * when power is on for streaming.
++	 */
++	if (!pm_runtime_get_if_active(gc13a0->dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_EXPOSURE:
++		ret = cci_write(gc13a0->regmap, GC13A0_EXP_REG,
++				ctrl->val, NULL);
++		break;
++
++	case V4L2_CID_ANALOGUE_GAIN:
++		ret = cci_write(gc13a0->regmap, GC13A0_AGAIN_REG,
++				ctrl->val, NULL);
++		break;
++
++	case V4L2_CID_VBLANK:
++		ret = cci_write(gc13a0->regmap, GC13A0_FRAME_LENGTH_REG,
++				gc13a0->cur_mode->height + ctrl->val, NULL);
++		break;
++
++	case V4L2_CID_HFLIP:
++		ret = gc13a0_set_ctrl_hflip(gc13a0, ctrl->val);
++		break;
++
++	case V4L2_CID_VFLIP:
++		ret = gc13a0_set_ctrl_vflip(gc13a0, ctrl->val);
++		break;
++
++	case V4L2_CID_TEST_PATTERN:
++		ret = gc13a0_test_pattern(gc13a0, ctrl->val);
++		break;
++
++	default:
++		break;
++	}
++
++	pm_runtime_put(gc13a0->dev);
++
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops gc13a0_ctrl_ops = {
++	.s_ctrl = gc13a0_set_ctrl,
++};
++
++static int gc13a0_start_streaming(struct gc13a0 *gc13a0)
++{
++	const struct gc13a0_reg_list *reg_list;
++	const struct gc13a0_mode *mode;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(gc13a0->dev);
++	if (ret < 0)
++		return ret;
++
++	ret = cci_multi_reg_write(gc13a0->regmap, gc13a0_y700_init_regs,
++				  ARRAY_SIZE(gc13a0_y700_init_regs), NULL);
++	if (ret)
++		goto err_rpm_put;
++
++	mode = gc13a0->cur_mode;
++	reg_list = &mode->reg_list;
++	ret = cci_multi_reg_write(gc13a0->regmap, reg_list->regs,
++				  reg_list->num_of_regs, NULL);
++	if (ret)
++		goto err_rpm_put;
++
++	ret = __v4l2_ctrl_handler_setup(&gc13a0->ctrls);
++	if (ret) {
++		dev_err(gc13a0->dev, "could not sync v4l2 controls\n");
++		goto err_rpm_put;
++	}
++
++	ret = cci_write(gc13a0->regmap, GC13A0_STREAMING_REG, 1, NULL);
++	if (ret) {
++		dev_err(gc13a0->dev, "write streaming register failed: %d\n", ret);
++		goto err_rpm_put;
++	}
++
++	return 0;
++
++err_rpm_put:
++	pm_runtime_put(gc13a0->dev);
++	return ret;
++}
++
++static int gc13a0_stop_streaming(struct gc13a0 *gc13a0)
++{
++	int ret;
++
++	ret = cci_write(gc13a0->regmap, GC13A0_STREAMING_REG, 0, NULL);
++	if (ret)
++		dev_err(gc13a0->dev, "could not stop streaming: %d\n", ret);
++
++	pm_runtime_put(gc13a0->dev);
++
++	return ret;
++}
++
++static int gc13a0_s_stream(struct v4l2_subdev *subdev, int enable)
++{
++	struct gc13a0 *gc13a0 = to_gc13a0(subdev);
++	struct v4l2_subdev_state *state;
++	int ret;
++
++	state = v4l2_subdev_lock_and_get_active_state(subdev);
++
++	if (enable)
++		ret = gc13a0_start_streaming(gc13a0);
++	else
++		ret = gc13a0_stop_streaming(gc13a0);
++
++	v4l2_subdev_unlock_state(state);
++
++	return ret;
++}
++
++static const struct v4l2_subdev_video_ops gc13a0_video_ops = {
++	.s_stream = gc13a0_s_stream,
++};
++
++static const struct v4l2_subdev_pad_ops gc13a0_subdev_pad_ops = {
++	.enum_mbus_code = gc13a0_enum_mbus_code,
++	.enum_frame_size = gc13a0_enum_frame_size,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.set_fmt = gc13a0_set_format,
++	.get_selection = gc13a0_get_selection,
++};
++
++static const struct v4l2_subdev_ops gc13a0_subdev_ops = {
++	.video = &gc13a0_video_ops,
++	.pad = &gc13a0_subdev_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops gc13a0_internal_ops = {
++	.init_state = gc13a0_init_state,
++};
++
++static int gc13a0_get_regulators(struct device *dev, struct gc13a0 *gc13a0)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(gc13a0_supply_name); i++)
++		gc13a0->supplies[i].supply = gc13a0_supply_name[i];
++
++	return devm_regulator_bulk_get(dev, ARRAY_SIZE(gc13a0_supply_name),
++				       gc13a0->supplies);
++}
++
++static int gc13a0_parse_fwnode(struct gc13a0 *gc13a0)
++{
++	struct fwnode_handle *endpoint;
++	struct v4l2_fwnode_endpoint bus_cfg = {
++		.bus_type = V4L2_MBUS_CSI2_DPHY,
++	};
++	int ret;
++	struct device *dev = gc13a0->dev;
++
++	endpoint =
++		fwnode_graph_get_endpoint_by_id(dev_fwnode(dev), 0, 0,
++						FWNODE_GRAPH_ENDPOINT_NEXT);
++	if (!endpoint) {
++		dev_err(dev, "endpoint node not found\n");
++		return -EINVAL;
++	}
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(endpoint, &bus_cfg);
++	if (ret) {
++		dev_err(dev, "parsing endpoint node failed\n");
++		goto done;
++	}
++
++	ret = v4l2_link_freq_to_bitmap(dev, bus_cfg.link_frequencies,
++				       bus_cfg.nr_of_link_frequencies,
++				       gc13a0_link_freq_menu_items,
++				       ARRAY_SIZE(gc13a0_link_freq_menu_items),
++				       &gc13a0->link_freq_bitmap);
++	if (ret)
++		goto done;
++
++done:
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++	fwnode_handle_put(endpoint);
++	return ret;
++}
++
++static u64 gc13a0_to_pixel_rate(u32 f_index)
++{
++	u64 pixel_rate =
++		gc13a0_link_freq_menu_items[f_index] * 2 * GC13A0_DATA_LANES;
++
++	return div_u64(pixel_rate, GC13A0_RGB_DEPTH);
++}
++
++static int gc13a0_init_controls(struct gc13a0 *gc13a0)
++{
++	struct i2c_client *client = v4l2_get_subdevdata(&gc13a0->sd);
++	const struct gc13a0_mode *mode = &gc13a0_modes[0];
++	const struct v4l2_ctrl_ops *ops = &gc13a0_ctrl_ops;
++	struct v4l2_fwnode_device_properties props;
++	struct v4l2_ctrl_handler *ctrl_hdlr;
++	s64 exposure_max, h_blank;
++	int ret;
++
++	ctrl_hdlr = &gc13a0->ctrls;
++	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 9);
++	if (ret)
++		return ret;
++
++	gc13a0->hflip = v4l2_ctrl_new_std(ctrl_hdlr, &gc13a0_ctrl_ops,
++					  V4L2_CID_HFLIP, 0, 1, 1, 0);
++	gc13a0->vflip = v4l2_ctrl_new_std(ctrl_hdlr, &gc13a0_ctrl_ops,
++					  V4L2_CID_VFLIP, 0, 1, 1, 0);
++	v4l2_ctrl_cluster(2, &gc13a0->hflip);
++
++	gc13a0->link_freq =
++	v4l2_ctrl_new_int_menu(ctrl_hdlr,
++			       &gc13a0_ctrl_ops,
++			       V4L2_CID_LINK_FREQ,
++			       ARRAY_SIZE(gc13a0_link_freq_menu_items) - 1,
++			       0,
++			       gc13a0_link_freq_menu_items);
++	if (gc13a0->link_freq)
++		gc13a0->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	gc13a0->pixel_rate =
++		v4l2_ctrl_new_std(ctrl_hdlr,
++				  &gc13a0_ctrl_ops,
++				  V4L2_CID_PIXEL_RATE, 0,
++				  gc13a0_to_pixel_rate(0),
++				  1,
++				  gc13a0_to_pixel_rate(0));
++
++	gc13a0->vblank =
++		v4l2_ctrl_new_std(ctrl_hdlr,
++				  &gc13a0_ctrl_ops, V4L2_CID_VBLANK,
++				  mode->vts_min - mode->height,
++				  GC13A0_VTS_MAX - mode->height, 1,
++				  mode->vts_def - mode->height);
++
++	h_blank = mode->hts - mode->width;
++	gc13a0->hblank = v4l2_ctrl_new_std(ctrl_hdlr, &gc13a0_ctrl_ops,
++					   V4L2_CID_HBLANK, h_blank, h_blank, 1,
++					   h_blank);
++	if (gc13a0->hblank)
++		gc13a0->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	v4l2_ctrl_new_std(ctrl_hdlr, &gc13a0_ctrl_ops,
++			  V4L2_CID_ANALOGUE_GAIN, GC13A0_AGAIN_MIN,
++			  GC13A0_AGAIN_MAX, GC13A0_AGAIN_STEP,
++			  GC13A0_AGAIN_MIN);
++
++	exposure_max = mode->vts_def - GC13A0_EXP_MARGIN;
++	gc13a0->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &gc13a0_ctrl_ops,
++					     V4L2_CID_EXPOSURE, GC13A0_EXP_MIN,
++					     exposure_max, GC13A0_EXP_STEP,
++					     exposure_max);
++
++	v4l2_ctrl_new_std_menu_items(ctrl_hdlr, &gc13a0_ctrl_ops,
++				     V4L2_CID_TEST_PATTERN,
++				     ARRAY_SIZE(gc13a0_test_pattern_menu) - 1,
++				     0, 0, gc13a0_test_pattern_menu);
++
++	/* register properties to fwnode (e.g. rotation, orientation) */
++	ret = v4l2_fwnode_device_parse(&client->dev, &props);
++	if (ret)
++		goto error_ctrls;
++
++	ret = v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, ops, &props);
++	if (ret)
++		goto error_ctrls;
++
++	if (ctrl_hdlr->error) {
++		ret = ctrl_hdlr->error;
++		goto error_ctrls;
++	}
++
++	gc13a0->sd.ctrl_handler = ctrl_hdlr;
++
++	return 0;
++
++error_ctrls:
++	v4l2_ctrl_handler_free(ctrl_hdlr);
++
++	return ret;
++}
++
++static int gc13a0_identify_module(struct gc13a0 *gc13a0)
++{
++	u64 val;
++	int ret;
++
++	ret = cci_read(gc13a0->regmap, GC13A0_REG_CHIP_ID, &val, NULL);
++	if (ret) {
++		dev_err(gc13a0->dev, "failed to read chip id");
++		return ret;
++	}
++
++	if (val != GC13A0_CHIP_ID) {
++		dev_err(gc13a0->dev, "chip id mismatch: 0x%x!=0x%llx",
++			GC13A0_CHIP_ID, val);
++		return -ENXIO;
++	}
++
++	dev_dbg(gc13a0->dev, "GC13A0 chip id read: 0x%04llx\n", val);
++
++	return 0;
++}
++
++static int gc13a0_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct gc13a0 *gc13a0;
++	int ret;
++
++	gc13a0 = devm_kzalloc(dev, sizeof(*gc13a0), GFP_KERNEL);
++	if (!gc13a0)
++		return -ENOMEM;
++
++	gc13a0->dev = dev;
++
++	ret = gc13a0_parse_fwnode(gc13a0);
++	if (ret)
++		return ret;
++
++	gc13a0->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(gc13a0->regmap))
++		return dev_err_probe(dev, PTR_ERR(gc13a0->regmap),
++				     "failed to init CCI\n");
++
++	gc13a0->xclk = devm_v4l2_sensor_clk_get_legacy(dev, NULL, true,
++						       GC13A0_DEFAULT_CLK_FREQ);
++	if (IS_ERR(gc13a0->xclk))
++		return dev_err_probe(dev, PTR_ERR(gc13a0->xclk),
++				     "failed to get xclk\n");
++
++	ret = gc13a0_get_regulators(dev, gc13a0);
++	if (ret < 0)
++		return dev_err_probe(dev, ret,
++				     "failed to get regulators\n");
++
++	gc13a0->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(gc13a0->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(gc13a0->reset_gpio),
++				     "failed to get gpio\n");
++
++	v4l2_i2c_subdev_init(&gc13a0->sd, client, &gc13a0_subdev_ops);
++	gc13a0->sd.internal_ops = &gc13a0_internal_ops;
++	gc13a0->cur_mode = &gc13a0_modes[0];
++
++	ret = gc13a0_power_on(gc13a0->dev);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to sensor power on\n");
++
++	ret = gc13a0_identify_module(gc13a0);
++	if (ret) {
++		dev_err(&client->dev, "failed to find sensor: %d\n", ret);
++		goto err_power_off;
++	}
++
++	ret = gc13a0_init_controls(gc13a0);
++	if (ret) {
++		dev_err(&client->dev, "failed to init controls: %d", ret);
++		goto err_power_off;
++	}
++
++	gc13a0->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	gc13a0->pad.flags = MEDIA_PAD_FL_SOURCE;
++	gc13a0->sd.dev = &client->dev;
++	gc13a0->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++
++	ret = media_entity_pads_init(&gc13a0->sd.entity, 1, &gc13a0->pad);
++	if (ret < 0) {
++		dev_err(dev, "could not register media entity\n");
++		goto err_v4l2_ctrl_handler_free;
++	}
++
++	gc13a0->sd.state_lock = gc13a0->ctrls.lock;
++	ret = v4l2_subdev_init_finalize(&gc13a0->sd);
++	if (ret < 0) {
++		dev_err(dev, "v4l2 subdev init error: %d\n", ret);
++		goto err_media_entity_cleanup;
++	}
++
++	pm_runtime_set_active(gc13a0->dev);
++	pm_runtime_enable(gc13a0->dev);
++	pm_runtime_set_autosuspend_delay(gc13a0->dev, 1000);
++	pm_runtime_use_autosuspend(gc13a0->dev);
++	pm_runtime_idle(gc13a0->dev);
++
++	ret = v4l2_async_register_subdev_sensor(&gc13a0->sd);
++	if (ret < 0) {
++		dev_err(dev, "could not register v4l2 device\n");
++		goto err_rpm;
++	}
++
++	return 0;
++
++err_rpm:
++	pm_runtime_disable(gc13a0->dev);
++	v4l2_subdev_cleanup(&gc13a0->sd);
++
++err_media_entity_cleanup:
++	media_entity_cleanup(&gc13a0->sd.entity);
++
++err_v4l2_ctrl_handler_free:
++	v4l2_ctrl_handler_free(gc13a0->sd.ctrl_handler);
++
++err_power_off:
++	gc13a0_power_off(gc13a0->dev);
++
++	return ret;
++}
++
++static void gc13a0_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct gc13a0 *gc13a0 = to_gc13a0(sd);
++
++	v4l2_async_unregister_subdev(&gc13a0->sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&gc13a0->sd.entity);
++	v4l2_ctrl_handler_free(&gc13a0->ctrls);
++
++	pm_runtime_disable(&client->dev);
++	if (!pm_runtime_status_suspended(&client->dev))
++		gc13a0_power_off(gc13a0->dev);
++	pm_runtime_set_suspended(&client->dev);
++}
++
++static const struct of_device_id gc13a0_of_match[] = {
++	{ .compatible = "galaxycore,gc13a0" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, gc13a0_of_match);
++
++static DEFINE_RUNTIME_DEV_PM_OPS(gc13a0_pm_ops,
++				 gc13a0_power_off,
++				 gc13a0_power_on,
++				 NULL);
++
++static struct i2c_driver gc13a0_i2c_driver = {
++	.driver = {
++		.of_match_table = gc13a0_of_match,
++		.pm = pm_ptr(&gc13a0_pm_ops),
++		.name  = "gc13a0",
++	},
++	.probe  = gc13a0_probe,
++	.remove = gc13a0_remove,
++};
++module_i2c_driver(gc13a0_i2c_driver);
++
++MODULE_DESCRIPTION("GalaxyCore GC13A0 camera sensor driver");
++MODULE_AUTHOR("Lenovo Y700 mainline port");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/i2c/gc13a2-lapis-regs.h b/drivers/media/i2c/gc13a2-lapis-regs.h
+new file mode 100644
+index 000000000..e2431a847
+--- /dev/null
++++ b/drivers/media/i2c/gc13a2-lapis-regs.h
+@@ -0,0 +1,1229 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * GalaxyCore GC13A2 register tables for Lenovo Yoga Pad Pro 12.7 (TB520FU)
++ * Extracted from com.qti.sensormodule.lapis_lce_gc13a2_front.bin
++ */
++
++static const struct cci_reg_sequence gc13a2_lapis_init_regs[] = {
++	{ CCI_REG8(0x031c), 0x20 },
++	{ CCI_REG8(0x0fbd), 0x04 },
++	{ CCI_REG8(0x0900), 0x10 },
++	{ CCI_REG8(0x0136), 0x02 },
++	{ CCI_REG8(0x013c), 0x00 },
++	{ CCI_REG8(0x013d), 0x7c },
++	{ CCI_REG8(0x013e), 0x10 },
++	{ CCI_REG8(0x0901), 0x00 },
++	{ CCI_REG8(0x0134), 0x10 },
++	{ CCI_REG8(0x0135), 0x02 },
++	{ CCI_REG8(0x0137), 0x77 },
++	{ CCI_REG8(0x0f61), 0x02 },
++	{ CCI_REG8(0x0f63), 0x00 },
++	{ CCI_REG8(0x0f64), 0xac },
++	{ CCI_REG8(0x0f66), 0x77 },
++	{ CCI_REG8(0x0f65), 0x50 },
++	{ CCI_REG8(0x0fbe), 0xf7 },
++	{ CCI_REG8(0x0314), 0x01 },
++	{ CCI_REG8(0x0315), 0xd8 },
++	{ CCI_REG8(0x031a), 0x06 },
++	{ CCI_REG8(0x013f), 0x00 },
++	{ CCI_REG8(0x0901), 0x1f },
++	{ CCI_REG8(0x0134), 0x54 },
++	{ CCI_REG8(0x0f62), 0x1b },
++	{ CCI_REG8(0x031c), 0xe0 },
++	{ CCI_REG8(0x0f88), 0x33 },
++	{ CCI_REG8(0x0f87), 0x8c },
++	{ CCI_REG8(0x0f8c), 0x01 },
++	{ CCI_REG8(0x0f8e), 0x04 },
++	{ CCI_REG8(0x0fbd), 0x04 },
++	{ CCI_REG8(0x0218), 0x00 },
++	{ CCI_REG8(0x0580), 0x00 },
++	{ CCI_REG8(0x008b), 0x08 },
++	{ CCI_REG8(0x008c), 0x00 },
++	{ CCI_REG8(0x008e), 0x30 },
++	{ CCI_REG8(0x008f), 0x00 },
++	{ CCI_REG8(0x0083), 0x02 },
++	{ CCI_REG8(0x0084), 0x21 },
++	{ CCI_REG8(0x0087), 0x50 },
++	{ CCI_REG8(0x0af4), 0x40 },
++	{ CCI_REG8(0x0510), 0x01 },
++	{ CCI_REG8(0x00bd), 0x01 },
++	{ CCI_REG8(0x0359), 0x00 },
++	{ CCI_REG8(0x0101), 0x00 },
++	{ CCI_REG8(0x0f0a), 0x00 },
++	{ CCI_REG8(0x0f0b), 0x04 },
++	{ CCI_REG8(0x0f0c), 0x04 },
++	{ CCI_REG8(0x0f0d), 0x24 },
++	{ CCI_REG8(0x0faa), 0x00 },
++	{ CCI_REG8(0x0fab), 0x04 },
++	{ CCI_REG8(0x0fac), 0x04 },
++	{ CCI_REG8(0x0fad), 0x24 },
++	{ CCI_REG8(0x0346), 0x00 },
++	{ CCI_REG8(0x0347), 0x30 },
++	{ CCI_REG8(0x0348), 0x10 },
++	{ CCI_REG8(0x0349), 0x80 },
++	{ CCI_REG8(0x034a), 0x0c },
++	{ CCI_REG8(0x034b), 0x40 },
++	{ CCI_REG8(0x0f25), 0x14 },
++	{ CCI_REG8(0x0f45), 0x14 },
++	{ CCI_REG8(0x0202), 0x0b },
++	{ CCI_REG8(0x0203), 0x64 },
++	{ CCI_REG8(0x0342), 0x08 },
++	{ CCI_REG8(0x0343), 0x40 },
++	{ CCI_REG8(0x0340), 0x0c },
++	{ CCI_REG8(0x0341), 0xb0 },
++	{ CCI_REG8(0x0226), 0x0c },
++	{ CCI_REG8(0x0227), 0x60 },
++	{ CCI_REG8(0x0225), 0x04 },
++	{ CCI_REG8(0x0254), 0x40 },
++	{ CCI_REG8(0x0219), 0x44 },
++	{ CCI_REG8(0x021a), 0x17 },
++	{ CCI_REG8(0x021d), 0x02 },
++	{ CCI_REG8(0x0220), 0x04 },
++	{ CCI_REG8(0x0221), 0x02 },
++	{ CCI_REG8(0x0e5e), 0x01 },
++	{ CCI_REG8(0x0e5f), 0x00 },
++	{ CCI_REG8(0x0e5c), 0x1e },
++	{ CCI_REG8(0x0e0c), 0x03 },
++	{ CCI_REG8(0x0e0f), 0x00 },
++	{ CCI_REG8(0x0ed9), 0x03 },
++	{ CCI_REG8(0x0eda), 0x00 },
++	{ CCI_REG8(0x0f27), 0x00 },
++	{ CCI_REG8(0x0f28), 0x40 },
++	{ CCI_REG8(0x0f47), 0x00 },
++	{ CCI_REG8(0x0f48), 0x40 },
++	{ CCI_REG8(0x0e5b), 0x36 },
++	{ CCI_REG8(0x0e5d), 0x36 },
++	{ CCI_REG8(0x0edb), 0x36 },
++	{ CCI_REG8(0x0edc), 0x36 },
++	{ CCI_REG8(0x0f10), 0x10 },
++	{ CCI_REG8(0x0f8c), 0x2f },
++	{ CCI_REG8(0x0f81), 0x4c },
++	{ CCI_REG8(0x0f82), 0x11 },
++	{ CCI_REG8(0x0f12), 0x45 },
++	{ CCI_REG8(0x0f15), 0x0e },
++	{ CCI_REG8(0x0f1a), 0x17 },
++	{ CCI_REG8(0x0f17), 0x66 },
++	{ CCI_REG8(0x0f18), 0x45 },
++	{ CCI_REG8(0x0f19), 0x0d },
++	{ CCI_REG8(0x0f1c), 0x1c },
++	{ CCI_REG8(0x0f80), 0xb5 },
++	{ CCI_REG8(0x0f83), 0x4a },
++	{ CCI_REG8(0x0f86), 0x3f },
++	{ CCI_REG8(0x0e90), 0x21 },
++	{ CCI_REG8(0x0e9e), 0x80 },
++	{ CCI_REG8(0x0ea6), 0x00 },
++	{ CCI_REG8(0x0ea1), 0x30 },
++	{ CCI_REG8(0x0e99), 0x44 },
++	{ CCI_REG8(0x0e94), 0x04 },
++	{ CCI_REG8(0x0e95), 0x30 },
++	{ CCI_REG8(0x0e96), 0x0f },
++	{ CCI_REG8(0x0e97), 0x40 },
++	{ CCI_REG8(0x0e9a), 0x1c },
++	{ CCI_REG8(0x0e9b), 0x4f },
++	{ CCI_REG8(0x0e9c), 0x03 },
++	{ CCI_REG8(0x0ea2), 0x24 },
++	{ CCI_REG8(0x0ea3), 0x24 },
++	{ CCI_REG8(0x0ea7), 0x03 },
++	{ CCI_REG8(0x0ed6), 0x0c },
++	{ CCI_REG8(0x0edd), 0x01 },
++	{ CCI_REG8(0x0ede), 0x22 },
++	{ CCI_REG8(0x0247), 0x04 },
++	{ CCI_REG8(0x0e1f), 0x01 },
++	{ CCI_REG8(0x0e22), 0x01 },
++	{ CCI_REG8(0x0e69), 0x01 },
++	{ CCI_REG8(0x0e6c), 0x01 },
++	{ CCI_REG8(0x0e58), 0x01 },
++	{ CCI_REG8(0x0e73), 0x01 },
++	{ CCI_REG8(0x0e64), 0x00 },
++	{ CCI_REG8(0x0e65), 0x00 },
++	{ CCI_REG8(0x0e75), 0x00 },
++	{ CCI_REG8(0x0ed1), 0x04 },
++	{ CCI_REG8(0x0e6f), 0x66 },
++	{ CCI_REG8(0x0e13), 0x01 },
++	{ CCI_REG8(0x0e14), 0x01 },
++	{ CCI_REG8(0x0e16), 0x05 },
++	{ CCI_REG8(0x0e1b), 0x05 },
++	{ CCI_REG8(0x0e29), 0x05 },
++	{ CCI_REG8(0x0e4d), 0x60 },
++	{ CCI_REG8(0x0e50), 0x48 },
++	{ CCI_REG8(0x0ec0), 0x1f },
++	{ CCI_REG8(0x0ec1), 0x01 },
++	{ CCI_REG8(0x0ec3), 0x1e },
++	{ CCI_REG8(0x0ec5), 0x14 },
++	{ CCI_REG8(0x0ec6), 0x14 },
++	{ CCI_REG8(0x0ecb), 0x14 },
++	{ CCI_REG8(0x0ecc), 0x14 },
++	{ CCI_REG8(0x0ecd), 0x14 },
++	{ CCI_REG8(0x0ece), 0x14 },
++	{ CCI_REG8(0x0edf), 0x21 },
++	{ CCI_REG8(0x0ee0), 0x35 },
++	{ CCI_REG8(0x0a8c), 0x01 },
++	{ CCI_REG8(0x0a8c), 0x00 },
++	{ CCI_REG8(0x0a70), 0x80 },
++	{ CCI_REG8(0x0a67), 0x80 },
++	{ CCI_REG8(0x0a66), 0x00 },
++	{ CCI_REG8(0x0a56), 0x0e },
++	{ CCI_REG8(0x0a74), 0x05 },
++	{ CCI_REG8(0x0a68), 0x04 },
++	{ CCI_REG8(0x0a6f), 0x04 },
++	{ CCI_REG8(0x0a79), 0x0c },
++	{ CCI_REG8(0x0a50), 0x00 },
++	{ CCI_REG8(0x00ce), 0x09 },
++	{ CCI_REG8(0x00a1), 0x06 },
++	{ CCI_REG8(0x00a4), 0x00 },
++	{ CCI_REG8(0x00a5), 0x01 },
++	{ CCI_REG8(0x0a90), 0x13 },
++	{ CCI_REG8(0x0a91), 0x12 },
++	{ CCI_REG8(0x0a92), 0x02 },
++	{ CCI_REG8(0x0a93), 0x7f },
++	{ CCI_REG8(0x0a95), 0xf4 },
++	{ CCI_REG8(0x00aa), 0x00 },
++	{ CCI_REG8(0x00ab), 0x00 },
++	{ CCI_REG8(0x00ac), 0x00 },
++	{ CCI_REG8(0x00ad), 0x00 },
++	{ CCI_REG8(0x00a6), 0x10 },
++	{ CCI_REG8(0x00a7), 0x80 },
++	{ CCI_REG8(0x00a8), 0x0c },
++	{ CCI_REG8(0x00a9), 0x40 },
++	{ CCI_REG8(0x0aa6), 0x03 },
++	{ CCI_REG8(0x0aa7), 0x1a },
++	{ CCI_REG8(0x0aa8), 0xb8 },
++	{ CCI_REG8(0x0aab), 0x1b },
++	{ CCI_REG8(0x0aac), 0x60 },
++	{ CCI_REG8(0x0aad), 0x40 },
++	{ CCI_REG8(0x0aae), 0x00 },
++	{ CCI_REG8(0x0aaf), 0xe0 },
++	{ CCI_REG8(0x0a94), 0x80 },
++	{ CCI_REG8(0x0511), 0x01 },
++	{ CCI_REG8(0x0082), 0x3f },
++	{ CCI_REG8(0x0250), 0xd8 },
++	{ CCI_REG8(0x0251), 0x00 },
++	{ CCI_REG8(0x0350), 0x01 },
++	{ CCI_REG8(0x0ea4), 0x23 },
++	{ CCI_REG8(0x0f8d), 0x02 },
++	{ CCI_REG8(0x0f8f), 0x23 },
++	{ CCI_REG8(0x0f90), 0x01 },
++	{ CCI_REG8(0x0af4), 0x68 },
++	{ CCI_REG8(0x0af6), 0x20 },
++	{ CCI_REG8(0x0b00), 0x04 },
++	{ CCI_REG8(0x0b01), 0xbd },
++	{ CCI_REG8(0x0b02), 0x1f },
++	{ CCI_REG8(0x0b03), 0x00 },
++	{ CCI_REG8(0x0b04), 0x01 },
++	{ CCI_REG8(0x0b05), 0x14 },
++	{ CCI_REG8(0x0b06), 0x13 },
++	{ CCI_REG8(0x0b07), 0x00 },
++	{ CCI_REG8(0x0b08), 0x1b },
++	{ CCI_REG8(0x0b09), 0x62 },
++	{ CCI_REG8(0x0b0a), 0x1f },
++	{ CCI_REG8(0x0b0b), 0x00 },
++	{ CCI_REG8(0x0b0c), 0x1f },
++	{ CCI_REG8(0x0b0d), 0x01 },
++	{ CCI_REG8(0x0b0e), 0x19 },
++	{ CCI_REG8(0x0b0f), 0x00 },
++	{ CCI_REG8(0x0b10), 0x54 },
++	{ CCI_REG8(0x0b11), 0x34 },
++	{ CCI_REG8(0x0b12), 0x11 },
++	{ CCI_REG8(0x0b13), 0x00 },
++	{ CCI_REG8(0x0b14), 0x80 },
++	{ CCI_REG8(0x0b15), 0x1c },
++	{ CCI_REG8(0x0b16), 0x13 },
++	{ CCI_REG8(0x0b17), 0x00 },
++	{ CCI_REG8(0x0b18), 0x30 },
++	{ CCI_REG8(0x0b19), 0xfe },
++	{ CCI_REG8(0x0b1a), 0x13 },
++	{ CCI_REG8(0x0b1b), 0x00 },
++	{ CCI_REG8(0x0b1c), 0x00 },
++	{ CCI_REG8(0x0b1d), 0xfe },
++	{ CCI_REG8(0x0b1e), 0x13 },
++	{ CCI_REG8(0x0b1f), 0x00 },
++	{ CCI_REG8(0x0b20), 0x9f },
++	{ CCI_REG8(0x0b21), 0x1c },
++	{ CCI_REG8(0x0b22), 0x13 },
++	{ CCI_REG8(0x0b23), 0x00 },
++	{ CCI_REG8(0x0b24), 0x00 },
++	{ CCI_REG8(0x0b25), 0xfe },
++	{ CCI_REG8(0x0b26), 0x13 },
++	{ CCI_REG8(0x0b27), 0x00 },
++	{ CCI_REG8(0x0b28), 0x00 },
++	{ CCI_REG8(0x0b29), 0xfe },
++	{ CCI_REG8(0x0b2a), 0x13 },
++	{ CCI_REG8(0x0b2b), 0x00 },
++	{ CCI_REG8(0x0b2c), 0x80 },
++	{ CCI_REG8(0x0b2d), 0x1c },
++	{ CCI_REG8(0x0b2e), 0x13 },
++	{ CCI_REG8(0x0b2f), 0x00 },
++	{ CCI_REG8(0x0b30), 0x30 },
++	{ CCI_REG8(0x0b31), 0xfe },
++	{ CCI_REG8(0x0b32), 0x13 },
++	{ CCI_REG8(0x0b33), 0x00 },
++	{ CCI_REG8(0x0b34), 0x00 },
++	{ CCI_REG8(0x0b35), 0xfe },
++	{ CCI_REG8(0x0b36), 0x13 },
++	{ CCI_REG8(0x0b37), 0x00 },
++	{ CCI_REG8(0x0b38), 0x9f },
++	{ CCI_REG8(0x0b39), 0x1c },
++	{ CCI_REG8(0x0b3a), 0x13 },
++	{ CCI_REG8(0x0b3b), 0x00 },
++	{ CCI_REG8(0x0b3c), 0x01 },
++	{ CCI_REG8(0x0b3d), 0x14 },
++	{ CCI_REG8(0x0b3e), 0x19 },
++	{ CCI_REG8(0x0b3f), 0x00 },
++	{ CCI_REG8(0x0b40), 0x01 },
++	{ CCI_REG8(0x0b41), 0x34 },
++	{ CCI_REG8(0x0b42), 0x19 },
++	{ CCI_REG8(0x0b43), 0x00 },
++	{ CCI_REG8(0x0b44), 0x01 },
++	{ CCI_REG8(0x0b45), 0x54 },
++	{ CCI_REG8(0x0b46), 0x19 },
++	{ CCI_REG8(0x0b47), 0x00 },
++	{ CCI_REG8(0x0b48), 0x01 },
++	{ CCI_REG8(0x0b49), 0x74 },
++	{ CCI_REG8(0x0b4a), 0x19 },
++	{ CCI_REG8(0x0b4b), 0x00 },
++	{ CCI_REG8(0x0b4c), 0x01 },
++	{ CCI_REG8(0x0b4d), 0x94 },
++	{ CCI_REG8(0x0b4e), 0x19 },
++	{ CCI_REG8(0x0b4f), 0x00 },
++	{ CCI_REG8(0x0b50), 0x0a },
++	{ CCI_REG8(0x0b51), 0x02 },
++	{ CCI_REG8(0x0b52), 0x19 },
++	{ CCI_REG8(0x0b53), 0x00 },
++	{ CCI_REG8(0x0b54), 0x10 },
++	{ CCI_REG8(0x0b55), 0x84 },
++	{ CCI_REG8(0x0b56), 0x11 },
++	{ CCI_REG8(0x0b57), 0x00 },
++	{ CCI_REG8(0x0b58), 0x1f },
++	{ CCI_REG8(0x0b59), 0x81 },
++	{ CCI_REG8(0x0b5a), 0x11 },
++	{ CCI_REG8(0x0b5b), 0x00 },
++	{ CCI_REG8(0x0b5c), 0x99 },
++	{ CCI_REG8(0x0b5d), 0x02 },
++	{ CCI_REG8(0x0b5e), 0x11 },
++	{ CCI_REG8(0x0b5f), 0x00 },
++	{ CCI_REG8(0x0b60), 0x00 },
++	{ CCI_REG8(0x0b61), 0xfe },
++	{ CCI_REG8(0x0b62), 0x73 },
++	{ CCI_REG8(0x0b63), 0x00 },
++	{ CCI_REG8(0x0b64), 0x00 },
++	{ CCI_REG8(0x0b65), 0xfe },
++	{ CCI_REG8(0x0b66), 0x73 },
++	{ CCI_REG8(0x0b67), 0x00 },
++	{ CCI_REG8(0x0b68), 0x00 },
++	{ CCI_REG8(0x0b69), 0xfe },
++	{ CCI_REG8(0x0b6a), 0x73 },
++	{ CCI_REG8(0x0b6b), 0x00 },
++	{ CCI_REG8(0x0b6c), 0xd9 },
++	{ CCI_REG8(0x0b6d), 0x02 },
++	{ CCI_REG8(0x0b6e), 0x71 },
++	{ CCI_REG8(0x0b6f), 0x00 },
++	{ CCI_REG8(0x0b70), 0x00 },
++	{ CCI_REG8(0x0b71), 0xfe },
++	{ CCI_REG8(0x0b72), 0x73 },
++	{ CCI_REG8(0x0b73), 0x00 },
++	{ CCI_REG8(0x0b74), 0x07 },
++	{ CCI_REG8(0x0b75), 0x14 },
++	{ CCI_REG8(0x0b76), 0x13 },
++	{ CCI_REG8(0x0b77), 0x00 },
++	{ CCI_REG8(0x0b78), 0x00 },
++	{ CCI_REG8(0x0b79), 0x84 },
++	{ CCI_REG8(0x0b7a), 0x11 },
++	{ CCI_REG8(0x0b7b), 0x00 },
++	{ CCI_REG8(0x0b7c), 0x00 },
++	{ CCI_REG8(0x0b7d), 0x81 },
++	{ CCI_REG8(0x0b7e), 0x71 },
++	{ CCI_REG8(0x0b7f), 0x00 },
++	{ CCI_REG8(0x0b80), 0xe0 },
++	{ CCI_REG8(0x0b81), 0x1c },
++	{ CCI_REG8(0x0b82), 0x13 },
++	{ CCI_REG8(0x0b83), 0x00 },
++	{ CCI_REG8(0x0b84), 0x00 },
++	{ CCI_REG8(0x0b85), 0x14 },
++	{ CCI_REG8(0x0b86), 0x19 },
++	{ CCI_REG8(0x0b87), 0x00 },
++	{ CCI_REG8(0x0b88), 0x00 },
++	{ CCI_REG8(0x0b89), 0x34 },
++	{ CCI_REG8(0x0b8a), 0x19 },
++	{ CCI_REG8(0x0b8b), 0x00 },
++	{ CCI_REG8(0x0b8c), 0x00 },
++	{ CCI_REG8(0x0b8d), 0x54 },
++	{ CCI_REG8(0x0b8e), 0x19 },
++	{ CCI_REG8(0x0b8f), 0x00 },
++	{ CCI_REG8(0x0b90), 0x00 },
++	{ CCI_REG8(0x0b91), 0x74 },
++	{ CCI_REG8(0x0b92), 0x19 },
++	{ CCI_REG8(0x0b93), 0x00 },
++	{ CCI_REG8(0x0b94), 0x00 },
++	{ CCI_REG8(0x0b95), 0x94 },
++	{ CCI_REG8(0x0b96), 0x19 },
++	{ CCI_REG8(0x0b97), 0x00 },
++	{ CCI_REG8(0x0b98), 0x00 },
++	{ CCI_REG8(0x0b99), 0x01 },
++	{ CCI_REG8(0x0b9a), 0x19 },
++	{ CCI_REG8(0x0b9b), 0x00 },
++	{ CCI_REG8(0x0b9c), 0x08 },
++	{ CCI_REG8(0x0b9d), 0x02 },
++	{ CCI_REG8(0x0b9e), 0x19 },
++	{ CCI_REG8(0x0b9f), 0x00 },
++	{ CCI_REG8(0x0ba0), 0x1a },
++	{ CCI_REG8(0x0ba1), 0x62 },
++	{ CCI_REG8(0x0ba2), 0x1f },
++	{ CCI_REG8(0x0ba3), 0x00 },
++	{ CCI_REG8(0x0ba4), 0x14 },
++	{ CCI_REG8(0x0ba5), 0x34 },
++	{ CCI_REG8(0x0ba6), 0x11 },
++	{ CCI_REG8(0x0ba7), 0x00 },
++	{ CCI_REG8(0x0ba8), 0x00 },
++	{ CCI_REG8(0x0ba9), 0xbd },
++	{ CCI_REG8(0x0baa), 0x1f },
++	{ CCI_REG8(0x0bab), 0x00 },
++	{ CCI_REG8(0x0aea), 0x2b },
++	{ CCI_REG8(0x0ae9), 0x18 },
++	{ CCI_REG8(0x0266), 0x03 },
++	{ CCI_REG8(0x0ae8), 0x14 },
++	{ CCI_REG8(0x05a0), 0xc1 },
++	{ CCI_REG8(0x05ac), 0x00 },
++	{ CCI_REG8(0x05ad), 0x01 },
++	{ CCI_REG8(0x05ae), 0x00 },
++	{ CCI_REG8(0x0800), 0x05 },
++	{ CCI_REG8(0x0801), 0x06 },
++	{ CCI_REG8(0x0802), 0x09 },
++	{ CCI_REG8(0x0803), 0x0c },
++	{ CCI_REG8(0x0804), 0x11 },
++	{ CCI_REG8(0x0805), 0x17 },
++	{ CCI_REG8(0x0806), 0x0f },
++	{ CCI_REG8(0x0807), 0x8f },
++	{ CCI_REG8(0x0808), 0x00 },
++	{ CCI_REG8(0x0809), 0x9a },
++	{ CCI_REG8(0x080a), 0x00 },
++	{ CCI_REG8(0x080b), 0x9b },
++	{ CCI_REG8(0x080c), 0x0e },
++	{ CCI_REG8(0x080d), 0xd9 },
++	{ CCI_REG8(0x080e), 0x0e },
++	{ CCI_REG8(0x080f), 0xda },
++	{ CCI_REG8(0x0810), 0x0e },
++	{ CCI_REG8(0x0811), 0x0c },
++	{ CCI_REG8(0x0812), 0x0e },
++	{ CCI_REG8(0x0813), 0x0f },
++	{ CCI_REG8(0x0814), 0x0e },
++	{ CCI_REG8(0x0815), 0xa1 },
++	{ CCI_REG8(0x0816), 0x0e },
++	{ CCI_REG8(0x0817), 0x58 },
++	{ CCI_REG8(0x0818), 0x0e },
++	{ CCI_REG8(0x0819), 0x73 },
++	{ CCI_REG8(0x081a), 0x27 },
++	{ CCI_REG8(0x081b), 0x01 },
++	{ CCI_REG8(0x081c), 0x00 },
++	{ CCI_REG8(0x081d), 0x02 },
++	{ CCI_REG8(0x081e), 0x10 },
++	{ CCI_REG8(0x081f), 0x02 },
++	{ CCI_REG8(0x0820), 0x10 },
++	{ CCI_REG8(0x0821), 0x30 },
++	{ CCI_REG8(0x0822), 0x10 },
++	{ CCI_REG8(0x0823), 0x10 },
++	{ CCI_REG8(0x0824), 0x37 },
++	{ CCI_REG8(0x0825), 0x01 },
++	{ CCI_REG8(0x0826), 0x00 },
++	{ CCI_REG8(0x0827), 0x01 },
++	{ CCI_REG8(0x0828), 0x28 },
++	{ CCI_REG8(0x0829), 0x01 },
++	{ CCI_REG8(0x082a), 0x28 },
++	{ CCI_REG8(0x082b), 0x30 },
++	{ CCI_REG8(0x082c), 0x10 },
++	{ CCI_REG8(0x082d), 0x10 },
++	{ CCI_REG8(0x082e), 0x47 },
++	{ CCI_REG8(0x082f), 0x01 },
++	{ CCI_REG8(0x0830), 0x00 },
++	{ CCI_REG8(0x0831), 0x01 },
++	{ CCI_REG8(0x0832), 0x2e },
++	{ CCI_REG8(0x0833), 0x01 },
++	{ CCI_REG8(0x0834), 0x2e },
++	{ CCI_REG8(0x0835), 0x10 },
++	{ CCI_REG8(0x0836), 0x10 },
++	{ CCI_REG8(0x0837), 0x10 },
++	{ CCI_REG8(0x0838), 0x56 },
++	{ CCI_REG8(0x0839), 0x01 },
++	{ CCI_REG8(0x083a), 0x00 },
++	{ CCI_REG8(0x083b), 0x01 },
++	{ CCI_REG8(0x083c), 0x26 },
++	{ CCI_REG8(0x083d), 0x01 },
++	{ CCI_REG8(0x083e), 0x26 },
++	{ CCI_REG8(0x083f), 0x10 },
++	{ CCI_REG8(0x0840), 0x10 },
++	{ CCI_REG8(0x0841), 0x10 },
++	{ CCI_REG8(0x0842), 0x66 },
++	{ CCI_REG8(0x0843), 0x01 },
++	{ CCI_REG8(0x0844), 0x00 },
++	{ CCI_REG8(0x0845), 0x01 },
++	{ CCI_REG8(0x0846), 0x1e },
++	{ CCI_REG8(0x0847), 0x01 },
++	{ CCI_REG8(0x0848), 0x1e },
++	{ CCI_REG8(0x0849), 0x10 },
++	{ CCI_REG8(0x084a), 0x0e },
++	{ CCI_REG8(0x084b), 0x0e },
++	{ CCI_REG8(0x084c), 0x65 },
++	{ CCI_REG8(0x084d), 0x01 },
++	{ CCI_REG8(0x084e), 0x00 },
++	{ CCI_REG8(0x084f), 0x01 },
++	{ CCI_REG8(0x0850), 0x14 },
++	{ CCI_REG8(0x0851), 0x01 },
++	{ CCI_REG8(0x0852), 0x14 },
++	{ CCI_REG8(0x0853), 0x10 },
++	{ CCI_REG8(0x0854), 0x0e },
++	{ CCI_REG8(0x0855), 0x0e },
++	{ CCI_REG8(0x0856), 0x65 },
++	{ CCI_REG8(0x0857), 0x01 },
++	{ CCI_REG8(0x0858), 0x00 },
++	{ CCI_REG8(0x0859), 0x01 },
++	{ CCI_REG8(0x085a), 0x0a },
++	{ CCI_REG8(0x085b), 0x01 },
++	{ CCI_REG8(0x085c), 0x0a },
++	{ CCI_REG8(0x085d), 0x10 },
++	{ CCI_REG8(0x085e), 0x12 },
++	{ CCI_REG8(0x085f), 0x12 },
++	{ CCI_REG8(0x0860), 0x00 },
++	{ CCI_REG8(0x0861), 0x00 },
++	{ CCI_REG8(0x0862), 0x00 },
++	{ CCI_REG8(0x0863), 0x00 },
++	{ CCI_REG8(0x0864), 0x00 },
++	{ CCI_REG8(0x0865), 0x00 },
++	{ CCI_REG8(0x0866), 0x00 },
++	{ CCI_REG8(0x0867), 0x01 },
++	{ CCI_REG8(0x0868), 0x00 },
++	{ CCI_REG8(0x0869), 0x01 },
++	{ CCI_REG8(0x086a), 0x03 },
++	{ CCI_REG8(0x086b), 0x01 },
++	{ CCI_REG8(0x086c), 0x54 },
++	{ CCI_REG8(0x086d), 0x00 },
++	{ CCI_REG8(0x086e), 0x04 },
++	{ CCI_REG8(0x086f), 0x01 },
++	{ CCI_REG8(0x0870), 0xdd },
++	{ CCI_REG8(0x0871), 0x00 },
++	{ CCI_REG8(0x0872), 0x05 },
++	{ CCI_REG8(0x0873), 0x02 },
++	{ CCI_REG8(0x0874), 0xa9 },
++	{ CCI_REG8(0x0875), 0x00 },
++	{ CCI_REG8(0x0876), 0x06 },
++	{ CCI_REG8(0x0877), 0x03 },
++	{ CCI_REG8(0x0878), 0xbc },
++	{ CCI_REG8(0x0879), 0x00 },
++	{ CCI_REG8(0x087a), 0x07 },
++	{ CCI_REG8(0x087b), 0x05 },
++	{ CCI_REG8(0x087c), 0x46 },
++	{ CCI_REG8(0x087d), 0x04 },
++	{ CCI_REG8(0x087e), 0x97 },
++	{ CCI_REG8(0x087f), 0x07 },
++	{ CCI_REG8(0x0880), 0x8a },
++	{ CCI_REG8(0x0881), 0x08 },
++	{ CCI_REG8(0x0882), 0x07 },
++	{ CCI_REG8(0x05ae), 0x00 },
++	{ CCI_REG8(0x05ac), 0x01 },
++	{ CCI_REG8(0x05a5), 0x00 },
++	{ CCI_REG8(0x05a6), 0x00 },
++	{ CCI_REG8(0x05a3), 0x07 },
++	{ CCI_REG8(0x05a4), 0x0a },
++	{ CCI_REG8(0x0590), 0x00 },
++	{ CCI_REG8(0x0591), 0x60 },
++	{ CCI_REG8(0x05ab), 0x07 },
++	{ CCI_REG8(0x020a), 0x04 },
++	{ CCI_REG8(0x05a0), 0xc1 },
++	{ CCI_REG8(0x0d80), 0x30 },
++	{ CCI_REG8(0x0d81), 0x2e },
++	{ CCI_REG8(0x0d82), 0x28 },
++	{ CCI_REG8(0x0d83), 0x20 },
++	{ CCI_REG8(0x0d84), 0x1c },
++	{ CCI_REG8(0x0d85), 0x18 },
++	{ CCI_REG8(0x0d86), 0x60 },
++	{ CCI_REG8(0x0d87), 0xe0 },
++	{ CCI_REG8(0x0d88), 0x08 },
++	{ CCI_REG8(0x0d89), 0x06 },
++	{ CCI_REG8(0x0d8a), 0x20 },
++	{ CCI_REG8(0x0d8b), 0x30 },
++	{ CCI_REG8(0x0d8c), 0x0a },
++	{ CCI_REG8(0x0d8d), 0x10 },
++	{ CCI_REG8(0x0d8e), 0x16 },
++	{ CCI_REG8(0x0d8f), 0x60 },
++	{ CCI_REG8(0x0d90), 0x33 },
++	{ CCI_REG8(0x0d91), 0x33 },
++	{ CCI_REG8(0x0d92), 0x33 },
++	{ CCI_REG8(0x0d93), 0x43 },
++	{ CCI_REG8(0x0d94), 0x33 },
++	{ CCI_REG8(0x0d95), 0x33 },
++	{ CCI_REG8(0x0d96), 0x22 },
++	{ CCI_REG8(0x0d97), 0x22 },
++	{ CCI_REG8(0x0d98), 0x00 },
++	{ CCI_REG8(0x00cc), 0x03 },
++	{ CCI_REG8(0x00ce), 0x09 },
++	{ CCI_REG8(0x00c0), 0x18 },
++	{ CCI_REG8(0x00c1), 0x00 },
++	{ CCI_REG8(0x00c2), 0x35 },
++	{ CCI_REG8(0x00c3), 0x10 },
++	{ CCI_REG8(0x00c9), 0x18 },
++	{ CCI_REG8(0x00ca), 0x00 },
++	{ CCI_REG8(0x00cb), 0x08 },
++	{ CCI_REG8(0x00c4), 0x10 },
++	{ CCI_REG8(0x00f4), 0x08 },
++	{ CCI_REG8(0x0040), 0x22 },
++	{ CCI_REG8(0x0030), 0x0f },
++	{ CCI_REG8(0x0031), 0xf0 },
++	{ CCI_REG8(0x0032), 0x00 },
++	{ CCI_REG8(0x0033), 0x0f },
++	{ CCI_REG8(0x0041), 0x20 },
++	{ CCI_REG8(0x0043), 0x00 },
++	{ CCI_REG8(0x0044), 0x46 },
++	{ CCI_REG8(0x0096), 0x20 },
++	{ CCI_REG8(0x0098), 0x40 },
++	{ CCI_REG8(0x0097), 0x03 },
++	{ CCI_REG8(0x0070), 0x01 },
++	{ CCI_REG8(0x0071), 0x81 },
++	{ CCI_REG8(0x0072), 0x87 },
++	{ CCI_REG8(0x0089), 0x04 },
++	{ CCI_REG8(0x0080), 0xd0 },
++	{ CCI_REG8(0x0073), 0x01 },
++	{ CCI_REG8(0x0074), 0x00 },
++	{ CCI_REG8(0x0075), 0x10 },
++	{ CCI_REG8(0x00d3), 0x23 },
++	{ CCI_REG8(0x00ec), 0x00 },
++	{ CCI_REG8(0x00ed), 0x20 },
++	{ CCI_REG8(0x00ee), 0x00 },
++	{ CCI_REG8(0x00ef), 0x20 },
++	{ CCI_REG8(0x00f0), 0x0c },
++	{ CCI_REG8(0x00f1), 0x20 },
++	{ CCI_REG8(0x00f2), 0x08 },
++	{ CCI_REG8(0x00f3), 0x20 },
++	{ CCI_REG8(0x00dc), 0x00 },
++	{ CCI_REG8(0x00dd), 0x20 },
++	{ CCI_REG8(0x00de), 0x00 },
++	{ CCI_REG8(0x00df), 0x20 },
++	{ CCI_REG8(0x00e0), 0x0c },
++	{ CCI_REG8(0x00e1), 0x20 },
++	{ CCI_REG8(0x00e2), 0x08 },
++	{ CCI_REG8(0x00e3), 0x20 },
++	{ CCI_REG8(0x0145), 0x80 },
++	{ CCI_REG8(0x0147), 0xa0 },
++	{ CCI_REG8(0x0142), 0x00 },
++	{ CCI_REG8(0x0140), 0x80 },
++	{ CCI_REG8(0x0107), 0x00 },
++	{ CCI_REG8(0x0109), 0x0c },
++	{ CCI_REG8(0x0123), 0x23 },
++	{ CCI_REG8(0x0124), 0x01 },
++	{ CCI_REG8(0x0125), 0x02 },
++	{ CCI_REG8(0x00a0), 0x03 },
++	{ CCI_REG8(0x00d2), 0x00 },
++	{ CCI_REG8(0x009a), 0x01 },
++	{ CCI_REG8(0x009b), 0x00 },
++	{ CCI_REG8(0x0204), 0x00 },
++	{ CCI_REG8(0x0205), 0x20 },
++	{ CCI_REG8(0x0206), 0x00 },
++	{ CCI_REG8(0x05cf), 0x03 },
++	{ CCI_REG8(0x05d0), 0x83 },
++	{ CCI_REG8(0x05d3), 0x3f },
++	{ CCI_REG8(0x05d4), 0x3d },
++	{ CCI_REG8(0x05cc), 0x1a },
++	{ CCI_REG8(0x05d1), 0x1c },
++	{ CCI_REG8(0x0f33), 0x00 },
++	{ CCI_REG8(0x0f30), 0x00 },
++	{ CCI_REG8(0x0f31), 0x08 },
++	{ CCI_REG8(0x0f32), 0xa4 },
++	{ CCI_REG8(0x0f34), 0x3f },
++	{ CCI_REG8(0x0f4b), 0x00 },
++	{ CCI_REG8(0x0f4c), 0x3f },
++	{ CCI_REG8(0x0f37), 0x23 },
++	{ CCI_REG8(0x0f50), 0x23 },
++	{ CCI_REG8(0x0255), 0xe4 },
++	{ CCI_REG8(0x0d50), 0xd6 },
++	{ CCI_REG8(0x0d51), 0xd6 },
++	{ CCI_REG8(0x0d52), 0xd5 },
++	{ CCI_REG8(0x0d53), 0xcd },
++	{ CCI_REG8(0x0d54), 0xc3 },
++	{ CCI_REG8(0x0d55), 0xba },
++	{ CCI_REG8(0x0d56), 0xb4 },
++	{ CCI_REG8(0x0d57), 0xaa },
++	{ CCI_REG8(0x0d58), 0xa1 },
++	{ CCI_REG8(0x0d59), 0x97 },
++	{ CCI_REG8(0x0d5a), 0x8e },
++	{ CCI_REG8(0x0d5b), 0x87 },
++	{ CCI_REG8(0x0d5c), 0x80 },
++	{ CCI_REG8(0x0d5d), 0x7a },
++	{ CCI_REG8(0x0d5e), 0x74 },
++	{ CCI_REG8(0x0d5f), 0x70 },
++	{ CCI_REG8(0x0d60), 0x6b },
++	{ CCI_REG8(0x0d61), 0x67 },
++	{ CCI_REG8(0x0d62), 0x64 },
++	{ CCI_REG8(0x0d63), 0x60 },
++	{ CCI_REG8(0x0d64), 0x5d },
++	{ CCI_REG8(0x0d65), 0x5a },
++	{ CCI_REG8(0x0d66), 0x5a },
++	{ CCI_REG8(0x0d67), 0x5a },
++	{ CCI_REG8(0x0d68), 0x5a },
++	{ CCI_REG8(0x0d69), 0x5a },
++	{ CCI_REG8(0x0d6a), 0x5a },
++	{ CCI_REG8(0x0d6b), 0x5a },
++	{ CCI_REG8(0x0d6c), 0x5a },
++	{ CCI_REG8(0x0d6d), 0x5a },
++	{ CCI_REG8(0x0d6e), 0x5a },
++	{ CCI_REG8(0x0d6f), 0x5a },
++	{ CCI_REG8(0x0d70), 0x5a },
++	{ CCI_REG8(0x0d71), 0x07 },
++	{ CCI_REG8(0x0d73), 0x01 },
++	{ CCI_REG8(0x0d74), 0x00 },
++	{ CCI_REG8(0x0d75), 0x00 },
++	{ CCI_REG8(0x0d76), 0x40 },
++	{ CCI_REG8(0x0351), 0x00 },
++	{ CCI_REG8(0x0352), 0x08 },
++	{ CCI_REG8(0x0353), 0x00 },
++	{ CCI_REG8(0x0354), 0x08 },
++	{ CCI_REG8(0x034c), 0x10 },
++	{ CCI_REG8(0x034d), 0x70 },
++	{ CCI_REG8(0x034e), 0x0c },
++	{ CCI_REG8(0x034f), 0x30 },
++	{ CCI_REG8(0x0113), 0x02 },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG8(0x0119), 0x04 },
++	{ CCI_REG8(0x0128), 0x2b },
++	{ CCI_REG8(0x0182), 0x20 },
++	{ CCI_REG8(0x0181), 0x00 },
++	{ CCI_REG8(0x0184), 0x10 },
++	{ CCI_REG8(0x0902), 0x0a },
++	{ CCI_REG8(0x0903), 0x06 },
++	{ CCI_REG8(0x0914), 0x01 },
++	{ CCI_REG8(0x0934), 0x01 },
++	{ CCI_REG8(0x0954), 0x01 },
++	{ CCI_REG8(0x0974), 0x01 },
++	{ CCI_REG8(0x0994), 0x01 },
++	{ CCI_REG8(0x096b), 0x9f },
++	{ CCI_REG8(0x0190), 0x00 },
++	{ CCI_REG8(0x01a5), 0x0a },
++	{ CCI_REG8(0x01a4), 0x02 },
++	{ CCI_REG8(0x01a2), 0x0b },
++	{ CCI_REG8(0x01a3), 0x30 },
++	{ CCI_REG8(0x01a6), 0x0d },
++	{ CCI_REG8(0x01a1), 0x0e },
++	{ CCI_REG8(0x01a9), 0x0b },
++	{ CCI_REG8(0x01aa), 0x12 },
++	{ CCI_REG8(0x01ab), 0x0c },
++	{ CCI_REG8(0x01a7), 0x17 },
++	{ CCI_REG8(0x00a4), 0x80 },
++	{ CCI_REG8(0x0a90), 0x00 },
++	{ CCI_REG8(0x0a70), 0x00 },
++	{ CCI_REG8(0x0a67), 0x00 },
++};
++
++static const struct cci_reg_sequence gc13a2_lapis_mode_4208x3120_regs[] = {
++	{ CCI_REG8(0x031c), 0x20 },
++	{ CCI_REG8(0x0fbd), 0x04 },
++	{ CCI_REG8(0x0900), 0x10 },
++	{ CCI_REG8(0x0136), 0x02 },
++	{ CCI_REG8(0x013c), 0x00 },
++	{ CCI_REG8(0x013d), 0x7c },
++	{ CCI_REG8(0x013e), 0x10 },
++	{ CCI_REG8(0x0135), 0x02 },
++	{ CCI_REG8(0x0137), 0x77 },
++	{ CCI_REG8(0x0f61), 0x02 },
++	{ CCI_REG8(0x0f63), 0x00 },
++	{ CCI_REG8(0x0f64), 0xac },
++	{ CCI_REG8(0x0f66), 0x77 },
++	{ CCI_REG8(0x0f65), 0x50 },
++	{ CCI_REG8(0x0fbe), 0xf7 },
++	{ CCI_REG8(0x0314), 0x01 },
++	{ CCI_REG8(0x0315), 0xd8 },
++	{ CCI_REG8(0x031a), 0x06 },
++	{ CCI_REG8(0x013f), 0x00 },
++	{ CCI_REG8(0x0901), 0x1f },
++	{ CCI_REG8(0x0134), 0x54 },
++	{ CCI_REG8(0x0f62), 0x1b },
++	{ CCI_REG8(0x031c), 0xe0 },
++	{ CCI_REG8(0x0f88), 0x33 },
++	{ CCI_REG8(0x0f87), 0x8c },
++	{ CCI_REG8(0x0f8c), 0x2f },
++	{ CCI_REG8(0x0f8e), 0x04 },
++	{ CCI_REG8(0x0fbd), 0x04 },
++	{ CCI_REG8(0x0218), 0x00 },
++	{ CCI_REG8(0x0580), 0x00 },
++	{ CCI_REG8(0x008b), 0x08 },
++	{ CCI_REG8(0x008c), 0x00 },
++	{ CCI_REG8(0x008e), 0x30 },
++	{ CCI_REG8(0x008f), 0x00 },
++	{ CCI_REG8(0x0087), 0x50 },
++	{ CCI_REG8(0x0af4), 0x68 },
++	{ CCI_REG8(0x0510), 0x01 },
++	{ CCI_REG8(0x0f0a), 0x00 },
++	{ CCI_REG8(0x0f0b), 0x04 },
++	{ CCI_REG8(0x0f0c), 0x04 },
++	{ CCI_REG8(0x0f0d), 0x24 },
++	{ CCI_REG8(0x0faa), 0x00 },
++	{ CCI_REG8(0x0fab), 0x04 },
++	{ CCI_REG8(0x0fac), 0x04 },
++	{ CCI_REG8(0x0fad), 0x24 },
++	{ CCI_REG8(0x0346), 0x00 },
++	{ CCI_REG8(0x0347), 0x30 },
++	{ CCI_REG8(0x0348), 0x10 },
++	{ CCI_REG8(0x0349), 0x80 },
++	{ CCI_REG8(0x034a), 0x0c },
++	{ CCI_REG8(0x034b), 0x40 },
++	{ CCI_REG8(0x0f25), 0x14 },
++	{ CCI_REG8(0x0f45), 0x14 },
++	{ CCI_REG8(0x0202), 0x0b },
++	{ CCI_REG8(0x0203), 0x64 },
++	{ CCI_REG8(0x0342), 0x08 },
++	{ CCI_REG8(0x0343), 0x40 },
++	{ CCI_REG8(0x0340), 0x0c },
++	{ CCI_REG8(0x0341), 0xb0 },
++	{ CCI_REG8(0x0226), 0x0c },
++	{ CCI_REG8(0x0227), 0x60 },
++	{ CCI_REG8(0x0225), 0x04 },
++	{ CCI_REG8(0x0254), 0x40 },
++	{ CCI_REG8(0x0219), 0x44 },
++	{ CCI_REG8(0x021a), 0x17 },
++	{ CCI_REG8(0x021d), 0x02 },
++	{ CCI_REG8(0x0220), 0x04 },
++	{ CCI_REG8(0x0221), 0x02 },
++	{ CCI_REG8(0x00aa), 0x00 },
++	{ CCI_REG8(0x00ab), 0x00 },
++	{ CCI_REG8(0x00d3), 0x23 },
++	{ CCI_REG8(0x00ec), 0x00 },
++	{ CCI_REG8(0x00ed), 0x20 },
++	{ CCI_REG8(0x00ee), 0x00 },
++	{ CCI_REG8(0x00ef), 0x20 },
++	{ CCI_REG8(0x00f0), 0x0c },
++	{ CCI_REG8(0x00f1), 0x20 },
++	{ CCI_REG8(0x00f2), 0x08 },
++	{ CCI_REG8(0x00f3), 0x20 },
++	{ CCI_REG8(0x00dc), 0x00 },
++	{ CCI_REG8(0x00dd), 0x20 },
++	{ CCI_REG8(0x00de), 0x00 },
++	{ CCI_REG8(0x00df), 0x20 },
++	{ CCI_REG8(0x00e0), 0x0c },
++	{ CCI_REG8(0x00e1), 0x20 },
++	{ CCI_REG8(0x00e2), 0x08 },
++	{ CCI_REG8(0x00e3), 0x20 },
++	{ CCI_REG8(0x0145), 0x80 },
++	{ CCI_REG8(0x0147), 0xa0 },
++	{ CCI_REG8(0x0142), 0x00 },
++	{ CCI_REG8(0x0140), 0x80 },
++	{ CCI_REG8(0x0107), 0x00 },
++	{ CCI_REG8(0x0109), 0x0c },
++	{ CCI_REG8(0x0123), 0x23 },
++	{ CCI_REG8(0x0124), 0x01 },
++	{ CCI_REG8(0x0125), 0x02 },
++	{ CCI_REG8(0x00a0), 0x03 },
++	{ CCI_REG8(0x00d2), 0x01 },
++	{ CCI_REG8(0x009a), 0x01 },
++	{ CCI_REG8(0x009b), 0x00 },
++	{ CCI_REG8(0x0204), 0x00 },
++	{ CCI_REG8(0x0205), 0x20 },
++	{ CCI_REG8(0x0206), 0x00 },
++	{ CCI_REG8(0x0351), 0x00 },
++	{ CCI_REG8(0x0352), 0x08 },
++	{ CCI_REG8(0x0353), 0x00 },
++	{ CCI_REG8(0x0354), 0x08 },
++	{ CCI_REG8(0x034c), 0x10 },
++	{ CCI_REG8(0x034d), 0x70 },
++	{ CCI_REG8(0x034e), 0x0c },
++	{ CCI_REG8(0x034f), 0x30 },
++	{ CCI_REG8(0x0113), 0x02 },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG8(0x0119), 0x04 },
++	{ CCI_REG8(0x0128), 0x2b },
++	{ CCI_REG8(0x0182), 0x20 },
++	{ CCI_REG8(0x0181), 0x00 },
++	{ CCI_REG8(0x0184), 0x10 },
++	{ CCI_REG8(0x0902), 0x0a },
++	{ CCI_REG8(0x0903), 0x06 },
++	{ CCI_REG8(0x0914), 0x01 },
++	{ CCI_REG8(0x0934), 0x01 },
++	{ CCI_REG8(0x0954), 0x01 },
++	{ CCI_REG8(0x0974), 0x01 },
++	{ CCI_REG8(0x0994), 0x01 },
++	{ CCI_REG8(0x096b), 0x9f },
++	{ CCI_REG8(0x0190), 0x00 },
++	{ CCI_REG8(0x01a5), 0x0a },
++	{ CCI_REG8(0x01a4), 0x02 },
++	{ CCI_REG8(0x01a2), 0x0b },
++	{ CCI_REG8(0x01a3), 0x30 },
++	{ CCI_REG8(0x01a6), 0x0d },
++	{ CCI_REG8(0x01a1), 0x0e },
++	{ CCI_REG8(0x01a9), 0x0b },
++	{ CCI_REG8(0x01aa), 0x12 },
++	{ CCI_REG8(0x01ab), 0x0c },
++	{ CCI_REG8(0x01a7), 0x17 },
++	{ CCI_REG8(0x0a70), 0x80 },
++	{ CCI_REG8(0x0a67), 0x80 },
++	{ CCI_REG8(0x0a90), 0x41 },
++	{ CCI_REG8(0x0a94), 0x80 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x0af6), 0x20 },
++	{ CCI_REG8(0x0b00), 0x04 },
++	{ CCI_REG8(0x00a4), 0x80 },
++	{ CCI_REG8(0x0a90), 0x00 },
++	{ CCI_REG8(0x0a70), 0x00 },
++	{ CCI_REG8(0x0a67), 0x00 },
++	{ CCI_REG8(0x031c), 0x80 },
++	{ CCI_REG8(0x03fe), 0x30 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x9f },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x80 },
++	{ CCI_REG8(0x03fe), 0x30 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x9f },
++	{ CCI_REG8(0x0083), 0x00 },
++};
++
++static const struct cci_reg_sequence gc13a2_lapis_mode_4208x2368_regs[] = {
++	{ CCI_REG8(0x031c), 0x20 },
++	{ CCI_REG8(0x0fbd), 0x04 },
++	{ CCI_REG8(0x0900), 0x10 },
++	{ CCI_REG8(0x0136), 0x02 },
++	{ CCI_REG8(0x013c), 0x00 },
++	{ CCI_REG8(0x013d), 0x7c },
++	{ CCI_REG8(0x013e), 0x10 },
++	{ CCI_REG8(0x0135), 0x02 },
++	{ CCI_REG8(0x0137), 0x77 },
++	{ CCI_REG8(0x0f61), 0x02 },
++	{ CCI_REG8(0x0f63), 0x00 },
++	{ CCI_REG8(0x0f64), 0xac },
++	{ CCI_REG8(0x0f66), 0x77 },
++	{ CCI_REG8(0x0f65), 0x50 },
++	{ CCI_REG8(0x0fbe), 0xf7 },
++	{ CCI_REG8(0x0314), 0x01 },
++	{ CCI_REG8(0x0315), 0xd8 },
++	{ CCI_REG8(0x031a), 0x06 },
++	{ CCI_REG8(0x013f), 0x00 },
++	{ CCI_REG8(0x0901), 0x1f },
++	{ CCI_REG8(0x0134), 0x54 },
++	{ CCI_REG8(0x0f62), 0x1b },
++	{ CCI_REG8(0x031c), 0xe0 },
++	{ CCI_REG8(0x0f88), 0x33 },
++	{ CCI_REG8(0x0f87), 0x8c },
++	{ CCI_REG8(0x0f8c), 0x2f },
++	{ CCI_REG8(0x0f8e), 0x04 },
++	{ CCI_REG8(0x0fbd), 0x04 },
++	{ CCI_REG8(0x0218), 0x00 },
++	{ CCI_REG8(0x0580), 0x00 },
++	{ CCI_REG8(0x008b), 0x08 },
++	{ CCI_REG8(0x008c), 0x00 },
++	{ CCI_REG8(0x008e), 0x30 },
++	{ CCI_REG8(0x008f), 0x00 },
++	{ CCI_REG8(0x0087), 0x50 },
++	{ CCI_REG8(0x0af4), 0x68 },
++	{ CCI_REG8(0x0510), 0x01 },
++	{ CCI_REG8(0x0f0a), 0x00 },
++	{ CCI_REG8(0x0f0b), 0x04 },
++	{ CCI_REG8(0x0f0c), 0x04 },
++	{ CCI_REG8(0x0f0d), 0x24 },
++	{ CCI_REG8(0x0faa), 0x00 },
++	{ CCI_REG8(0x0fab), 0x04 },
++	{ CCI_REG8(0x0fac), 0x04 },
++	{ CCI_REG8(0x0fad), 0x24 },
++	{ CCI_REG8(0x0346), 0x00 },
++	{ CCI_REG8(0x0347), 0x30 },
++	{ CCI_REG8(0x0348), 0x10 },
++	{ CCI_REG8(0x0349), 0x80 },
++	{ CCI_REG8(0x034a), 0x0c },
++	{ CCI_REG8(0x034b), 0x40 },
++	{ CCI_REG8(0x0f25), 0x14 },
++	{ CCI_REG8(0x0f45), 0x14 },
++	{ CCI_REG8(0x0202), 0x0b },
++	{ CCI_REG8(0x0203), 0x64 },
++	{ CCI_REG8(0x0342), 0x08 },
++	{ CCI_REG8(0x0343), 0x40 },
++	{ CCI_REG8(0x0340), 0x0c },
++	{ CCI_REG8(0x0341), 0xb0 },
++	{ CCI_REG8(0x0226), 0x0c },
++	{ CCI_REG8(0x0227), 0x60 },
++	{ CCI_REG8(0x0225), 0x04 },
++	{ CCI_REG8(0x0254), 0x40 },
++	{ CCI_REG8(0x0219), 0x44 },
++	{ CCI_REG8(0x021a), 0x17 },
++	{ CCI_REG8(0x021d), 0x02 },
++	{ CCI_REG8(0x0220), 0x04 },
++	{ CCI_REG8(0x0221), 0x02 },
++	{ CCI_REG8(0x00aa), 0x00 },
++	{ CCI_REG8(0x00ab), 0x00 },
++	{ CCI_REG8(0x00d3), 0x23 },
++	{ CCI_REG8(0x00ec), 0x00 },
++	{ CCI_REG8(0x00ed), 0x20 },
++	{ CCI_REG8(0x00ee), 0x00 },
++	{ CCI_REG8(0x00ef), 0x20 },
++	{ CCI_REG8(0x00f0), 0x0c },
++	{ CCI_REG8(0x00f1), 0x20 },
++	{ CCI_REG8(0x00f2), 0x08 },
++	{ CCI_REG8(0x00f3), 0x20 },
++	{ CCI_REG8(0x00dc), 0x01 },
++	{ CCI_REG8(0x00dd), 0xa0 },
++	{ CCI_REG8(0x00de), 0x00 },
++	{ CCI_REG8(0x00df), 0x20 },
++	{ CCI_REG8(0x00e0), 0x0a },
++	{ CCI_REG8(0x00e1), 0xa0 },
++	{ CCI_REG8(0x00e2), 0x08 },
++	{ CCI_REG8(0x00e3), 0x20 },
++	{ CCI_REG8(0x0145), 0x80 },
++	{ CCI_REG8(0x0147), 0xa0 },
++	{ CCI_REG8(0x0142), 0x00 },
++	{ CCI_REG8(0x0140), 0x80 },
++	{ CCI_REG8(0x0107), 0x00 },
++	{ CCI_REG8(0x0109), 0x0c },
++	{ CCI_REG8(0x0123), 0x23 },
++	{ CCI_REG8(0x0124), 0x01 },
++	{ CCI_REG8(0x0125), 0x02 },
++	{ CCI_REG8(0x00a0), 0x03 },
++	{ CCI_REG8(0x00d2), 0x01 },
++	{ CCI_REG8(0x009a), 0x01 },
++	{ CCI_REG8(0x009b), 0x00 },
++	{ CCI_REG8(0x0204), 0x00 },
++	{ CCI_REG8(0x0205), 0x20 },
++	{ CCI_REG8(0x0206), 0x00 },
++	{ CCI_REG8(0x0351), 0x01 },
++	{ CCI_REG8(0x0352), 0x80 },
++	{ CCI_REG8(0x0353), 0x00 },
++	{ CCI_REG8(0x0354), 0x08 },
++	{ CCI_REG8(0x034c), 0x10 },
++	{ CCI_REG8(0x034d), 0x70 },
++	{ CCI_REG8(0x034e), 0x09 },
++	{ CCI_REG8(0x034f), 0x40 },
++	{ CCI_REG8(0x0113), 0x02 },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG8(0x0119), 0x04 },
++	{ CCI_REG8(0x0128), 0x2b },
++	{ CCI_REG8(0x0182), 0x20 },
++	{ CCI_REG8(0x0181), 0x00 },
++	{ CCI_REG8(0x0184), 0x10 },
++	{ CCI_REG8(0x0902), 0x0a },
++	{ CCI_REG8(0x0903), 0x06 },
++	{ CCI_REG8(0x0914), 0x01 },
++	{ CCI_REG8(0x0934), 0x01 },
++	{ CCI_REG8(0x0954), 0x01 },
++	{ CCI_REG8(0x0974), 0x01 },
++	{ CCI_REG8(0x0994), 0x01 },
++	{ CCI_REG8(0x096b), 0x9f },
++	{ CCI_REG8(0x0190), 0x00 },
++	{ CCI_REG8(0x01a5), 0x0a },
++	{ CCI_REG8(0x01a4), 0x02 },
++	{ CCI_REG8(0x01a2), 0x0b },
++	{ CCI_REG8(0x01a3), 0x30 },
++	{ CCI_REG8(0x01a6), 0x0d },
++	{ CCI_REG8(0x01a1), 0x0e },
++	{ CCI_REG8(0x01a9), 0x0b },
++	{ CCI_REG8(0x01aa), 0x12 },
++	{ CCI_REG8(0x01ab), 0x0c },
++	{ CCI_REG8(0x01a7), 0x17 },
++	{ CCI_REG8(0x0a70), 0x80 },
++	{ CCI_REG8(0x0a67), 0x80 },
++	{ CCI_REG8(0x0a90), 0x41 },
++	{ CCI_REG8(0x0a94), 0x80 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x0af6), 0x20 },
++	{ CCI_REG8(0x0b00), 0x04 },
++	{ CCI_REG8(0x00a4), 0x80 },
++	{ CCI_REG8(0x0a90), 0x00 },
++	{ CCI_REG8(0x0a70), 0x00 },
++	{ CCI_REG8(0x0a67), 0x00 },
++	{ CCI_REG8(0x031c), 0x80 },
++	{ CCI_REG8(0x03fe), 0x30 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x9f },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x80 },
++	{ CCI_REG8(0x03fe), 0x30 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x9f },
++	{ CCI_REG8(0x0083), 0x00 },
++};
++
++static const struct cci_reg_sequence gc13a2_lapis_mode_2104x1560_regs[] = {
++	{ CCI_REG8(0x031c), 0x20 },
++	{ CCI_REG8(0x0fbd), 0x04 },
++	{ CCI_REG8(0x0900), 0x10 },
++	{ CCI_REG8(0x0136), 0x02 },
++	{ CCI_REG8(0x013c), 0x00 },
++	{ CCI_REG8(0x013d), 0x7c },
++	{ CCI_REG8(0x013e), 0x10 },
++	{ CCI_REG8(0x0135), 0x06 },
++	{ CCI_REG8(0x0137), 0x77 },
++	{ CCI_REG8(0x0f61), 0x02 },
++	{ CCI_REG8(0x0f63), 0x00 },
++	{ CCI_REG8(0x0f64), 0xac },
++	{ CCI_REG8(0x0f66), 0x77 },
++	{ CCI_REG8(0x0f65), 0x50 },
++	{ CCI_REG8(0x0fbe), 0xf7 },
++	{ CCI_REG8(0x0314), 0x01 },
++	{ CCI_REG8(0x0315), 0xd8 },
++	{ CCI_REG8(0x031a), 0x06 },
++	{ CCI_REG8(0x013f), 0x00 },
++	{ CCI_REG8(0x0901), 0x1f },
++	{ CCI_REG8(0x0134), 0x54 },
++	{ CCI_REG8(0x0f62), 0x1b },
++	{ CCI_REG8(0x031c), 0xe0 },
++	{ CCI_REG8(0x0f88), 0x33 },
++	{ CCI_REG8(0x0f87), 0x8c },
++	{ CCI_REG8(0x0f8c), 0x2f },
++	{ CCI_REG8(0x0f8e), 0x04 },
++	{ CCI_REG8(0x0fbd), 0x24 },
++	{ CCI_REG8(0x0218), 0x01 },
++	{ CCI_REG8(0x0580), 0x01 },
++	{ CCI_REG8(0x008b), 0x09 },
++	{ CCI_REG8(0x008c), 0x01 },
++	{ CCI_REG8(0x008e), 0x30 },
++	{ CCI_REG8(0x008f), 0x00 },
++	{ CCI_REG8(0x0087), 0x50 },
++	{ CCI_REG8(0x0af4), 0x68 },
++	{ CCI_REG8(0x0510), 0x01 },
++	{ CCI_REG8(0x0f0a), 0x00 },
++	{ CCI_REG8(0x0f0b), 0x04 },
++	{ CCI_REG8(0x0f0c), 0x04 },
++	{ CCI_REG8(0x0f0d), 0x24 },
++	{ CCI_REG8(0x0faa), 0x00 },
++	{ CCI_REG8(0x0fab), 0x04 },
++	{ CCI_REG8(0x0fac), 0x04 },
++	{ CCI_REG8(0x0fad), 0x24 },
++	{ CCI_REG8(0x0346), 0x00 },
++	{ CCI_REG8(0x0347), 0x30 },
++	{ CCI_REG8(0x0348), 0x10 },
++	{ CCI_REG8(0x0349), 0x80 },
++	{ CCI_REG8(0x034a), 0x0c },
++	{ CCI_REG8(0x034b), 0x40 },
++	{ CCI_REG8(0x0f25), 0x14 },
++	{ CCI_REG8(0x0f45), 0x14 },
++	{ CCI_REG8(0x0202), 0x05 },
++	{ CCI_REG8(0x0203), 0x64 },
++	{ CCI_REG8(0x0342), 0x08 },
++	{ CCI_REG8(0x0343), 0x40 },
++	{ CCI_REG8(0x0340), 0x0c },
++	{ CCI_REG8(0x0341), 0xa8 },
++	{ CCI_REG8(0x0226), 0x0c },
++	{ CCI_REG8(0x0227), 0x58 },
++	{ CCI_REG8(0x0225), 0x04 },
++	{ CCI_REG8(0x0254), 0x40 },
++	{ CCI_REG8(0x0219), 0x44 },
++	{ CCI_REG8(0x021a), 0x03 },
++	{ CCI_REG8(0x021d), 0x01 },
++	{ CCI_REG8(0x0220), 0x02 },
++	{ CCI_REG8(0x0221), 0x01 },
++	{ CCI_REG8(0x00aa), 0x00 },
++	{ CCI_REG8(0x00ab), 0x00 },
++	{ CCI_REG8(0x00d3), 0x23 },
++	{ CCI_REG8(0x00ec), 0x00 },
++	{ CCI_REG8(0x00ed), 0x20 },
++	{ CCI_REG8(0x00ee), 0x00 },
++	{ CCI_REG8(0x00ef), 0x20 },
++	{ CCI_REG8(0x00f0), 0x0c },
++	{ CCI_REG8(0x00f1), 0x20 },
++	{ CCI_REG8(0x00f2), 0x08 },
++	{ CCI_REG8(0x00f3), 0x20 },
++	{ CCI_REG8(0x00dc), 0x00 },
++	{ CCI_REG8(0x00dd), 0x20 },
++	{ CCI_REG8(0x00de), 0x00 },
++	{ CCI_REG8(0x00df), 0x20 },
++	{ CCI_REG8(0x00e0), 0x0c },
++	{ CCI_REG8(0x00e1), 0x20 },
++	{ CCI_REG8(0x00e2), 0x08 },
++	{ CCI_REG8(0x00e3), 0x20 },
++	{ CCI_REG8(0x0145), 0x80 },
++	{ CCI_REG8(0x0147), 0xa0 },
++	{ CCI_REG8(0x0142), 0x00 },
++	{ CCI_REG8(0x0140), 0x80 },
++	{ CCI_REG8(0x0107), 0x00 },
++	{ CCI_REG8(0x0109), 0x0c },
++	{ CCI_REG8(0x0123), 0x00 },
++	{ CCI_REG8(0x0124), 0x01 },
++	{ CCI_REG8(0x0125), 0x02 },
++	{ CCI_REG8(0x00a0), 0x03 },
++	{ CCI_REG8(0x00d2), 0x01 },
++	{ CCI_REG8(0x009a), 0x01 },
++	{ CCI_REG8(0x009b), 0x00 },
++	{ CCI_REG8(0x0204), 0x00 },
++	{ CCI_REG8(0x0205), 0x20 },
++	{ CCI_REG8(0x0206), 0x00 },
++	{ CCI_REG8(0x0351), 0x00 },
++	{ CCI_REG8(0x0352), 0x04 },
++	{ CCI_REG8(0x0353), 0x00 },
++	{ CCI_REG8(0x0354), 0x04 },
++	{ CCI_REG8(0x034c), 0x08 },
++	{ CCI_REG8(0x034d), 0x38 },
++	{ CCI_REG8(0x034e), 0x06 },
++	{ CCI_REG8(0x034f), 0x18 },
++	{ CCI_REG8(0x0113), 0x02 },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG8(0x0119), 0x08 },
++	{ CCI_REG8(0x0128), 0x2b },
++	{ CCI_REG8(0x0182), 0x20 },
++	{ CCI_REG8(0x0181), 0x00 },
++	{ CCI_REG8(0x0184), 0x10 },
++	{ CCI_REG8(0x0902), 0x0a },
++	{ CCI_REG8(0x0903), 0x06 },
++	{ CCI_REG8(0x0914), 0x01 },
++	{ CCI_REG8(0x0934), 0x01 },
++	{ CCI_REG8(0x0954), 0x01 },
++	{ CCI_REG8(0x0974), 0x01 },
++	{ CCI_REG8(0x0994), 0x01 },
++	{ CCI_REG8(0x096b), 0x9f },
++	{ CCI_REG8(0x0190), 0x00 },
++	{ CCI_REG8(0x01a5), 0x0f },
++	{ CCI_REG8(0x01a4), 0x02 },
++	{ CCI_REG8(0x01a2), 0x05 },
++	{ CCI_REG8(0x01a3), 0x13 },
++	{ CCI_REG8(0x01a6), 0x06 },
++	{ CCI_REG8(0x01a1), 0x06 },
++	{ CCI_REG8(0x01a9), 0x05 },
++	{ CCI_REG8(0x01aa), 0x08 },
++	{ CCI_REG8(0x01ab), 0x06 },
++	{ CCI_REG8(0x01a7), 0x10 },
++	{ CCI_REG8(0x0a70), 0x80 },
++	{ CCI_REG8(0x0a67), 0x80 },
++	{ CCI_REG8(0x0a90), 0x41 },
++	{ CCI_REG8(0x0a94), 0x80 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x0af6), 0x20 },
++	{ CCI_REG8(0x0b00), 0x24 },
++	{ CCI_REG8(0x00a4), 0x80 },
++	{ CCI_REG8(0x0a90), 0x00 },
++	{ CCI_REG8(0x0a70), 0x00 },
++	{ CCI_REG8(0x0a67), 0x00 },
++	{ CCI_REG8(0x031c), 0x80 },
++	{ CCI_REG8(0x03fe), 0x30 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x9f },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x80 },
++	{ CCI_REG8(0x03fe), 0x30 },
++	{ CCI_REG8(0x03fe), 0x00 },
++	{ CCI_REG8(0x031c), 0x9f },
++	{ CCI_REG8(0x0083), 0x00 },
++};
+diff --git a/drivers/media/i2c/gc13a2.c b/drivers/media/i2c/gc13a2.c
+new file mode 100644
+index 000000000..f8340c32f
+--- /dev/null
++++ b/drivers/media/i2c/gc13a2.c
+@@ -0,0 +1,910 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * V4L2 subdev driver for the GalaxyCore GC13A2 image sensor
++ * on Lenovo Yoga Pad Pro 12.7 (TB520FU / SM8650 Lapis).
++ */
++#include <linux/array_size.h>
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/container_of.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/gpio/consumer.h>
++#include <linux/math64.h>
++#include <linux/minmax.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/property.h>
++#include <linux/regulator/consumer.h>
++#include <linux/types.h>
++#include <linux/units.h>
++
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#define GC13A2_REG_TEST_PATTERN		CCI_REG8(0x00ce)
++#define GC13A2_REG_TEST_PATTERN_VAL	CCI_REG8(0x00cf)
++#define GC13A2_TEST_PATTERN_OFF		0x09
++#define GC13A2_TEST_PATTERN_BLACK	0x10
++
++#define GC13A2_STREAMING_REG		CCI_REG8(0x0100)
++#define GC13A2_STREAM_ON		0x01
++#define GC13A2_STREAM_OFF		0x80
++
++#define GC13A2_FLIP_REG			CCI_REG8(0x0101)
++#define GC13A2_FLIP_H_MASK		BIT(0)
++#define GC13A2_FLIP_V_MASK		BIT(1)
++
++#define GC13A2_EXP_REG			CCI_REG16(0x0202)
++#define GC13A2_EXP_MARGIN		16
++#define GC13A2_EXP_MIN			4
++#define GC13A2_EXP_STEP			1
++#define GC13A2_EXP_DEFAULT		0x0b64
++
++/*
++ * GC13A2 encodes 10-bit fixed-point analogue gain (1.0x = 1024, 8.0x = 8192)
++ * across 24-bit registers 0x0204..0x0206 as ((gain << 3) & 0xfffff8), so
++ * 1.0x = 0x002000 and 8.0x = 0x010000.
++ */
++#define GC13A2_AGAIN_REG		CCI_REG24(0x0204)
++#define GC13A2_AGAIN_MIN		1024
++#define GC13A2_AGAIN_MAX		(1024 * 8)
++#define GC13A2_AGAIN_STEP		1
++
++#define GC13A2_FRAME_LENGTH_REG		CCI_REG16(0x0340)
++#define GC13A2_VTS_MAX			0xffee
++
++#define GC13A2_REG_CHIP_ID		CCI_REG16(0x03f0)
++#define GC13A2_CHIP_ID			0x13a2
++#define GC13A2_CHIP_ID_LCE		0x13ac
++#define GC13A2_CHIP_ID_TXD		0x13ad
++
++#define GC13A2_NATIVE_WIDTH		4208
++#define GC13A2_NATIVE_HEIGHT		3120
++
++#define GC13A2_DEFAULT_CLK_FREQ		19200000
++#define GC13A2_MBUS_CODE		MEDIA_BUS_FMT_SGRBG10_1X10
++#define GC13A2_DATA_LANES		4
++#define GC13A2_RGB_DEPTH		10
++
++static const char *const gc13a2_test_pattern_menu[] = {
++	"Disabled",
++	"Solid Black",
++};
++
++static const s64 gc13a2_link_freq_menu_items[] = {
++	595200000ULL,
++	297600000ULL,
++};
++
++static const char *const gc13a2_supply_name[] = {
++	"dovdd",
++	"dvdd",
++	"avdd",
++};
++
++struct gc13a2_reg_list {
++	u32 num_of_regs;
++	const struct cci_reg_sequence *regs;
++};
++
++#include "gc13a2-lapis-regs.h"
++
++struct gc13a2_mode {
++	u32 width;
++	u32 height;
++	u32 crop_top;
++	const struct gc13a2_reg_list reg_list;
++	u32 hts;
++	u32 vts_def;
++	u32 vts_min;
++	u32 link_freq_idx;
++};
++
++static const struct gc13a2_mode gc13a2_modes[] = {
++	{
++		.width = 4208,
++		.height = 3120,
++		.crop_top = 0,
++		.reg_list = {
++			.num_of_regs = ARRAY_SIZE(gc13a2_lapis_mode_4208x3120_regs),
++			.regs = gc13a2_lapis_mode_4208x3120_regs,
++		},
++		.hts = 4224,
++		.vts_def = 3248,
++		.vts_min = 3248,
++		.link_freq_idx = 0,
++	},
++	{
++		.width = 4208,
++		.height = 2368,
++		.crop_top = 376,
++		.reg_list = {
++			.num_of_regs = ARRAY_SIZE(gc13a2_lapis_mode_4208x2368_regs),
++			.regs = gc13a2_lapis_mode_4208x2368_regs,
++		},
++		.hts = 4224,
++		.vts_def = 3248,
++		.vts_min = 3248,
++		.link_freq_idx = 0,
++	},
++	{
++		.width = 2104,
++		.height = 1560,
++		.crop_top = 0,
++		.reg_list = {
++			.num_of_regs = ARRAY_SIZE(gc13a2_lapis_mode_2104x1560_regs),
++			.regs = gc13a2_lapis_mode_2104x1560_regs,
++		},
++		.hts = 4224,
++		.vts_def = 3240,
++		.vts_min = 3240,
++		.link_freq_idx = 1,
++	},
++};
++
++struct gc13a2 {
++	struct device *dev;
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++
++	struct clk *xclk;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(gc13a2_supply_name)];
++	struct gpio_desc *reset_gpio;
++
++	struct v4l2_ctrl_handler ctrls;
++	struct v4l2_ctrl *pixel_rate;
++	struct v4l2_ctrl *link_freq;
++	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *vblank;
++	struct v4l2_ctrl *hblank;
++	struct v4l2_ctrl *hflip;
++	struct v4l2_ctrl *vflip;
++
++	struct regmap *regmap;
++	unsigned long link_freq_bitmap;
++	const struct gc13a2_mode *cur_mode;
++};
++
++static inline struct gc13a2 *to_gc13a2(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct gc13a2, sd);
++}
++
++static u64 gc13a2_to_pixel_rate(u32 f_index)
++{
++	u64 pixel_rate =
++		gc13a2_link_freq_menu_items[f_index] * 2 * GC13A2_DATA_LANES;
++
++	return div_u64(pixel_rate, GC13A2_RGB_DEPTH);
++}
++
++static int gc13a2_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct gc13a2 *gc13a2 = to_gc13a2(sd);
++	int ret, i;
++
++	gpiod_set_value_cansleep(gc13a2->reset_gpio, 1);
++
++	for (i = 0; i < ARRAY_SIZE(gc13a2_supply_name); i++) {
++		ret = regulator_enable(gc13a2->supplies[i].consumer);
++		if (ret < 0) {
++			dev_err(gc13a2->dev, "failed to enable %s: %d\n",
++				gc13a2_supply_name[i], ret);
++			goto disable_supplies;
++		}
++		fsleep(1000);
++	}
++
++	gpiod_set_value_cansleep(gc13a2->reset_gpio, 0);
++	fsleep(2000);
++
++	ret = clk_prepare_enable(gc13a2->xclk);
++	if (ret < 0) {
++		dev_err(gc13a2->dev, "clk prepare enable failed: %d\n", ret);
++		gpiod_set_value_cansleep(gc13a2->reset_gpio, 1);
++		goto disable_supplies;
++	}
++
++	fsleep(6000);
++
++	return 0;
++
++disable_supplies:
++	while (--i >= 0)
++		regulator_disable(gc13a2->supplies[i].consumer);
++
++	return ret;
++}
++
++static int gc13a2_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct gc13a2 *gc13a2 = to_gc13a2(sd);
++	int i;
++
++	clk_disable_unprepare(gc13a2->xclk);
++	fsleep(2000);
++	gpiod_set_value_cansleep(gc13a2->reset_gpio, 1);
++	fsleep(1000);
++
++	for (i = ARRAY_SIZE(gc13a2_supply_name) - 1; i >= 0; i--)
++		regulator_disable(gc13a2->supplies[i].consumer);
++
++	return 0;
++}
++
++static int gc13a2_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *sd_state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index > 0)
++		return -EINVAL;
++
++	code->code = GC13A2_MBUS_CODE;
++
++	return 0;
++}
++
++static int gc13a2_enum_frame_size(struct v4l2_subdev *subdev,
++				  struct v4l2_subdev_state *sd_state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	struct gc13a2 *gc13a2 = to_gc13a2(subdev);
++	unsigned int idx = 0, i;
++
++	if (fse->code != GC13A2_MBUS_CODE)
++		return -EINVAL;
++
++	for (i = 0; i < ARRAY_SIZE(gc13a2_modes); i++) {
++		if (!(gc13a2->link_freq_bitmap & BIT(gc13a2_modes[i].link_freq_idx)))
++			continue;
++		if (idx == fse->index) {
++			fse->min_width = gc13a2_modes[i].width;
++			fse->max_width = gc13a2_modes[i].width;
++			fse->min_height = gc13a2_modes[i].height;
++			fse->max_height = gc13a2_modes[i].height;
++			return 0;
++		}
++		idx++;
++	}
++
++	return -EINVAL;
++}
++
++static int gc13a2_update_cur_mode_controls(struct gc13a2 *gc13a2,
++					   const struct gc13a2_mode *mode)
++{
++	s64 exposure_max, exposure_def, h_blank, pixel_rate;
++	int ret;
++
++	ret = __v4l2_ctrl_s_ctrl(gc13a2->link_freq, mode->link_freq_idx);
++	if (ret)
++		return ret;
++
++	pixel_rate = gc13a2_to_pixel_rate(mode->link_freq_idx);
++	ret = __v4l2_ctrl_modify_range(gc13a2->pixel_rate, pixel_rate,
++				       pixel_rate, 1, pixel_rate);
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_modify_range(gc13a2->vblank,
++				       mode->vts_min - mode->height,
++				       GC13A2_VTS_MAX - mode->height, 1,
++				       mode->vts_def - mode->height);
++	if (ret)
++		return ret;
++
++	h_blank = mode->hts - mode->width;
++	ret = __v4l2_ctrl_modify_range(gc13a2->hblank, h_blank, h_blank, 1,
++				       h_blank);
++	if (ret)
++		return ret;
++
++	exposure_max = mode->vts_def - GC13A2_EXP_MARGIN;
++	exposure_def = min_t(s64, GC13A2_EXP_DEFAULT, exposure_max);
++	ret = __v4l2_ctrl_modify_range(gc13a2->exposure, GC13A2_EXP_MIN,
++				       exposure_max, GC13A2_EXP_STEP,
++				       exposure_def);
++	if (ret)
++		return ret;
++
++	return 0;
++}
++
++static void gc13a2_update_pad_format(const struct gc13a2_mode *mode,
++				     struct v4l2_mbus_framefmt *fmt)
++{
++	fmt->width = mode->width;
++	fmt->height = mode->height;
++	fmt->code = GC13A2_MBUS_CODE;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_RAW;
++	fmt->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(fmt->colorspace);
++	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
++}
++
++static const struct gc13a2_mode *gc13a2_find_best_mode(struct gc13a2 *gc13a2,
++						       u32 width, u32 height)
++{
++	const struct gc13a2_mode *best = &gc13a2_modes[0];
++	u64 best_err = U64_MAX;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(gc13a2_modes); i++) {
++		u64 dw, dh, err;
++
++		if (!(gc13a2->link_freq_bitmap & BIT(gc13a2_modes[i].link_freq_idx)))
++			continue;
++
++		dw = abs_diff(gc13a2_modes[i].width, width);
++		dh = abs_diff(gc13a2_modes[i].height, height);
++		err = dw + dh;
++		if (err < best_err) {
++			best_err = err;
++			best = &gc13a2_modes[i];
++		}
++	}
++
++	return best;
++}
++
++static int gc13a2_set_format(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state,
++			     struct v4l2_subdev_format *fmt)
++{
++	struct gc13a2 *gc13a2 = to_gc13a2(sd);
++	struct v4l2_mbus_framefmt *mbus_fmt;
++	struct v4l2_rect *crop;
++	const struct gc13a2_mode *mode;
++
++	mode = gc13a2_find_best_mode(gc13a2, fmt->format.width,
++				     fmt->format.height);
++
++	crop = v4l2_subdev_state_get_crop(state, 0);
++	crop->left = 0;
++	crop->top = mode->crop_top;
++	crop->width = mode->width;
++	crop->height = mode->height;
++
++	gc13a2_update_pad_format(mode, &fmt->format);
++	mbus_fmt = v4l2_subdev_state_get_format(state, 0);
++	*mbus_fmt = fmt->format;
++
++	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
++		return 0;
++
++	gc13a2->cur_mode = mode;
++	return gc13a2_update_cur_mode_controls(gc13a2, mode);
++}
++
++static int gc13a2_get_selection(struct v4l2_subdev *sd,
++				struct v4l2_subdev_state *state,
++				struct v4l2_subdev_selection *sel)
++{
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP:
++		sel->r = *v4l2_subdev_state_get_crop(state, 0);
++		break;
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		sel->r.top = 0;
++		sel->r.left = 0;
++		sel->r.width = GC13A2_NATIVE_WIDTH;
++		sel->r.height = GC13A2_NATIVE_HEIGHT;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int gc13a2_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	struct v4l2_subdev_format fmt = {
++		.which = V4L2_SUBDEV_FORMAT_TRY,
++		.pad = 0,
++		.format = {
++			.code = GC13A2_MBUS_CODE,
++			.width = gc13a2_modes[0].width,
++			.height = gc13a2_modes[0].height,
++		},
++	};
++
++	return gc13a2_set_format(sd, state, &fmt);
++}
++
++static int gc13a2_test_pattern(struct gc13a2 *gc13a2, u32 pattern_menu)
++{
++	int ret;
++
++	if (!pattern_menu)
++		return cci_write(gc13a2->regmap, GC13A2_REG_TEST_PATTERN,
++				 GC13A2_TEST_PATTERN_OFF, NULL);
++
++	ret = cci_write(gc13a2->regmap, GC13A2_REG_TEST_PATTERN,
++			GC13A2_TEST_PATTERN_BLACK, NULL);
++	if (ret)
++		return ret;
++
++	return cci_write(gc13a2->regmap, GC13A2_REG_TEST_PATTERN_VAL,
++			 0x00, NULL);
++}
++
++static int gc13a2_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct gc13a2 *gc13a2 =
++		container_of(ctrl->handler, struct gc13a2, ctrls);
++	struct v4l2_subdev_state *state;
++	const struct v4l2_mbus_framefmt *format;
++	s64 exposure_max, exposure_def;
++	u64 encoded_gain;
++	int ret = 0;
++
++	state = v4l2_subdev_get_locked_active_state(&gc13a2->sd);
++	format = v4l2_subdev_state_get_format(state, 0);
++
++	if (ctrl->id == V4L2_CID_VBLANK) {
++		exposure_max = format->height + ctrl->val - GC13A2_EXP_MARGIN;
++		exposure_def = min_t(s64, gc13a2->exposure->val, exposure_max);
++		__v4l2_ctrl_modify_range(gc13a2->exposure,
++					 gc13a2->exposure->minimum,
++					 exposure_max, gc13a2->exposure->step,
++					 exposure_def);
++	}
++
++	if (!pm_runtime_get_if_active(gc13a2->dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_EXPOSURE:
++		ret = cci_write(gc13a2->regmap, GC13A2_EXP_REG,
++				ctrl->val, NULL);
++		break;
++
++	case V4L2_CID_ANALOGUE_GAIN:
++		encoded_gain = ((u64)(u32)ctrl->val << 3) & 0xfffff8ULL;
++		ret = cci_write(gc13a2->regmap, GC13A2_AGAIN_REG,
++				encoded_gain, NULL);
++		break;
++
++	case V4L2_CID_VBLANK:
++		ret = cci_write(gc13a2->regmap, GC13A2_FRAME_LENGTH_REG,
++				gc13a2->cur_mode->height + ctrl->val, NULL);
++		break;
++
++	case V4L2_CID_HFLIP:
++		ret = cci_update_bits(gc13a2->regmap, GC13A2_FLIP_REG,
++				      GC13A2_FLIP_H_MASK,
++				      ctrl->val ? GC13A2_FLIP_H_MASK : 0, NULL);
++		break;
++
++	case V4L2_CID_VFLIP:
++		ret = cci_update_bits(gc13a2->regmap, GC13A2_FLIP_REG,
++				      GC13A2_FLIP_V_MASK,
++				      ctrl->val ? GC13A2_FLIP_V_MASK : 0, NULL);
++		break;
++
++	case V4L2_CID_TEST_PATTERN:
++		ret = gc13a2_test_pattern(gc13a2, ctrl->val);
++		break;
++
++	default:
++		break;
++	}
++
++	pm_runtime_put(gc13a2->dev);
++
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops gc13a2_ctrl_ops = {
++	.s_ctrl = gc13a2_set_ctrl,
++};
++
++static int gc13a2_start_streaming(struct gc13a2 *gc13a2)
++{
++	const struct gc13a2_reg_list *reg_list;
++	const struct gc13a2_mode *mode;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(gc13a2->dev);
++	if (ret < 0)
++		return ret;
++
++	ret = cci_multi_reg_write(gc13a2->regmap, gc13a2_lapis_init_regs,
++				  ARRAY_SIZE(gc13a2_lapis_init_regs), NULL);
++	if (ret)
++		goto err_rpm_put;
++
++	mode = gc13a2->cur_mode;
++	reg_list = &mode->reg_list;
++	ret = cci_multi_reg_write(gc13a2->regmap, reg_list->regs,
++				  reg_list->num_of_regs, NULL);
++	if (ret)
++		goto err_rpm_put;
++
++	ret = __v4l2_ctrl_handler_setup(&gc13a2->ctrls);
++	if (ret) {
++		dev_err(gc13a2->dev, "could not sync v4l2 controls: %d\n", ret);
++		goto err_rpm_put;
++	}
++
++	ret = cci_write(gc13a2->regmap, GC13A2_STREAMING_REG,
++			GC13A2_STREAM_ON, NULL);
++	if (ret) {
++		dev_err(gc13a2->dev, "write stream on failed: %d\n", ret);
++		goto err_rpm_put;
++	}
++
++	return 0;
++
++err_rpm_put:
++	pm_runtime_put(gc13a2->dev);
++	return ret;
++}
++
++static int gc13a2_stop_streaming(struct gc13a2 *gc13a2)
++{
++	int ret;
++
++	ret = cci_write(gc13a2->regmap, GC13A2_STREAMING_REG,
++			GC13A2_STREAM_OFF, NULL);
++	if (ret)
++		dev_err(gc13a2->dev, "could not stop streaming: %d\n", ret);
++
++	pm_runtime_put(gc13a2->dev);
++
++	return ret;
++}
++
++static int gc13a2_s_stream(struct v4l2_subdev *subdev, int enable)
++{
++	struct gc13a2 *gc13a2 = to_gc13a2(subdev);
++	struct v4l2_subdev_state *state;
++	int ret;
++
++	state = v4l2_subdev_lock_and_get_active_state(subdev);
++
++	if (enable)
++		ret = gc13a2_start_streaming(gc13a2);
++	else
++		ret = gc13a2_stop_streaming(gc13a2);
++
++	v4l2_subdev_unlock_state(state);
++
++	return ret;
++}
++
++static const struct v4l2_subdev_video_ops gc13a2_video_ops = {
++	.s_stream = gc13a2_s_stream,
++};
++
++static const struct v4l2_subdev_pad_ops gc13a2_subdev_pad_ops = {
++	.enum_mbus_code = gc13a2_enum_mbus_code,
++	.enum_frame_size = gc13a2_enum_frame_size,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.set_fmt = gc13a2_set_format,
++	.get_selection = gc13a2_get_selection,
++};
++
++static const struct v4l2_subdev_ops gc13a2_subdev_ops = {
++	.video = &gc13a2_video_ops,
++	.pad = &gc13a2_subdev_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops gc13a2_internal_ops = {
++	.init_state = gc13a2_init_state,
++};
++
++static int gc13a2_get_regulators(struct device *dev, struct gc13a2 *gc13a2)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(gc13a2_supply_name); i++)
++		gc13a2->supplies[i].supply = gc13a2_supply_name[i];
++
++	return devm_regulator_bulk_get(dev, ARRAY_SIZE(gc13a2_supply_name),
++				       gc13a2->supplies);
++}
++
++static int gc13a2_parse_fwnode(struct gc13a2 *gc13a2)
++{
++	struct fwnode_handle *endpoint;
++	struct v4l2_fwnode_endpoint bus_cfg = {
++		.bus_type = V4L2_MBUS_CSI2_DPHY,
++	};
++	struct device *dev = gc13a2->dev;
++	int ret;
++
++	endpoint = fwnode_graph_get_endpoint_by_id(dev_fwnode(dev), 0, 0,
++						   FWNODE_GRAPH_ENDPOINT_NEXT);
++	if (!endpoint) {
++		dev_err(dev, "endpoint node not found\n");
++		return -EINVAL;
++	}
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(endpoint, &bus_cfg);
++	if (ret) {
++		dev_err(dev, "parsing endpoint node failed: %d\n", ret);
++		goto done;
++	}
++
++	ret = v4l2_link_freq_to_bitmap(dev, bus_cfg.link_frequencies,
++				       bus_cfg.nr_of_link_frequencies,
++				       gc13a2_link_freq_menu_items,
++				       ARRAY_SIZE(gc13a2_link_freq_menu_items),
++				       &gc13a2->link_freq_bitmap);
++	if (ret)
++		goto done;
++
++	if (!(gc13a2->link_freq_bitmap & BIT(0))) {
++		dev_err(dev, "595.2 MHz link frequency is required\n");
++		ret = -EINVAL;
++	}
++
++done:
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++	fwnode_handle_put(endpoint);
++	return ret;
++}
++
++static int gc13a2_init_controls(struct gc13a2 *gc13a2)
++{
++	struct i2c_client *client = v4l2_get_subdevdata(&gc13a2->sd);
++	const struct gc13a2_mode *mode = &gc13a2_modes[0];
++	const struct v4l2_ctrl_ops *ops = &gc13a2_ctrl_ops;
++	struct v4l2_fwnode_device_properties props;
++	struct v4l2_ctrl_handler *ctrl_hdlr;
++	s64 exposure_max, exposure_def, h_blank, pixel_rate;
++	int ret;
++
++	ctrl_hdlr = &gc13a2->ctrls;
++	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 11);
++	if (ret)
++		return ret;
++
++	gc13a2->hflip = v4l2_ctrl_new_std(ctrl_hdlr, ops, V4L2_CID_HFLIP,
++					  0, 1, 1, 0);
++	gc13a2->vflip = v4l2_ctrl_new_std(ctrl_hdlr, ops, V4L2_CID_VFLIP,
++					  0, 1, 1, 0);
++
++	gc13a2->link_freq =
++		v4l2_ctrl_new_int_menu(ctrl_hdlr, ops, V4L2_CID_LINK_FREQ,
++				       ARRAY_SIZE(gc13a2_link_freq_menu_items) - 1,
++				       mode->link_freq_idx,
++				       gc13a2_link_freq_menu_items);
++	if (gc13a2->link_freq)
++		gc13a2->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	pixel_rate = gc13a2_to_pixel_rate(mode->link_freq_idx);
++	gc13a2->pixel_rate =
++		v4l2_ctrl_new_std(ctrl_hdlr, ops, V4L2_CID_PIXEL_RATE,
++				  gc13a2_to_pixel_rate(1),
++				  gc13a2_to_pixel_rate(0), 1, pixel_rate);
++	if (gc13a2->pixel_rate)
++		gc13a2->pixel_rate->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	gc13a2->vblank =
++		v4l2_ctrl_new_std(ctrl_hdlr, ops, V4L2_CID_VBLANK,
++				  mode->vts_min - mode->height,
++				  GC13A2_VTS_MAX - mode->height, 1,
++				  mode->vts_def - mode->height);
++
++	h_blank = mode->hts - mode->width;
++	gc13a2->hblank = v4l2_ctrl_new_std(ctrl_hdlr, ops, V4L2_CID_HBLANK,
++					   h_blank, h_blank, 1, h_blank);
++	if (gc13a2->hblank)
++		gc13a2->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	v4l2_ctrl_new_std(ctrl_hdlr, ops, V4L2_CID_ANALOGUE_GAIN,
++			  GC13A2_AGAIN_MIN, GC13A2_AGAIN_MAX,
++			  GC13A2_AGAIN_STEP, GC13A2_AGAIN_MIN);
++
++	exposure_max = mode->vts_def - GC13A2_EXP_MARGIN;
++	exposure_def = min_t(s64, GC13A2_EXP_DEFAULT, exposure_max);
++	gc13a2->exposure = v4l2_ctrl_new_std(ctrl_hdlr, ops, V4L2_CID_EXPOSURE,
++					     GC13A2_EXP_MIN, exposure_max,
++					     GC13A2_EXP_STEP, exposure_def);
++
++	v4l2_ctrl_new_std_menu_items(ctrl_hdlr, ops, V4L2_CID_TEST_PATTERN,
++				     ARRAY_SIZE(gc13a2_test_pattern_menu) - 1,
++				     0, 0, gc13a2_test_pattern_menu);
++
++	ret = v4l2_fwnode_device_parse(&client->dev, &props);
++	if (ret)
++		goto error_ctrls;
++
++	ret = v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, ops, &props);
++	if (ret)
++		goto error_ctrls;
++
++	if (ctrl_hdlr->error) {
++		ret = ctrl_hdlr->error;
++		goto error_ctrls;
++	}
++
++	gc13a2->sd.ctrl_handler = ctrl_hdlr;
++
++	return 0;
++
++error_ctrls:
++	v4l2_ctrl_handler_free(ctrl_hdlr);
++
++	return ret;
++}
++
++static int gc13a2_identify_module(struct gc13a2 *gc13a2)
++{
++	u64 val;
++	int ret;
++
++	ret = cci_read(gc13a2->regmap, GC13A2_REG_CHIP_ID, &val, NULL);
++	if (ret) {
++		dev_err(gc13a2->dev, "failed to read chip id: %d\n", ret);
++		return ret;
++	}
++
++	if (val != GC13A2_CHIP_ID &&
++	    val != GC13A2_CHIP_ID_LCE &&
++	    val != GC13A2_CHIP_ID_TXD) {
++		dev_err(gc13a2->dev, "chip id mismatch: 0x%04llx\n", val);
++		return -ENXIO;
++	}
++
++	dev_info(gc13a2->dev, "GC13A2 detected (chip id 0x%04llx)\n", val);
++
++	return 0;
++}
++
++static int gc13a2_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct gc13a2 *gc13a2;
++	int ret;
++
++	gc13a2 = devm_kzalloc(dev, sizeof(*gc13a2), GFP_KERNEL);
++	if (!gc13a2)
++		return -ENOMEM;
++
++	gc13a2->dev = dev;
++
++	ret = gc13a2_parse_fwnode(gc13a2);
++	if (ret)
++		return ret;
++
++	gc13a2->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(gc13a2->regmap))
++		return dev_err_probe(dev, PTR_ERR(gc13a2->regmap),
++				     "failed to init CCI\n");
++
++	gc13a2->xclk = devm_v4l2_sensor_clk_get_legacy(dev, NULL, true,
++						       GC13A2_DEFAULT_CLK_FREQ);
++	if (IS_ERR(gc13a2->xclk))
++		return dev_err_probe(dev, PTR_ERR(gc13a2->xclk),
++				     "failed to get xclk\n");
++
++	ret = gc13a2_get_regulators(dev, gc13a2);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "failed to get regulators\n");
++
++	gc13a2->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(gc13a2->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(gc13a2->reset_gpio),
++				     "failed to get reset gpio\n");
++
++	v4l2_i2c_subdev_init(&gc13a2->sd, client, &gc13a2_subdev_ops);
++	gc13a2->sd.internal_ops = &gc13a2_internal_ops;
++	gc13a2->cur_mode = &gc13a2_modes[0];
++
++	ret = gc13a2_power_on(gc13a2->dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to power on sensor\n");
++
++	ret = gc13a2_identify_module(gc13a2);
++	if (ret)
++		goto err_power_off;
++
++	ret = gc13a2_init_controls(gc13a2);
++	if (ret) {
++		dev_err(dev, "failed to init controls: %d\n", ret);
++		goto err_power_off;
++	}
++
++	gc13a2->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	gc13a2->pad.flags = MEDIA_PAD_FL_SOURCE;
++	gc13a2->sd.dev = dev;
++	gc13a2->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++
++	ret = media_entity_pads_init(&gc13a2->sd.entity, 1, &gc13a2->pad);
++	if (ret < 0) {
++		dev_err(dev, "could not register media entity\n");
++		goto err_v4l2_ctrl_handler_free;
++	}
++
++	gc13a2->sd.state_lock = gc13a2->ctrls.lock;
++	ret = v4l2_subdev_init_finalize(&gc13a2->sd);
++	if (ret < 0) {
++		dev_err(dev, "v4l2 subdev init error: %d\n", ret);
++		goto err_media_entity_cleanup;
++	}
++
++	pm_runtime_set_active(gc13a2->dev);
++	pm_runtime_enable(gc13a2->dev);
++	pm_runtime_set_autosuspend_delay(gc13a2->dev, 1000);
++	pm_runtime_use_autosuspend(gc13a2->dev);
++	pm_runtime_idle(gc13a2->dev);
++
++	ret = v4l2_async_register_subdev_sensor(&gc13a2->sd);
++	if (ret < 0) {
++		dev_err(dev, "could not register v4l2 subdev\n");
++		goto err_rpm;
++	}
++
++	return 0;
++
++err_rpm:
++	pm_runtime_disable(gc13a2->dev);
++	v4l2_subdev_cleanup(&gc13a2->sd);
++
++err_media_entity_cleanup:
++	media_entity_cleanup(&gc13a2->sd.entity);
++
++err_v4l2_ctrl_handler_free:
++	v4l2_ctrl_handler_free(gc13a2->sd.ctrl_handler);
++
++err_power_off:
++	gc13a2_power_off(gc13a2->dev);
++
++	return ret;
++}
++
++static void gc13a2_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct gc13a2 *gc13a2 = to_gc13a2(sd);
++
++	v4l2_async_unregister_subdev(&gc13a2->sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&gc13a2->sd.entity);
++	v4l2_ctrl_handler_free(&gc13a2->ctrls);
++
++	pm_runtime_disable(&client->dev);
++	if (!pm_runtime_status_suspended(&client->dev))
++		gc13a2_power_off(gc13a2->dev);
++	pm_runtime_set_suspended(&client->dev);
++}
++
++static const struct of_device_id gc13a2_of_match[] = {
++	{ .compatible = "galaxycore,gc13a2" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, gc13a2_of_match);
++
++static DEFINE_RUNTIME_DEV_PM_OPS(gc13a2_pm_ops,
++				 gc13a2_power_off,
++				 gc13a2_power_on,
++				 NULL);
++
++static struct i2c_driver gc13a2_i2c_driver = {
++	.driver = {
++		.of_match_table = gc13a2_of_match,
++		.pm = pm_ptr(&gc13a2_pm_ops),
++		.name = "gc13a2",
++	},
++	.probe = gc13a2_probe,
++	.remove = gc13a2_remove,
++};
++module_i2c_driver(gc13a2_i2c_driver);
++
++MODULE_DESCRIPTION("GalaxyCore GC13A2 camera sensor driver");
++MODULE_AUTHOR("TB520FU mainline port");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/i2c/sc202cs-y700-regs.h b/drivers/media/i2c/sc202cs-y700-regs.h
+new file mode 100644
+index 000000000..e7e16b93b
+--- /dev/null
++++ b/drivers/media/i2c/sc202cs-y700-regs.h
+@@ -0,0 +1,126 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef SC202CS_Y700_REGS_H
++#define SC202CS_Y700_REGS_H
++
++/* SC202CS sensormodule pid 0x67, decoded from C:\Users\Administrator\Desktop\mio\y700-3\vendor\lib64\camera\com.qti.sensormodule.kirby_lce_sc202cs_macro.bin */
++static const struct cci_reg_sequence sc202cs_y700_mode_1600x1200_regs[] = {
++	{ CCI_REG8(0x0103), 0x01 },
++	{ CCI_REG8(0x0100), 0x00 },
++	{ CCI_REG8(0x36e9), 0x80 },
++	{ CCI_REG8(0x36ea), 0x0f },
++	{ CCI_REG8(0x36eb), 0x0c },
++	{ CCI_REG8(0x36ec), 0x01 },
++	{ CCI_REG8(0x36ed), 0x28 },
++	{ CCI_REG8(0x36e9), 0x20 },
++	{ CCI_REG8(0x301f), 0x04 },
++	{ CCI_REG8(0x320c), 0x07 },
++	{ CCI_REG8(0x320d), 0x78 },
++	{ CCI_REG8(0x320e), 0x04 },
++	{ CCI_REG8(0x320f), 0xda },
++	{ CCI_REG8(0x3301), 0xff },
++	{ CCI_REG8(0x3304), 0x68 },
++	{ CCI_REG8(0x3306), 0x40 },
++	{ CCI_REG8(0x3308), 0x08 },
++	{ CCI_REG8(0x3309), 0xa8 },
++	{ CCI_REG8(0x330b), 0xb0 },
++	{ CCI_REG8(0x330c), 0x18 },
++	{ CCI_REG8(0x330d), 0xff },
++	{ CCI_REG8(0x330e), 0x20 },
++	{ CCI_REG8(0x331e), 0x59 },
++	{ CCI_REG8(0x331f), 0x99 },
++	{ CCI_REG8(0x3333), 0x10 },
++	{ CCI_REG8(0x335e), 0x06 },
++	{ CCI_REG8(0x335f), 0x08 },
++	{ CCI_REG8(0x3364), 0x1f },
++	{ CCI_REG8(0x337c), 0x02 },
++	{ CCI_REG8(0x337d), 0x0a },
++	{ CCI_REG8(0x338f), 0xa0 },
++	{ CCI_REG8(0x3390), 0x01 },
++	{ CCI_REG8(0x3391), 0x03 },
++	{ CCI_REG8(0x3392), 0x1f },
++	{ CCI_REG8(0x3393), 0xff },
++	{ CCI_REG8(0x3394), 0xff },
++	{ CCI_REG8(0x3395), 0xff },
++	{ CCI_REG8(0x33a2), 0x04 },
++	{ CCI_REG8(0x33ad), 0x0c },
++	{ CCI_REG8(0x33b1), 0x20 },
++	{ CCI_REG8(0x33b3), 0x38 },
++	{ CCI_REG8(0x33f9), 0x40 },
++	{ CCI_REG8(0x33fb), 0x48 },
++	{ CCI_REG8(0x33fc), 0x0f },
++	{ CCI_REG8(0x33fd), 0x1f },
++	{ CCI_REG8(0x349f), 0x03 },
++	{ CCI_REG8(0x34a6), 0x03 },
++	{ CCI_REG8(0x34a7), 0x1f },
++	{ CCI_REG8(0x34a8), 0x38 },
++	{ CCI_REG8(0x34a9), 0x30 },
++	{ CCI_REG8(0x34ab), 0xb0 },
++	{ CCI_REG8(0x34ad), 0xb0 },
++	{ CCI_REG8(0x34f8), 0x1f },
++	{ CCI_REG8(0x34f9), 0x20 },
++	{ CCI_REG8(0x3630), 0xa0 },
++	{ CCI_REG8(0x3631), 0x92 },
++	{ CCI_REG8(0x3632), 0x64 },
++	{ CCI_REG8(0x3633), 0x43 },
++	{ CCI_REG8(0x3637), 0x49 },
++	{ CCI_REG8(0x363a), 0x85 },
++	{ CCI_REG8(0x363c), 0x0f },
++	{ CCI_REG8(0x3650), 0x31 },
++	{ CCI_REG8(0x3670), 0x0d },
++	{ CCI_REG8(0x3674), 0xc0 },
++	{ CCI_REG8(0x3675), 0xa0 },
++	{ CCI_REG8(0x3676), 0xa0 },
++	{ CCI_REG8(0x3677), 0x92 },
++	{ CCI_REG8(0x3678), 0x96 },
++	{ CCI_REG8(0x3679), 0x9a },
++	{ CCI_REG8(0x367c), 0x03 },
++	{ CCI_REG8(0x367d), 0x0f },
++	{ CCI_REG8(0x367e), 0x01 },
++	{ CCI_REG8(0x367f), 0x0f },
++	{ CCI_REG8(0x3698), 0x83 },
++	{ CCI_REG8(0x3699), 0x86 },
++	{ CCI_REG8(0x369a), 0x8c },
++	{ CCI_REG8(0x369b), 0x94 },
++	{ CCI_REG8(0x36a2), 0x01 },
++	{ CCI_REG8(0x36a3), 0x03 },
++	{ CCI_REG8(0x36a4), 0x07 },
++	{ CCI_REG8(0x36ae), 0x0f },
++	{ CCI_REG8(0x36af), 0x1f },
++	{ CCI_REG8(0x36bd), 0x22 },
++	{ CCI_REG8(0x36be), 0x22 },
++	{ CCI_REG8(0x36bf), 0x22 },
++	{ CCI_REG8(0x36d0), 0x01 },
++	{ CCI_REG8(0x370f), 0x02 },
++	{ CCI_REG8(0x3721), 0x6c },
++	{ CCI_REG8(0x3722), 0x8d },
++	{ CCI_REG8(0x3725), 0xc5 },
++	{ CCI_REG8(0x3727), 0x14 },
++	{ CCI_REG8(0x3728), 0x04 },
++	{ CCI_REG8(0x37b7), 0x04 },
++	{ CCI_REG8(0x37b8), 0x04 },
++	{ CCI_REG8(0x37b9), 0x06 },
++	{ CCI_REG8(0x37bd), 0x07 },
++	{ CCI_REG8(0x37be), 0x0f },
++	{ CCI_REG8(0x3901), 0x02 },
++	{ CCI_REG8(0x3903), 0x40 },
++	{ CCI_REG8(0x3905), 0x8d },
++	{ CCI_REG8(0x3907), 0x00 },
++	{ CCI_REG8(0x3908), 0x41 },
++	{ CCI_REG8(0x391f), 0x41 },
++	{ CCI_REG8(0x3933), 0x80 },
++	{ CCI_REG8(0x3934), 0x02 },
++	{ CCI_REG8(0x3937), 0x6f },
++	{ CCI_REG8(0x393a), 0x01 },
++	{ CCI_REG8(0x393d), 0x01 },
++	{ CCI_REG8(0x393e), 0xc0 },
++	{ CCI_REG8(0x39dd), 0x41 },
++	{ CCI_REG8(0x3e00), 0x00 },
++	{ CCI_REG8(0x3e01), 0x4d },
++	{ CCI_REG8(0x3e02), 0x40 },
++	{ CCI_REG8(0x3e09), 0x00 },
++	{ CCI_REG8(0x4509), 0x28 },
++	{ CCI_REG8(0x450d), 0x61 },
++};
++/* decoded=116 consumed=0x1220/0x1220 */
++
++#endif /* SC202CS_Y700_REGS_H */
+diff --git a/drivers/media/i2c/sc820cs-y700-regs.h b/drivers/media/i2c/sc820cs-y700-regs.h
+new file mode 100644
+index 000000000..eca927183
+--- /dev/null
++++ b/drivers/media/i2c/sc820cs-y700-regs.h
+@@ -0,0 +1,448 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef SC820CS_Y700_REGS_H
++#define SC820CS_Y700_REGS_H
++
++/* SC820CS sensormodule pid 0x3c9, decoded from C:\Users\Administrator\Desktop\mio\y700-3\vendor\lib64\camera\com.qti.sensormodule.kirby_txd_sc820cs_front.bin */
++static const struct cci_reg_sequence sc820cs_y700_mode_1632x1224_regs[] = {
++	{ CCI_REG8(0x0103), 0x01 },
++	{ CCI_REG8(0x36e9), 0x80 },
++	{ CCI_REG8(0x37f9), 0x80 },
++	{ CCI_REG8(0x36ea), 0x13 },
++	{ CCI_REG8(0x36eb), 0x0c },
++	{ CCI_REG8(0x36ec), 0x5a },
++	{ CCI_REG8(0x36ed), 0x18 },
++	{ CCI_REG8(0x37fa), 0x0b },
++	{ CCI_REG8(0x37fb), 0x71 },
++	{ CCI_REG8(0x37fc), 0x10 },
++	{ CCI_REG8(0x37fd), 0x28 },
++	{ CCI_REG8(0x36e9), 0x04 },
++	{ CCI_REG8(0x37f9), 0x00 },
++	{ CCI_REG8(0x301f), 0x43 },
++	{ CCI_REG8(0x3205), 0xc7 },
++	{ CCI_REG8(0x3208), 0x06 },
++	{ CCI_REG8(0x3209), 0x60 },
++	{ CCI_REG8(0x320a), 0x04 },
++	{ CCI_REG8(0x320b), 0xc8 },
++	{ CCI_REG8(0x3211), 0x04 },
++	{ CCI_REG8(0x3213), 0x02 },
++	{ CCI_REG8(0x3215), 0x31 },
++	{ CCI_REG8(0x3220), 0x01 },
++	{ CCI_REG8(0x3270), 0x00 },
++	{ CCI_REG8(0x3271), 0x00 },
++	{ CCI_REG8(0x3272), 0x00 },
++	{ CCI_REG8(0x3273), 0x03 },
++	{ CCI_REG8(0x3301), 0x08 },
++	{ CCI_REG8(0x3303), 0x10 },
++	{ CCI_REG8(0x3306), 0x84 },
++	{ CCI_REG8(0x3309), 0x88 },
++	{ CCI_REG8(0x330a), 0x01 },
++	{ CCI_REG8(0x330b), 0x0c },
++	{ CCI_REG8(0x330c), 0x10 },
++	{ CCI_REG8(0x330d), 0x18 },
++	{ CCI_REG8(0x330e), 0x30 },
++	{ CCI_REG8(0x3314), 0x15 },
++	{ CCI_REG8(0x331f), 0x79 },
++	{ CCI_REG8(0x3326), 0x0e },
++	{ CCI_REG8(0x3327), 0x0a },
++	{ CCI_REG8(0x3329), 0x0b },
++	{ CCI_REG8(0x3333), 0x10 },
++	{ CCI_REG8(0x3334), 0x40 },
++	{ CCI_REG8(0x335d), 0x60 },
++	{ CCI_REG8(0x3364), 0x56 },
++	{ CCI_REG8(0x336c), 0xce },
++	{ CCI_REG8(0x3390), 0x08 },
++	{ CCI_REG8(0x3391), 0x09 },
++	{ CCI_REG8(0x3392), 0x0f },
++	{ CCI_REG8(0x3393), 0x10 },
++	{ CCI_REG8(0x3394), 0x20 },
++	{ CCI_REG8(0x3395), 0x28 },
++	{ CCI_REG8(0x33ad), 0x3c },
++	{ CCI_REG8(0x33af), 0x70 },
++	{ CCI_REG8(0x33b2), 0x70 },
++	{ CCI_REG8(0x33b3), 0x40 },
++	{ CCI_REG8(0x349f), 0x1e },
++	{ CCI_REG8(0x34a6), 0x09 },
++	{ CCI_REG8(0x34a7), 0x0f },
++	{ CCI_REG8(0x34a8), 0x30 },
++	{ CCI_REG8(0x34a9), 0x20 },
++	{ CCI_REG8(0x34f8), 0x1f },
++	{ CCI_REG8(0x34f9), 0x08 },
++	{ CCI_REG8(0x3637), 0x43 },
++	{ CCI_REG8(0x363c), 0x8d },
++	{ CCI_REG8(0x3670), 0x4a },
++	{ CCI_REG8(0x3674), 0xf6 },
++	{ CCI_REG8(0x3675), 0xdc },
++	{ CCI_REG8(0x3676), 0xcc },
++	{ CCI_REG8(0x367c), 0x09 },
++	{ CCI_REG8(0x367d), 0x0f },
++	{ CCI_REG8(0x3690), 0x34 },
++	{ CCI_REG8(0x3691), 0x44 },
++	{ CCI_REG8(0x3692), 0x55 },
++	{ CCI_REG8(0x3698), 0x86 },
++	{ CCI_REG8(0x3699), 0x8d },
++	{ CCI_REG8(0x369a), 0x99 },
++	{ CCI_REG8(0x369b), 0xb7 },
++	{ CCI_REG8(0x369c), 0x0f },
++	{ CCI_REG8(0x369d), 0x1f },
++	{ CCI_REG8(0x36a2), 0x09 },
++	{ CCI_REG8(0x36a3), 0x0b },
++	{ CCI_REG8(0x36a4), 0x0f },
++	{ CCI_REG8(0x36b0), 0x48 },
++	{ CCI_REG8(0x36b1), 0x38 },
++	{ CCI_REG8(0x36b2), 0x41 },
++	{ CCI_REG8(0x370f), 0x01 },
++	{ CCI_REG8(0x3724), 0xc1 },
++	{ CCI_REG8(0x3771), 0x07 },
++	{ CCI_REG8(0x3772), 0x03 },
++	{ CCI_REG8(0x3773), 0x63 },
++	{ CCI_REG8(0x377a), 0x08 },
++	{ CCI_REG8(0x377b), 0x0f },
++	{ CCI_REG8(0x3901), 0x04 },
++	{ CCI_REG8(0x3903), 0xa0 },
++	{ CCI_REG8(0x3905), 0x8d },
++	{ CCI_REG8(0x391d), 0x01 },
++	{ CCI_REG8(0x3926), 0x23 },
++	{ CCI_REG8(0x393f), 0x80 },
++	{ CCI_REG8(0x3940), 0x00 },
++	{ CCI_REG8(0x3941), 0x00 },
++	{ CCI_REG8(0x3942), 0x00 },
++	{ CCI_REG8(0x3c04), 0x01 },
++	{ CCI_REG8(0x3943), 0x63 },
++	{ CCI_REG8(0x3944), 0x5f },
++	{ CCI_REG8(0x3e00), 0x01 },
++	{ CCI_REG8(0x3e01), 0x38 },
++	{ CCI_REG8(0x3e02), 0x00 },
++	{ CCI_REG8(0x4401), 0x13 },
++	{ CCI_REG8(0x4402), 0x03 },
++	{ CCI_REG8(0x4403), 0x0e },
++	{ CCI_REG8(0x4404), 0x28 },
++	{ CCI_REG8(0x4405), 0x34 },
++	{ CCI_REG8(0x4407), 0x0e },
++	{ CCI_REG8(0x440c), 0x42 },
++	{ CCI_REG8(0x440d), 0x42 },
++	{ CCI_REG8(0x440e), 0x32 },
++	{ CCI_REG8(0x440f), 0x53 },
++	{ CCI_REG8(0x4412), 0x01 },
++	{ CCI_REG8(0x4424), 0x01 },
++	{ CCI_REG8(0x442d), 0x00 },
++	{ CCI_REG8(0x442e), 0x00 },
++	{ CCI_REG8(0x4509), 0x28 },
++	{ CCI_REG8(0x450d), 0x18 },
++	{ CCI_REG8(0x451d), 0xc8 },
++	{ CCI_REG8(0x4526), 0x09 },
++	{ CCI_REG8(0x4819), 0x0b },
++	{ CCI_REG8(0x481b), 0x07 },
++	{ CCI_REG8(0x481d), 0x18 },
++	{ CCI_REG8(0x481f), 0x05 },
++	{ CCI_REG8(0x4821), 0x0c },
++	{ CCI_REG8(0x4823), 0x06 },
++	{ CCI_REG8(0x4825), 0x05 },
++	{ CCI_REG8(0x4827), 0x06 },
++	{ CCI_REG8(0x4829), 0x09 },
++	{ CCI_REG8(0x5000), 0x4e },
++	{ CCI_REG8(0x550e), 0x00 },
++	{ CCI_REG8(0x550f), 0xbc },
++	{ CCI_REG8(0x5780), 0x66 },
++	{ CCI_REG8(0x578d), 0x40 },
++	{ CCI_REG8(0x57aa), 0xeb },
++	{ CCI_REG8(0x5900), 0xf1 },
++	{ CCI_REG8(0x5901), 0x04 },
++	{ CCI_REG8(0x3221), 0x66 },
++};
++/* decoded=144 consumed=0x1680/0x1680 */
++
++/* SC820CS sensormodule pid 0x29, decoded from Android front-camera blob. */
++static const struct cci_reg_sequence sc820cs_y700_mode_3264x2448_regs[] = {
++	{ CCI_REG8(0x0103), 0x01 },
++	{ CCI_REG8(0x36e9), 0x80 },
++	{ CCI_REG8(0x37f9), 0x80 },
++	{ CCI_REG8(0x36ea), 0x13 },
++	{ CCI_REG8(0x36eb), 0x0c },
++	{ CCI_REG8(0x36ec), 0x5a },
++	{ CCI_REG8(0x36ed), 0x18 },
++	{ CCI_REG8(0x37fa), 0x0b },
++	{ CCI_REG8(0x37fb), 0x71 },
++	{ CCI_REG8(0x37fc), 0x10 },
++	{ CCI_REG8(0x37fd), 0x28 },
++	{ CCI_REG8(0x36e9), 0x04 },
++	{ CCI_REG8(0x37f9), 0x00 },
++	{ CCI_REG8(0x301f), 0x2d },
++	{ CCI_REG8(0x3205), 0xc7 },
++	{ CCI_REG8(0x3211), 0x04 },
++	{ CCI_REG8(0x3270), 0x00 },
++	{ CCI_REG8(0x3271), 0x00 },
++	{ CCI_REG8(0x3272), 0x00 },
++	{ CCI_REG8(0x3273), 0x03 },
++	{ CCI_REG8(0x3301), 0x08 },
++	{ CCI_REG8(0x3303), 0x10 },
++	{ CCI_REG8(0x3306), 0x84 },
++	{ CCI_REG8(0x3309), 0x88 },
++	{ CCI_REG8(0x330a), 0x01 },
++	{ CCI_REG8(0x330b), 0x0c },
++	{ CCI_REG8(0x330c), 0x10 },
++	{ CCI_REG8(0x330d), 0x18 },
++	{ CCI_REG8(0x330e), 0x30 },
++	{ CCI_REG8(0x3314), 0x15 },
++	{ CCI_REG8(0x331f), 0x79 },
++	{ CCI_REG8(0x3326), 0x0e },
++	{ CCI_REG8(0x3327), 0x0a },
++	{ CCI_REG8(0x3329), 0x0b },
++	{ CCI_REG8(0x3333), 0x10 },
++	{ CCI_REG8(0x3334), 0x40 },
++	{ CCI_REG8(0x335d), 0x60 },
++	{ CCI_REG8(0x3364), 0x56 },
++	{ CCI_REG8(0x336c), 0xce },
++	{ CCI_REG8(0x3390), 0x08 },
++	{ CCI_REG8(0x3391), 0x09 },
++	{ CCI_REG8(0x3392), 0x0f },
++	{ CCI_REG8(0x3393), 0x10 },
++	{ CCI_REG8(0x3394), 0x20 },
++	{ CCI_REG8(0x3395), 0x28 },
++	{ CCI_REG8(0x33ad), 0x3c },
++	{ CCI_REG8(0x33af), 0x70 },
++	{ CCI_REG8(0x33b2), 0x70 },
++	{ CCI_REG8(0x33b3), 0x40 },
++	{ CCI_REG8(0x349f), 0x1e },
++	{ CCI_REG8(0x34a6), 0x09 },
++	{ CCI_REG8(0x34a7), 0x0f },
++	{ CCI_REG8(0x34a8), 0x30 },
++	{ CCI_REG8(0x34a9), 0x20 },
++	{ CCI_REG8(0x34f8), 0x1f },
++	{ CCI_REG8(0x34f9), 0x08 },
++	{ CCI_REG8(0x3637), 0x43 },
++	{ CCI_REG8(0x363c), 0x8d },
++	{ CCI_REG8(0x3670), 0x4a },
++	{ CCI_REG8(0x3674), 0xf6 },
++	{ CCI_REG8(0x3675), 0xdc },
++	{ CCI_REG8(0x3676), 0xcc },
++	{ CCI_REG8(0x367c), 0x09 },
++	{ CCI_REG8(0x367d), 0x0f },
++	{ CCI_REG8(0x3690), 0x34 },
++	{ CCI_REG8(0x3691), 0x44 },
++	{ CCI_REG8(0x3692), 0x55 },
++	{ CCI_REG8(0x3698), 0x86 },
++	{ CCI_REG8(0x3699), 0x8d },
++	{ CCI_REG8(0x369a), 0x99 },
++	{ CCI_REG8(0x369b), 0xb7 },
++	{ CCI_REG8(0x369c), 0x0f },
++	{ CCI_REG8(0x369d), 0x1f },
++	{ CCI_REG8(0x36a2), 0x09 },
++	{ CCI_REG8(0x36a3), 0x0b },
++	{ CCI_REG8(0x36a4), 0x0f },
++	{ CCI_REG8(0x36b0), 0x48 },
++	{ CCI_REG8(0x36b1), 0x38 },
++	{ CCI_REG8(0x36b2), 0x41 },
++	{ CCI_REG8(0x370f), 0x01 },
++	{ CCI_REG8(0x3724), 0xc1 },
++	{ CCI_REG8(0x3771), 0x07 },
++	{ CCI_REG8(0x3772), 0x03 },
++	{ CCI_REG8(0x3773), 0x63 },
++	{ CCI_REG8(0x377a), 0x08 },
++	{ CCI_REG8(0x377b), 0x0f },
++	{ CCI_REG8(0x3901), 0x04 },
++	{ CCI_REG8(0x3903), 0xa0 },
++	{ CCI_REG8(0x3905), 0x8d },
++	{ CCI_REG8(0x391d), 0x01 },
++	{ CCI_REG8(0x3926), 0x23 },
++	{ CCI_REG8(0x393f), 0x80 },
++	{ CCI_REG8(0x3940), 0x00 },
++	{ CCI_REG8(0x3941), 0x00 },
++	{ CCI_REG8(0x3942), 0x00 },
++	{ CCI_REG8(0x3943), 0x63 },
++	{ CCI_REG8(0x3944), 0x5f },
++	{ CCI_REG8(0x3c04), 0x01 },
++	{ CCI_REG8(0x3e00), 0x01 },
++	{ CCI_REG8(0x3e01), 0x38 },
++	{ CCI_REG8(0x3e02), 0x00 },
++	{ CCI_REG8(0x4401), 0x13 },
++	{ CCI_REG8(0x4402), 0x03 },
++	{ CCI_REG8(0x4403), 0x0e },
++	{ CCI_REG8(0x4404), 0x28 },
++	{ CCI_REG8(0x4405), 0x34 },
++	{ CCI_REG8(0x4407), 0x0e },
++	{ CCI_REG8(0x440c), 0x42 },
++	{ CCI_REG8(0x440d), 0x42 },
++	{ CCI_REG8(0x440e), 0x32 },
++	{ CCI_REG8(0x440f), 0x53 },
++	{ CCI_REG8(0x4412), 0x01 },
++	{ CCI_REG8(0x4424), 0x01 },
++	{ CCI_REG8(0x442d), 0x00 },
++	{ CCI_REG8(0x442e), 0x00 },
++	{ CCI_REG8(0x4509), 0x28 },
++	{ CCI_REG8(0x450d), 0x18 },
++	{ CCI_REG8(0x451d), 0xc8 },
++	{ CCI_REG8(0x4526), 0x09 },
++	{ CCI_REG8(0x4819), 0x0b },
++	{ CCI_REG8(0x481b), 0x07 },
++	{ CCI_REG8(0x481d), 0x18 },
++	{ CCI_REG8(0x481f), 0x05 },
++	{ CCI_REG8(0x4821), 0x0c },
++	{ CCI_REG8(0x4823), 0x06 },
++	{ CCI_REG8(0x4825), 0x05 },
++	{ CCI_REG8(0x4827), 0x06 },
++	{ CCI_REG8(0x4829), 0x09 },
++	{ CCI_REG8(0x5000), 0x0e },
++	{ CCI_REG8(0x550e), 0x00 },
++	{ CCI_REG8(0x550f), 0xbc },
++	{ CCI_REG8(0x5780), 0x66 },
++	{ CCI_REG8(0x578d), 0x40 },
++	{ CCI_REG8(0x57aa), 0xeb },
++	{ CCI_REG8(0x3221), 0x66 },
++};
++/* decoded=135 consumed=0x1518/0x1518 */
++
++/* SC820CS sensormodule pid 0x1e4, decoded from Android front-camera blob. */
++static const struct cci_reg_sequence sc820cs_y700_mode_3264x1836_regs[] = {
++	{ CCI_REG8(0x0103), 0x01 },
++	{ CCI_REG8(0x36e9), 0x80 },
++	{ CCI_REG8(0x37f9), 0x80 },
++	{ CCI_REG8(0x36ea), 0x13 },
++	{ CCI_REG8(0x36eb), 0x0c },
++	{ CCI_REG8(0x36ec), 0x5a },
++	{ CCI_REG8(0x36ed), 0x18 },
++	{ CCI_REG8(0x37fa), 0x0b },
++	{ CCI_REG8(0x37fb), 0x71 },
++	{ CCI_REG8(0x37fc), 0x10 },
++	{ CCI_REG8(0x37fd), 0x28 },
++	{ CCI_REG8(0x36e9), 0x04 },
++	{ CCI_REG8(0x37f9), 0x00 },
++	{ CCI_REG8(0x301f), 0x42 },
++	{ CCI_REG8(0x3200), 0x00 },
++	{ CCI_REG8(0x3201), 0x00 },
++	{ CCI_REG8(0x3202), 0x01 },
++	{ CCI_REG8(0x3203), 0x32 },
++	{ CCI_REG8(0x3204), 0x0c },
++	{ CCI_REG8(0x3205), 0xc7 },
++	{ CCI_REG8(0x3206), 0x08 },
++	{ CCI_REG8(0x3207), 0x6d },
++	{ CCI_REG8(0x3208), 0x0c },
++	{ CCI_REG8(0x3209), 0xc0 },
++	{ CCI_REG8(0x320a), 0x07 },
++	{ CCI_REG8(0x320b), 0x2c },
++	{ CCI_REG8(0x3210), 0x00 },
++	{ CCI_REG8(0x3211), 0x04 },
++	{ CCI_REG8(0x3212), 0x00 },
++	{ CCI_REG8(0x3213), 0x08 },
++	{ CCI_REG8(0x3270), 0x00 },
++	{ CCI_REG8(0x3271), 0x00 },
++	{ CCI_REG8(0x3272), 0x00 },
++	{ CCI_REG8(0x3273), 0x03 },
++	{ CCI_REG8(0x3301), 0x08 },
++	{ CCI_REG8(0x3303), 0x10 },
++	{ CCI_REG8(0x3306), 0x84 },
++	{ CCI_REG8(0x3309), 0x88 },
++	{ CCI_REG8(0x330a), 0x01 },
++	{ CCI_REG8(0x330b), 0x0c },
++	{ CCI_REG8(0x330c), 0x10 },
++	{ CCI_REG8(0x330d), 0x18 },
++	{ CCI_REG8(0x330e), 0x30 },
++	{ CCI_REG8(0x3314), 0x15 },
++	{ CCI_REG8(0x331f), 0x79 },
++	{ CCI_REG8(0x3326), 0x0e },
++	{ CCI_REG8(0x3327), 0x0a },
++	{ CCI_REG8(0x3329), 0x0b },
++	{ CCI_REG8(0x3333), 0x10 },
++	{ CCI_REG8(0x3334), 0x40 },
++	{ CCI_REG8(0x335d), 0x60 },
++	{ CCI_REG8(0x3364), 0x56 },
++	{ CCI_REG8(0x336c), 0xce },
++	{ CCI_REG8(0x3390), 0x08 },
++	{ CCI_REG8(0x3391), 0x09 },
++	{ CCI_REG8(0x3392), 0x0f },
++	{ CCI_REG8(0x3393), 0x10 },
++	{ CCI_REG8(0x3394), 0x20 },
++	{ CCI_REG8(0x3395), 0x28 },
++	{ CCI_REG8(0x33ad), 0x3c },
++	{ CCI_REG8(0x33af), 0x70 },
++	{ CCI_REG8(0x33b2), 0x70 },
++	{ CCI_REG8(0x33b3), 0x40 },
++	{ CCI_REG8(0x349f), 0x1e },
++	{ CCI_REG8(0x34a6), 0x09 },
++	{ CCI_REG8(0x34a7), 0x0f },
++	{ CCI_REG8(0x34a8), 0x30 },
++	{ CCI_REG8(0x34a9), 0x20 },
++	{ CCI_REG8(0x34f8), 0x1f },
++	{ CCI_REG8(0x34f9), 0x08 },
++	{ CCI_REG8(0x3637), 0x43 },
++	{ CCI_REG8(0x363c), 0x8d },
++	{ CCI_REG8(0x3670), 0x4a },
++	{ CCI_REG8(0x3674), 0xf6 },
++	{ CCI_REG8(0x3675), 0xdc },
++	{ CCI_REG8(0x3676), 0xcc },
++	{ CCI_REG8(0x367c), 0x09 },
++	{ CCI_REG8(0x367d), 0x0f },
++	{ CCI_REG8(0x3690), 0x34 },
++	{ CCI_REG8(0x3691), 0x44 },
++	{ CCI_REG8(0x3692), 0x55 },
++	{ CCI_REG8(0x3698), 0x86 },
++	{ CCI_REG8(0x3699), 0x8d },
++	{ CCI_REG8(0x369a), 0x99 },
++	{ CCI_REG8(0x369b), 0xb7 },
++	{ CCI_REG8(0x369c), 0x0f },
++	{ CCI_REG8(0x369d), 0x1f },
++	{ CCI_REG8(0x36a2), 0x09 },
++	{ CCI_REG8(0x36a3), 0x0b },
++	{ CCI_REG8(0x36a4), 0x0f },
++	{ CCI_REG8(0x36b0), 0x48 },
++	{ CCI_REG8(0x36b1), 0x38 },
++	{ CCI_REG8(0x36b2), 0x41 },
++	{ CCI_REG8(0x370f), 0x01 },
++	{ CCI_REG8(0x3724), 0xc1 },
++	{ CCI_REG8(0x3771), 0x07 },
++	{ CCI_REG8(0x3772), 0x03 },
++	{ CCI_REG8(0x3773), 0x63 },
++	{ CCI_REG8(0x377a), 0x08 },
++	{ CCI_REG8(0x377b), 0x0f },
++	{ CCI_REG8(0x3901), 0x04 },
++	{ CCI_REG8(0x3903), 0xa0 },
++	{ CCI_REG8(0x3905), 0x8d },
++	{ CCI_REG8(0x391d), 0x01 },
++	{ CCI_REG8(0x3926), 0x23 },
++	{ CCI_REG8(0x393f), 0x80 },
++	{ CCI_REG8(0x3940), 0x00 },
++	{ CCI_REG8(0x3941), 0x00 },
++	{ CCI_REG8(0x3942), 0x00 },
++	{ CCI_REG8(0x3943), 0x63 },
++	{ CCI_REG8(0x3944), 0x5f },
++	{ CCI_REG8(0x3c04), 0x01 },
++	{ CCI_REG8(0x3e00), 0x01 },
++	{ CCI_REG8(0x3e01), 0x38 },
++	{ CCI_REG8(0x3e02), 0x00 },
++	{ CCI_REG8(0x4401), 0x13 },
++	{ CCI_REG8(0x4402), 0x03 },
++	{ CCI_REG8(0x4403), 0x0e },
++	{ CCI_REG8(0x4404), 0x28 },
++	{ CCI_REG8(0x4405), 0x34 },
++	{ CCI_REG8(0x4407), 0x0e },
++	{ CCI_REG8(0x440c), 0x42 },
++	{ CCI_REG8(0x440d), 0x42 },
++	{ CCI_REG8(0x440e), 0x32 },
++	{ CCI_REG8(0x440f), 0x53 },
++	{ CCI_REG8(0x4412), 0x01 },
++	{ CCI_REG8(0x4424), 0x01 },
++	{ CCI_REG8(0x442d), 0x00 },
++	{ CCI_REG8(0x442e), 0x00 },
++	{ CCI_REG8(0x4509), 0x28 },
++	{ CCI_REG8(0x450d), 0x18 },
++	{ CCI_REG8(0x451d), 0xc8 },
++	{ CCI_REG8(0x4526), 0x09 },
++	{ CCI_REG8(0x4819), 0x0b },
++	{ CCI_REG8(0x481b), 0x07 },
++	{ CCI_REG8(0x481d), 0x18 },
++	{ CCI_REG8(0x481f), 0x05 },
++	{ CCI_REG8(0x4821), 0x0c },
++	{ CCI_REG8(0x4823), 0x06 },
++	{ CCI_REG8(0x4825), 0x05 },
++	{ CCI_REG8(0x4827), 0x06 },
++	{ CCI_REG8(0x4829), 0x09 },
++	{ CCI_REG8(0x5000), 0x0e },
++	{ CCI_REG8(0x550e), 0x00 },
++	{ CCI_REG8(0x550f), 0xbc },
++	{ CCI_REG8(0x5780), 0x66 },
++	{ CCI_REG8(0x578d), 0x40 },
++	{ CCI_REG8(0x57aa), 0xeb },
++	{ CCI_REG8(0x3221), 0x66 },
++};
++/* decoded=149 consumed=0x1748/0x1748 */
++
++#endif /* SC820CS_Y700_REGS_H */
+diff --git a/drivers/media/i2c/y700-smartsens.c b/drivers/media/i2c/y700-smartsens.c
+new file mode 100644
+index 000000000..49d4d45cf
+--- /dev/null
++++ b/drivers/media/i2c/y700-smartsens.c
+@@ -0,0 +1,1067 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Minimal Lenovo Y700 SmartSens sensor bring-up driver.
++ */
++
++#include <linux/array_size.h>
++#include <linux/clk.h>
++#include <linux/container_of.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/gpio/consumer.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/mod_devicetable.h>
++#include <linux/minmax.h>
++#include <linux/pm_runtime.h>
++#include <linux/property.h>
++#include <linux/regulator/consumer.h>
++#include <linux/types.h>
++#include <linux/units.h>
++
++#include <media/v4l2-cci.h>
++#include <media/v4l2-common.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#define Y700_SS_CHIP_ID_REG	CCI_REG16(0x3107)
++#define Y700_SS_STREAM_REG	CCI_REG8(0x0100)
++#define Y700_SS_DEFAULT_CLK_FREQ 19200000
++#define Y700_SS_MBUS_CODE	MEDIA_BUS_FMT_SBGGR10_1X10
++#define Y700_SS_RGB_DEPTH	10
++#define Y700_SS_MAX_SUPPLIES	4
++#define Y700_SS_SLEEP_US	(2 * USEC_PER_MSEC)
++#define Y700_SS_EXPOSURE_MIN	1
++#define Y700_SS_EXPOSURE_MARGIN	6
++#define Y700_SS_ANALOGUE_GAIN_MIN	1024
++#define Y700_SS_ANALOGUE_GAIN_MAX	16384
++#define Y700_SS_ANALOGUE_GAIN_DEFAULT	1024
++#define SC820CS_LDO3_SUPPLY_INDEX	2
++#define SC820CS_DEFAULT_LDO3_UV		1800000
++#define SC820CS_LDO3_UV		2784000
++
++enum y700_ss_model {
++	Y700_SS_SC202CS,
++	Y700_SS_SC820CS,
++};
++
++struct y700_ss_reg_list {
++	u32 num_of_regs;
++	const struct cci_reg_sequence *regs;
++};
++
++#include "sc202cs-y700-regs.h"
++#include "sc820cs-y700-regs.h"
++
++static const struct cci_reg_sequence y700_ss_stream_on_regs[] = {
++	{ Y700_SS_STREAM_REG, 0x01 },
++};
++
++static const struct cci_reg_sequence y700_ss_stream_off_regs[] = {
++	{ Y700_SS_STREAM_REG, 0x00 },
++};
++
++static const char * const sc820cs_test_pattern_menu[] = {
++	"Disabled",
++	"Black",
++};
++
++static const struct cci_reg_sequence sc820cs_test_pattern_disabled_regs[] = {
++	{ CCI_REG8(0x4501), 0xc4 },
++};
++
++static const struct cci_reg_sequence sc820cs_test_pattern_black_regs[] = {
++	{ CCI_REG8(0x3337), 0x30 },
++	{ CCI_REG8(0x391f), 0xc8 },
++	{ CCI_REG8(0x5000), 0x08 },
++	{ CCI_REG8(0x3e08), 0x00 },
++	{ CCI_REG8(0x3e07), 0x80 },
++	{ CCI_REG8(0x4501), 0x00 },
++	{ CCI_REG8(0x4502), 0x00 },
++};
++
++struct y700_ss_mode {
++	u32 width;
++	u32 height;
++	u32 hts;
++	u32 vts_def;
++	u32 exposure_def;
++	const struct y700_ss_reg_list reg_list;
++	const struct y700_ss_reg_list stream_on_list;
++	const struct y700_ss_reg_list stream_off_list;
++};
++
++struct y700_ss_reset_step {
++	unsigned int value;
++	unsigned int delay_us;
++};
++
++struct y700_ss_gain_step {
++	u32 gain;
++	u8 coarse;
++};
++
++struct y700_ss_info {
++	const char *name;
++	enum y700_ss_model model;
++	u32 chip_id;
++	const char * const *supply_names;
++	const unsigned int *supply_delays_us;
++	unsigned int num_supplies;
++	const struct y700_ss_reset_step *reset_steps;
++	unsigned int num_reset_steps;
++	const struct y700_ss_mode *mode;
++	const struct y700_ss_mode *modes;
++	unsigned int num_modes;
++	unsigned int data_lanes;
++	const s64 *link_freq_menu_items;
++	unsigned int num_link_freqs;
++};
++
++struct y700_ss {
++	struct device *dev;
++	const struct y700_ss_info *info;
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++
++	struct clk *xclk;
++	struct regulator_bulk_data supplies[Y700_SS_MAX_SUPPLIES];
++	struct gpio_desc *reset_gpio;
++
++	struct v4l2_ctrl_handler ctrls;
++	struct v4l2_ctrl *link_freq;
++	struct v4l2_ctrl *hblank;
++	struct v4l2_ctrl *vblank;
++	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *analogue_gain;
++	struct v4l2_ctrl *test_pattern;
++
++	struct regmap *regmap;
++	unsigned long link_freq_bitmap;
++	const struct y700_ss_mode *cur_mode;
++};
++
++static const s64 y700_ss_link_freq_menu_items[] = {
++	560 * HZ_PER_MHZ,
++};
++
++static const s64 sc820cs_y700_link_freq_menu_items[] = {
++	364800000,
++	560 * HZ_PER_MHZ,
++};
++
++static const char * const sc202cs_supply_names[] = {
++	"ldo7",
++	"ldo6",
++};
++
++static const unsigned int sc202cs_supply_delays_us[] = {
++	USEC_PER_MSEC,
++	USEC_PER_MSEC,
++};
++
++static const struct y700_ss_reset_step sc202cs_reset_steps[] = {
++	{ 0, 2 * USEC_PER_MSEC },
++	{ 1, 2 * USEC_PER_MSEC },
++	{ 0, 5 * USEC_PER_MSEC },
++};
++
++static const char * const sc820cs_supply_names[] = {
++	"ldo7",
++	"ldo2",
++	"ldo3",
++};
++
++static const unsigned int sc820cs_supply_delays_us[] = {
++	USEC_PER_MSEC,
++	USEC_PER_MSEC,
++	2 * USEC_PER_MSEC,
++};
++
++static const struct y700_ss_reset_step sc820cs_reset_steps[] = {
++	{ 0, 5 * USEC_PER_MSEC },
++};
++
++static const struct y700_ss_mode sc202cs_modes[] = {
++{
++	.width = 1600,
++	.height = 1200,
++	.hts = 1912,
++	.vts_def = 1242,
++	.exposure_def = 0x4d4,
++	.reg_list = {
++		.num_of_regs = ARRAY_SIZE(sc202cs_y700_mode_1600x1200_regs),
++		.regs = sc202cs_y700_mode_1600x1200_regs,
++	},
++	.stream_on_list = {
++		.num_of_regs = ARRAY_SIZE(y700_ss_stream_on_regs),
++		.regs = y700_ss_stream_on_regs,
++	},
++	.stream_off_list = {
++		.num_of_regs = ARRAY_SIZE(y700_ss_stream_off_regs),
++		.regs = y700_ss_stream_off_regs,
++	},
++},
++};
++
++static const struct y700_ss_mode sc820cs_modes[] = {
++{
++	.width = 3264,
++	.height = 2448,
++	.hts = 3888,
++	.vts_def = 2500,
++	.exposure_def = 750,
++	.reg_list = {
++		.num_of_regs = ARRAY_SIZE(sc820cs_y700_mode_3264x2448_regs),
++		.regs = sc820cs_y700_mode_3264x2448_regs,
++	},
++	.stream_on_list = {
++		.num_of_regs = ARRAY_SIZE(y700_ss_stream_on_regs),
++		.regs = y700_ss_stream_on_regs,
++	},
++	.stream_off_list = {
++		.num_of_regs = ARRAY_SIZE(y700_ss_stream_off_regs),
++		.regs = y700_ss_stream_off_regs,
++	},
++},
++{
++	.width = 3264,
++	.height = 1836,
++	.hts = 3888,
++	.vts_def = 2500,
++	.exposure_def = 750,
++	.reg_list = {
++		.num_of_regs = ARRAY_SIZE(sc820cs_y700_mode_3264x1836_regs),
++		.regs = sc820cs_y700_mode_3264x1836_regs,
++	},
++	.stream_on_list = {
++		.num_of_regs = ARRAY_SIZE(y700_ss_stream_on_regs),
++		.regs = y700_ss_stream_on_regs,
++	},
++	.stream_off_list = {
++		.num_of_regs = ARRAY_SIZE(y700_ss_stream_off_regs),
++		.regs = y700_ss_stream_off_regs,
++	},
++},
++{
++	.width = 1632,
++	.height = 1224,
++	.hts = 3888,
++	.vts_def = 2500,
++	.exposure_def = 750,
++	.reg_list = {
++		.num_of_regs = ARRAY_SIZE(sc820cs_y700_mode_1632x1224_regs),
++		.regs = sc820cs_y700_mode_1632x1224_regs,
++	},
++	.stream_on_list = {
++		.num_of_regs = ARRAY_SIZE(y700_ss_stream_on_regs),
++		.regs = y700_ss_stream_on_regs,
++	},
++	.stream_off_list = {
++		.num_of_regs = ARRAY_SIZE(y700_ss_stream_off_regs),
++		.regs = y700_ss_stream_off_regs,
++	},
++},
++};
++
++static const struct y700_ss_info sc202cs_info = {
++	.name = "sc202cs",
++	.model = Y700_SS_SC202CS,
++	.chip_id = 0xeb52,
++	.supply_names = sc202cs_supply_names,
++	.supply_delays_us = sc202cs_supply_delays_us,
++	.num_supplies = ARRAY_SIZE(sc202cs_supply_names),
++	.reset_steps = sc202cs_reset_steps,
++	.num_reset_steps = ARRAY_SIZE(sc202cs_reset_steps),
++	.mode = &sc202cs_modes[0],
++	.modes = sc202cs_modes,
++	.num_modes = ARRAY_SIZE(sc202cs_modes),
++	.data_lanes = 1,
++	.link_freq_menu_items = y700_ss_link_freq_menu_items,
++	.num_link_freqs = ARRAY_SIZE(y700_ss_link_freq_menu_items),
++};
++
++static const struct y700_ss_info sc820cs_info = {
++	.name = "sc820cs",
++	.model = Y700_SS_SC820CS,
++	.chip_id = 0xd154,
++	.supply_names = sc820cs_supply_names,
++	.supply_delays_us = sc820cs_supply_delays_us,
++	.num_supplies = ARRAY_SIZE(sc820cs_supply_names),
++	.reset_steps = sc820cs_reset_steps,
++	.num_reset_steps = ARRAY_SIZE(sc820cs_reset_steps),
++	.mode = &sc820cs_modes[0],
++	.modes = sc820cs_modes,
++	.num_modes = ARRAY_SIZE(sc820cs_modes),
++	.data_lanes = 4,
++	.link_freq_menu_items = sc820cs_y700_link_freq_menu_items,
++	.num_link_freqs = ARRAY_SIZE(sc820cs_y700_link_freq_menu_items),
++};
++
++static inline struct y700_ss *to_y700_ss(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct y700_ss, sd);
++}
++
++static const struct y700_ss_mode *y700_ss_cur_mode(struct y700_ss *sensor)
++{
++	return sensor->cur_mode ?: sensor->info->mode;
++}
++
++static u64 y700_ss_to_pixel_rate(const struct y700_ss_info *info)
++{
++	u64 pixel_rate = info->link_freq_menu_items[0] * 2 * info->data_lanes;
++
++	return div_u64(pixel_rate, Y700_SS_RGB_DEPTH);
++}
++
++static unsigned int y700_ss_sc820cs_ldo3_target_uv(struct y700_ss *sensor)
++{
++	if (sensor->info->model != Y700_SS_SC820CS)
++		return 0;
++
++	return SC820CS_LDO3_UV;
++}
++
++static int y700_ss_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct y700_ss *sensor = to_y700_ss(sd);
++	const struct y700_ss_info *info = sensor->info;
++	unsigned int ldo3_uv = y700_ss_sc820cs_ldo3_target_uv(sensor);
++	unsigned int num_enabled = 0;
++	int ret, i;
++
++	for (i = 0; i < info->num_supplies; i++) {
++		if (ldo3_uv && i == SC820CS_LDO3_SUPPLY_INDEX) {
++			ret = regulator_set_voltage(sensor->supplies[i].consumer,
++						    ldo3_uv, ldo3_uv);
++			if (ret)
++				goto disable_supplies;
++		}
++
++		ret = regulator_enable(sensor->supplies[i].consumer);
++		if (ret)
++			goto disable_supplies;
++		num_enabled++;
++
++		fsleep(info->supply_delays_us[i]);
++	}
++
++	for (i = 0; i < info->num_reset_steps; i++) {
++		gpiod_set_value_cansleep(sensor->reset_gpio,
++					 info->reset_steps[i].value);
++		fsleep(info->reset_steps[i].delay_us);
++	}
++
++	ret = clk_prepare_enable(sensor->xclk);
++	if (ret)
++		goto assert_reset;
++
++	fsleep(5 * USEC_PER_MSEC);
++
++	return 0;
++
++assert_reset:
++	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
++disable_supplies:
++	while (num_enabled)
++		regulator_disable(sensor->supplies[--num_enabled].consumer);
++
++	return ret;
++}
++
++static int y700_ss_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct y700_ss *sensor = to_y700_ss(sd);
++	unsigned int ldo3_uv = y700_ss_sc820cs_ldo3_target_uv(sensor);
++	int ret;
++	int i;
++
++	clk_disable_unprepare(sensor->xclk);
++	gpiod_set_value_cansleep(sensor->reset_gpio, 1);
++	fsleep(Y700_SS_SLEEP_US);
++
++	for (i = sensor->info->num_supplies - 1; i >= 0; i--)
++		regulator_disable(sensor->supplies[i].consumer);
++
++	if (ldo3_uv) {
++		ret = regulator_set_voltage(
++			sensor->supplies[SC820CS_LDO3_SUPPLY_INDEX].consumer,
++			SC820CS_DEFAULT_LDO3_UV, SC820CS_DEFAULT_LDO3_UV);
++		if (ret)
++			dev_warn(dev, "failed to restore SC820CS ldo3 voltage: %d\n",
++				 ret);
++	}
++
++	return 0;
++}
++
++static int y700_ss_enum_mbus_code(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index)
++		return -EINVAL;
++
++	code->code = Y700_SS_MBUS_CODE;
++	return 0;
++}
++
++static int y700_ss_enum_frame_size(struct v4l2_subdev *sd,
++				   struct v4l2_subdev_state *state,
++				   struct v4l2_subdev_frame_size_enum *fse)
++{
++	struct y700_ss *sensor = to_y700_ss(sd);
++	const struct y700_ss_mode *mode;
++
++	if (fse->code != Y700_SS_MBUS_CODE ||
++	    fse->index >= sensor->info->num_modes)
++		return -EINVAL;
++
++	mode = &sensor->info->modes[fse->index];
++
++	fse->min_width = mode->width;
++	fse->max_width = mode->width;
++	fse->min_height = mode->height;
++	fse->max_height = mode->height;
++
++	return 0;
++}
++
++static int y700_ss_update_ctrl_ranges(struct y700_ss *sensor,
++				      const struct y700_ss_mode *mode)
++{
++	s64 hblank = mode->hts - mode->width;
++	s64 vblank = mode->vts_def - mode->height;
++	int exposure_max = mode->vts_def - Y700_SS_EXPOSURE_MARGIN;
++	int ret;
++
++	ret = __v4l2_ctrl_modify_range(sensor->hblank, hblank, hblank, 1,
++				       hblank);
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_modify_range(sensor->vblank, vblank, vblank, 1,
++				       vblank);
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_modify_range(sensor->exposure,
++				       Y700_SS_EXPOSURE_MIN, exposure_max,
++				       1, min_t(int, mode->exposure_def,
++						exposure_max));
++	if (ret)
++		return ret;
++
++	return __v4l2_ctrl_s_ctrl(sensor->exposure,
++				  min_t(int, sensor->exposure->val,
++					exposure_max));
++}
++
++static void y700_ss_update_pad_format(const struct y700_ss_mode *mode,
++				      struct v4l2_mbus_framefmt *fmt)
++{
++	fmt->width = mode->width;
++	fmt->height = mode->height;
++	fmt->code = Y700_SS_MBUS_CODE;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_RAW;
++	fmt->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(fmt->colorspace);
++	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
++}
++
++static int y700_ss_set_format(struct v4l2_subdev *sd,
++			      struct v4l2_subdev_state *state,
++			      struct v4l2_subdev_format *fmt)
++{
++	struct y700_ss *sensor = to_y700_ss(sd);
++	struct v4l2_mbus_framefmt *mbus_fmt;
++	const struct y700_ss_mode *mode;
++	struct v4l2_rect *crop;
++
++	mode = v4l2_find_nearest_size(sensor->info->modes,
++				      sensor->info->num_modes,
++				      width, height,
++				      fmt->format.width, fmt->format.height);
++
++	y700_ss_update_pad_format(mode, &fmt->format);
++
++	crop = v4l2_subdev_state_get_crop(state, 0);
++	crop->width = fmt->format.width;
++	crop->height = fmt->format.height;
++
++	mbus_fmt = v4l2_subdev_state_get_format(state, 0);
++	*mbus_fmt = fmt->format;
++
++	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
++		sensor->cur_mode = mode;
++		return y700_ss_update_ctrl_ranges(sensor, mode);
++	}
++
++	return 0;
++}
++
++static int y700_ss_get_selection(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_selection *sel)
++{
++	struct y700_ss *sensor = to_y700_ss(sd);
++	const struct y700_ss_mode *mode = y700_ss_cur_mode(sensor);
++
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP:
++		sel->r = *v4l2_subdev_state_get_crop(state, 0);
++		break;
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		sel->r.left = 0;
++		sel->r.top = 0;
++		sel->r.width = mode->width;
++		sel->r.height = mode->height;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int y700_ss_init_state(struct v4l2_subdev *sd,
++			      struct v4l2_subdev_state *state)
++{
++	struct v4l2_subdev_format fmt = {
++		.which = V4L2_SUBDEV_FORMAT_TRY,
++		.pad = 0,
++	};
++
++	y700_ss_update_pad_format(y700_ss_cur_mode(to_y700_ss(sd)),
++				  &fmt.format);
++	return y700_ss_set_format(sd, state, &fmt);
++}
++
++static int y700_ss_start_streaming(struct y700_ss *sensor)
++{
++	const struct y700_ss_mode *mode = y700_ss_cur_mode(sensor);
++	int ret;
++
++	ret = pm_runtime_resume_and_get(sensor->dev);
++	if (ret < 0)
++		return ret;
++
++	ret = cci_multi_reg_write(sensor->regmap, mode->reg_list.regs,
++				  mode->reg_list.num_of_regs, NULL);
++	if (ret)
++		goto err_rpm_put;
++
++	ret = __v4l2_ctrl_handler_setup(&sensor->ctrls);
++	if (ret)
++		goto err_rpm_put;
++
++	ret = cci_multi_reg_write(sensor->regmap, mode->stream_on_list.regs,
++				  mode->stream_on_list.num_of_regs, NULL);
++	if (ret)
++		goto err_rpm_put;
++
++	return 0;
++
++err_rpm_put:
++	pm_runtime_put(sensor->dev);
++	return ret;
++}
++
++static int y700_ss_stop_streaming(struct y700_ss *sensor)
++{
++	const struct y700_ss_mode *mode = y700_ss_cur_mode(sensor);
++	int ret;
++
++	ret = cci_multi_reg_write(sensor->regmap, mode->stream_off_list.regs,
++				  mode->stream_off_list.num_of_regs, NULL);
++	if (ret)
++		dev_err(sensor->dev, "failed to stop stream: %d\n", ret);
++
++	pm_runtime_put(sensor->dev);
++	return ret;
++}
++
++static int y700_ss_s_stream(struct v4l2_subdev *sd, int enable)
++{
++	struct y700_ss *sensor = to_y700_ss(sd);
++	struct v4l2_subdev_state *state;
++	int ret;
++
++	state = v4l2_subdev_lock_and_get_active_state(sd);
++	ret = enable ? y700_ss_start_streaming(sensor) :
++		       y700_ss_stop_streaming(sensor);
++	v4l2_subdev_unlock_state(state);
++
++	return ret;
++}
++
++static const struct v4l2_subdev_video_ops y700_ss_video_ops = {
++	.s_stream = y700_ss_s_stream,
++};
++
++static const struct v4l2_subdev_pad_ops y700_ss_pad_ops = {
++	.enum_mbus_code = y700_ss_enum_mbus_code,
++	.enum_frame_size = y700_ss_enum_frame_size,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.set_fmt = y700_ss_set_format,
++	.get_selection = y700_ss_get_selection,
++};
++
++static const struct v4l2_subdev_ops y700_ss_subdev_ops = {
++	.video = &y700_ss_video_ops,
++	.pad = &y700_ss_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops y700_ss_internal_ops = {
++	.init_state = y700_ss_init_state,
++};
++
++static const struct y700_ss_gain_step sc202cs_gain_steps[] = {
++	{ 1024, 0x00 },
++	{ 2048, 0x01 },
++	{ 4096, 0x03 },
++	{ 8192, 0x07 },
++	{ 16384, 0x0f },
++};
++
++static const struct y700_ss_gain_step sc820cs_gain_steps[] = {
++	{ 1024, 0x00 },
++	{ 2048, 0x08 },
++	{ 4096, 0x09 },
++	{ 8192, 0x0b },
++	{ 16384, 0x0f },
++};
++
++static const struct y700_ss_gain_step *
++y700_ss_find_gain_step(const struct y700_ss_gain_step *steps,
++		       unsigned int num_steps, u32 gain)
++{
++	unsigned int i;
++
++	for (i = num_steps - 1; i > 0; i--) {
++		if (gain >= steps[i].gain)
++			break;
++	}
++
++	return &steps[i];
++}
++
++static u8 y700_ss_fine_gain(u32 gain, const struct y700_ss_gain_step *step)
++{
++	u32 fine = (gain * 128 + step->gain / 2) / step->gain;
++
++	return clamp_val(fine, 0, 0xff);
++}
++
++static int y700_ss_set_sc202cs_exposure(struct y700_ss *sensor, u32 exposure)
++{
++	struct cci_reg_sequence regs[] = {
++		{ CCI_REG8(0x3e00), (exposure >> 12) & 0x0f },
++		{ CCI_REG8(0x3e01), (exposure >> 4) & 0xff },
++		{ CCI_REG8(0x3e02), (exposure & 0x0f) << 4 },
++	};
++
++	return cci_multi_reg_write(sensor->regmap, regs, ARRAY_SIZE(regs), NULL);
++}
++
++static int y700_ss_set_sc820cs_exposure(struct y700_ss *sensor, u32 exposure)
++{
++	u32 encoded = exposure * 2;
++	struct cci_reg_sequence regs[] = {
++		{ CCI_REG8(0x3e20), (encoded >> 20) & 0x0f },
++		{ CCI_REG8(0x3e00), (encoded >> 12) & 0xff },
++		{ CCI_REG8(0x3e01), (encoded >> 4) & 0xff },
++		{ CCI_REG8(0x3e02), (exposure & 0x07) << 5 },
++	};
++
++	return cci_multi_reg_write(sensor->regmap, regs, ARRAY_SIZE(regs), NULL);
++}
++
++static int y700_ss_set_sc202cs_gain(struct y700_ss *sensor, u32 gain)
++{
++	const struct y700_ss_gain_step *step;
++	struct cci_reg_sequence regs[2];
++
++	step = y700_ss_find_gain_step(sc202cs_gain_steps,
++				      ARRAY_SIZE(sc202cs_gain_steps), gain);
++
++	regs[0].reg = CCI_REG8(0x3e09);
++	regs[0].val = step->coarse;
++	regs[1].reg = CCI_REG8(0x3e07);
++	regs[1].val = y700_ss_fine_gain(gain, step);
++
++	return cci_multi_reg_write(sensor->regmap, regs, ARRAY_SIZE(regs), NULL);
++}
++
++static int y700_ss_set_sc820cs_gain(struct y700_ss *sensor, u32 gain)
++{
++	const struct y700_ss_gain_step *step;
++	struct cci_reg_sequence regs[2];
++
++	step = y700_ss_find_gain_step(sc820cs_gain_steps,
++				      ARRAY_SIZE(sc820cs_gain_steps), gain);
++
++	regs[0].reg = CCI_REG8(0x3e08);
++	regs[0].val = step->coarse;
++	regs[1].reg = CCI_REG8(0x3e07);
++	regs[1].val = y700_ss_fine_gain(gain, step);
++
++	return cci_multi_reg_write(sensor->regmap, regs, ARRAY_SIZE(regs), NULL);
++}
++
++static int y700_ss_set_exposure(struct y700_ss *sensor, u32 exposure)
++{
++	switch (sensor->info->model) {
++	case Y700_SS_SC202CS:
++		return y700_ss_set_sc202cs_exposure(sensor, exposure);
++	case Y700_SS_SC820CS:
++		return y700_ss_set_sc820cs_exposure(sensor, exposure);
++	}
++
++	return -EINVAL;
++}
++
++static int y700_ss_set_gain(struct y700_ss *sensor, u32 gain)
++{
++	switch (sensor->info->model) {
++	case Y700_SS_SC202CS:
++		return y700_ss_set_sc202cs_gain(sensor, gain);
++	case Y700_SS_SC820CS:
++		return y700_ss_set_sc820cs_gain(sensor, gain);
++	}
++
++	return -EINVAL;
++}
++
++static int y700_ss_set_test_pattern(struct y700_ss *sensor, u32 pattern)
++{
++	const struct cci_reg_sequence *regs;
++	unsigned int num_regs;
++
++	if (sensor->info->model != Y700_SS_SC820CS)
++		return 0;
++
++	switch (pattern) {
++	case 0:
++		regs = sc820cs_test_pattern_disabled_regs;
++		num_regs = ARRAY_SIZE(sc820cs_test_pattern_disabled_regs);
++		break;
++	case 1:
++		regs = sc820cs_test_pattern_black_regs;
++		num_regs = ARRAY_SIZE(sc820cs_test_pattern_black_regs);
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return cci_multi_reg_write(sensor->regmap, regs, num_regs, NULL);
++}
++
++static int y700_ss_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct y700_ss *sensor = container_of(ctrl->handler, struct y700_ss,
++					     ctrls);
++	int ret = 0;
++
++	if (!pm_runtime_get_if_in_use(sensor->dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_EXPOSURE:
++		ret = y700_ss_set_exposure(sensor, ctrl->val);
++		break;
++	case V4L2_CID_ANALOGUE_GAIN:
++		ret = y700_ss_set_gain(sensor, ctrl->val);
++		break;
++	case V4L2_CID_TEST_PATTERN:
++		ret = y700_ss_set_test_pattern(sensor, ctrl->val);
++		break;
++	default:
++		break;
++	}
++
++	pm_runtime_put(sensor->dev);
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops y700_ss_ctrl_ops = {
++	.s_ctrl = y700_ss_set_ctrl,
++};
++
++static int y700_ss_get_regulators(struct device *dev, struct y700_ss *sensor)
++{
++	unsigned int i;
++
++	for (i = 0; i < sensor->info->num_supplies; i++)
++		sensor->supplies[i].supply = sensor->info->supply_names[i];
++
++	return devm_regulator_bulk_get(dev, sensor->info->num_supplies,
++				       sensor->supplies);
++}
++
++static int y700_ss_parse_fwnode(struct y700_ss *sensor)
++{
++	struct device *dev = sensor->dev;
++	struct fwnode_handle *endpoint;
++	struct v4l2_fwnode_endpoint bus_cfg = {
++		.bus_type = V4L2_MBUS_CSI2_DPHY,
++	};
++	int ret;
++
++	endpoint = fwnode_graph_get_endpoint_by_id(dev_fwnode(dev), 0, 0,
++						   FWNODE_GRAPH_ENDPOINT_NEXT);
++	if (!endpoint)
++		return dev_err_probe(dev, -EINVAL, "endpoint node not found\n");
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(endpoint, &bus_cfg);
++	if (ret)
++		goto done;
++
++	ret = v4l2_link_freq_to_bitmap(dev, bus_cfg.link_frequencies,
++				       bus_cfg.nr_of_link_frequencies,
++				       sensor->info->link_freq_menu_items,
++				       sensor->info->num_link_freqs,
++				       &sensor->link_freq_bitmap);
++
++done:
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++	fwnode_handle_put(endpoint);
++	return ret;
++}
++
++static int y700_ss_init_controls(struct y700_ss *sensor)
++{
++	const struct y700_ss_mode *mode = sensor->info->mode;
++	struct v4l2_fwnode_device_properties props;
++	struct v4l2_ctrl_handler *ctrl_hdlr = &sensor->ctrls;
++	s64 hblank = mode->hts - mode->width;
++	u64 pixel_rate = y700_ss_to_pixel_rate(sensor->info);
++	int ret;
++
++	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 8);
++	if (ret)
++		return ret;
++
++	sensor->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr, &y700_ss_ctrl_ops,
++						  V4L2_CID_LINK_FREQ,
++						  sensor->info->num_link_freqs - 1,
++						  0,
++						  sensor->info->link_freq_menu_items);
++	if (sensor->link_freq)
++		sensor->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	v4l2_ctrl_new_std(ctrl_hdlr, &y700_ss_ctrl_ops, V4L2_CID_PIXEL_RATE,
++			  pixel_rate, pixel_rate, 1, pixel_rate);
++	sensor->hblank = v4l2_ctrl_new_std(ctrl_hdlr, &y700_ss_ctrl_ops,
++					   V4L2_CID_HBLANK,
++					   hblank, hblank, 1, hblank);
++	sensor->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &y700_ss_ctrl_ops,
++					   V4L2_CID_VBLANK,
++					   mode->vts_def - mode->height,
++					   mode->vts_def - mode->height, 1,
++					   mode->vts_def - mode->height);
++	sensor->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &y700_ss_ctrl_ops,
++					     V4L2_CID_EXPOSURE,
++					     Y700_SS_EXPOSURE_MIN,
++					     mode->vts_def - Y700_SS_EXPOSURE_MARGIN,
++					     1, mode->exposure_def);
++	sensor->analogue_gain =
++		v4l2_ctrl_new_std(ctrl_hdlr, &y700_ss_ctrl_ops,
++				  V4L2_CID_ANALOGUE_GAIN,
++				  Y700_SS_ANALOGUE_GAIN_MIN,
++				  Y700_SS_ANALOGUE_GAIN_MAX, 1,
++				  Y700_SS_ANALOGUE_GAIN_DEFAULT);
++	if (sensor->info->model == Y700_SS_SC820CS)
++		sensor->test_pattern =
++			v4l2_ctrl_new_std_menu_items(ctrl_hdlr,
++						     &y700_ss_ctrl_ops,
++						     V4L2_CID_TEST_PATTERN,
++						     ARRAY_SIZE(sc820cs_test_pattern_menu) - 1,
++						     0, 0,
++						     sc820cs_test_pattern_menu);
++
++	ret = v4l2_fwnode_device_parse(sensor->dev, &props);
++	if (ret)
++		goto error_ctrls;
++
++	ret = v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &y700_ss_ctrl_ops,
++					      &props);
++	if (ret)
++		goto error_ctrls;
++
++	if (ctrl_hdlr->error) {
++		ret = ctrl_hdlr->error;
++		goto error_ctrls;
++	}
++
++	sensor->sd.ctrl_handler = ctrl_hdlr;
++	return 0;
++
++error_ctrls:
++	v4l2_ctrl_handler_free(ctrl_hdlr);
++	return ret;
++}
++
++static int y700_ss_identify_module(struct y700_ss *sensor)
++{
++	u64 val;
++	int ret;
++
++	ret = cci_read(sensor->regmap, Y700_SS_CHIP_ID_REG, &val, NULL);
++	if (ret)
++		return dev_err_probe(sensor->dev, ret, "failed to read chip id\n");
++
++	if (val != sensor->info->chip_id)
++		return dev_err_probe(sensor->dev, -ENXIO,
++				     "%s chip id mismatch: 0x%04x != 0x%04llx\n",
++				     sensor->info->name, sensor->info->chip_id,
++				     val);
++
++	dev_dbg(sensor->dev, "%s chip id: 0x%04llx\n",
++		sensor->info->name, val);
++
++	return 0;
++}
++
++static int y700_ss_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct y700_ss *sensor;
++	int ret;
++
++	sensor = devm_kzalloc(dev, sizeof(*sensor), GFP_KERNEL);
++	if (!sensor)
++		return -ENOMEM;
++
++	sensor->dev = dev;
++	sensor->info = device_get_match_data(dev);
++	if (!sensor->info)
++		return -EINVAL;
++	sensor->cur_mode = sensor->info->mode;
++
++	ret = y700_ss_parse_fwnode(sensor);
++	if (ret)
++		return ret;
++
++	sensor->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(sensor->regmap))
++		return dev_err_probe(dev, PTR_ERR(sensor->regmap),
++				     "failed to init CCI\n");
++
++	sensor->xclk = devm_v4l2_sensor_clk_get_legacy(dev, NULL, true,
++						       Y700_SS_DEFAULT_CLK_FREQ);
++	if (IS_ERR(sensor->xclk))
++		return dev_err_probe(dev, PTR_ERR(sensor->xclk),
++				     "failed to get xclk\n");
++
++	ret = y700_ss_get_regulators(dev, sensor);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get regulators\n");
++
++	sensor->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(sensor->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(sensor->reset_gpio),
++				     "failed to get reset gpio\n");
++
++	v4l2_i2c_subdev_init(&sensor->sd, client, &y700_ss_subdev_ops);
++	v4l2_i2c_subdev_set_name(&sensor->sd, client, sensor->info->name,
++				 NULL);
++	sensor->sd.internal_ops = &y700_ss_internal_ops;
++
++	ret = y700_ss_power_on(dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to power on sensor\n");
++
++	ret = y700_ss_identify_module(sensor);
++	if (ret)
++		goto err_power_off;
++
++	ret = y700_ss_init_controls(sensor);
++	if (ret)
++		goto err_power_off;
++
++	sensor->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	sensor->pad.flags = MEDIA_PAD_FL_SOURCE;
++	sensor->sd.dev = dev;
++	sensor->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++
++	ret = media_entity_pads_init(&sensor->sd.entity, 1, &sensor->pad);
++	if (ret)
++		goto err_ctrls_free;
++
++	sensor->sd.state_lock = sensor->ctrls.lock;
++	ret = v4l2_subdev_init_finalize(&sensor->sd);
++	if (ret)
++		goto err_media_cleanup;
++
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++	pm_runtime_set_autosuspend_delay(dev, 1000);
++	pm_runtime_use_autosuspend(dev);
++	pm_runtime_idle(dev);
++
++	ret = v4l2_async_register_subdev_sensor(&sensor->sd);
++	if (ret)
++		goto err_rpm;
++
++	return 0;
++
++err_rpm:
++	pm_runtime_disable(dev);
++	v4l2_subdev_cleanup(&sensor->sd);
++err_media_cleanup:
++	media_entity_cleanup(&sensor->sd.entity);
++err_ctrls_free:
++	v4l2_ctrl_handler_free(&sensor->ctrls);
++err_power_off:
++	y700_ss_power_off(dev);
++	return ret;
++}
++
++static void y700_ss_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct y700_ss *sensor = to_y700_ss(sd);
++
++	v4l2_async_unregister_subdev(&sensor->sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sensor->sd.entity);
++	v4l2_ctrl_handler_free(&sensor->ctrls);
++
++	pm_runtime_disable(&client->dev);
++	if (!pm_runtime_status_suspended(&client->dev))
++		y700_ss_power_off(sensor->dev);
++	pm_runtime_set_suspended(&client->dev);
++}
++
++static const struct of_device_id y700_ss_of_match[] = {
++	{ .compatible = "smartsens,sc202cs", .data = &sc202cs_info },
++	{ .compatible = "smartsens,sc820cs", .data = &sc820cs_info },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, y700_ss_of_match);
++
++static DEFINE_RUNTIME_DEV_PM_OPS(y700_ss_pm_ops, y700_ss_power_off,
++				 y700_ss_power_on, NULL);
++
++static struct i2c_driver y700_ss_i2c_driver = {
++	.driver = {
++		.name = "y700-smartsens",
++		.of_match_table = y700_ss_of_match,
++		.pm = pm_ptr(&y700_ss_pm_ops),
++	},
++	.probe = y700_ss_probe,
++	.remove = y700_ss_remove,
++};
++module_i2c_driver(y700_ss_i2c_driver);
++
++MODULE_DESCRIPTION("Lenovo Y700 SmartSens camera sensor bring-up driver");
++MODULE_AUTHOR("Lenovo Y700 mainline port");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/media/platform/qcom/camss/camss-csid-gen3.c b/drivers/media/platform/qcom/camss/camss-csid-gen3.c
+index 0fdbf75fb..72bfd9995 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid-gen3.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-gen3.c
+@@ -66,8 +66,6 @@
+ #define		CSI2_RX_CFG0_VC_MODE		3
+ #define		CSI2_RX_CFG0_DL0_INPUT_SEL	4
+ #define		CSI2_RX_CFG0_PHY_NUM_SEL	20
+-#define		CSI2_RX_CFG0_TPG_MUX_EN		BIT(27)
+-#define		CSI2_RX_CFG0_TPG_MUX_SEL	GENMASK(29, 28)
+ 
+ #define CSID_CSI2_RX_CFG1		0x204
+ #define		CSI2_RX_CFG1_ECC_CORRECTION_EN	BIT(0)
+@@ -97,6 +95,7 @@
+ #define		RDI_CFG1_CROP_H_EN		BIT(7)
+ #define		RDI_CFG1_CROP_V_EN		BIT(8)
+ #define		RDI_CFG1_PIX_STORE		BIT(10)
++#define		RDI_CFG1_PLAIN_FORMAT		12
+ #define		RDI_CFG1_PACKING_FORMAT_MIPI	BIT(15)
+ 
+ #define CSID_RDI_IRQ_SUBSAMPLE_PATTERN(rdi)	(csid_is_lite(csid) && IS_CSID_690(csid) ?\
+@@ -111,20 +110,10 @@ static void __csid_configure_rx(struct csid_device *csid,
+ 				struct csid_phy_config *phy, int vc)
+ {
+ 	int val;
+-	struct camss *camss;
+ 
+-	camss = csid->camss;
+ 	val = (phy->lane_cnt - 1) << CSI2_RX_CFG0_NUM_ACTIVE_LANES;
+ 	val |= phy->lane_assign << CSI2_RX_CFG0_DL0_INPUT_SEL;
+-
+-	if (camss->tpg && csid->tpg_linked &&
+-	    camss->tpg[phy->csiphy_id].testgen.mode != TPG_PAYLOAD_MODE_DISABLED) {
+-		val |= FIELD_PREP(CSI2_RX_CFG0_TPG_MUX_SEL, phy->csiphy_id + 1);
+-		val |= CSI2_RX_CFG0_TPG_MUX_EN;
+-	} else {
+-		val |= (phy->csiphy_id + CSI2_RX_CFG0_PHY_SEL_BASE_IDX)
+-			<< CSI2_RX_CFG0_PHY_NUM_SEL;
+-	}
++	val |= (phy->csiphy_id + CSI2_RX_CFG0_PHY_SEL_BASE_IDX) << CSI2_RX_CFG0_PHY_NUM_SEL;
+ 
+ 	writel(val, csid->base + CSID_CSI2_RX_CFG0);
+ 
+@@ -157,15 +146,22 @@ static void __csid_configure_wrapper(struct csid_device *csid)
+ 	writel(val, csid->camss->csid_wrapper_base + CSID_IO_PATH_CFG0(csid->id));
+ }
+ 
+-static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 port, u8 vc)
++static bool csid_gen3_rdi_plain16_code(u32 code)
++{
++	return code == MEDIA_BUS_FMT_SBGGR10_2X8_PADHI_LE;
++}
++
++static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 vc)
+ {
+ 	u32 val;
++	u32 decode_format;
+ 	u8 lane_cnt = csid->phy.lane_cnt;
+ 	/* Source pads matching RDI channels on hardware. Pad 1 -> RDI0, Pad 2 -> RDI1, etc. */
+-	struct v4l2_mbus_framefmt *input_format = &csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
++	struct v4l2_mbus_framefmt *input_format = &csid->fmt[MSM_CSID_PAD_FIRST_SRC + vc];
+ 	const struct csid_format_info *format = csid_get_fmt_entry(csid->res->formats->formats,
+-								   csid->res->formats->nformats,
+-								   input_format->code);
++									   csid->res->formats->nformats,
++									   input_format->code);
++	bool plain16 = csid_gen3_rdi_plain16_code(input_format->code);
+ 
+ 	if (!lane_cnt)
+ 		lane_cnt = 4;
+@@ -175,48 +171,52 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8
+ 	 * the four least significant bits of the five bit VC
+ 	 * bitfield to generate an internal CID value.
+ 	 *
+-	 * CSID_RDI_CFG0(port)
++	 * CSID_RDI_CFG0(vc)
+ 	 * DT_ID : 28:27
+ 	 * VC    : 26:22
+ 	 * DT    : 21:16
+ 	 *
+ 	 * CID   : VC 3:0 << 2 | DT_ID 1:0
+ 	 */
+-	u8 dt_id = port & 0x03;
++	u8 dt_id = vc & 0x03;
+ 
+ 	val = RDI_CFG0_TIMESTAMP_EN;
+ 	val |= RDI_CFG0_TIMESTAMP_STB_SEL;
+-	/* note: for non-RDI path, this should be format->decode_format */
+-	val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
++	decode_format = plain16 ? format->decode_format : DECODE_FORMAT_PAYLOAD_ONLY;
++	val |= decode_format << RDI_CFG0_DECODE_FORMAT;
+ 	val |= vc << RDI_CFG0_VC;
+ 	val |= format->data_type << RDI_CFG0_DT;
+ 	val |= dt_id << RDI_CFG0_DT_ID;
+ 
+-	writel(val, csid->base + CSID_RDI_CFG0(port));
++	writel(val, csid->base + CSID_RDI_CFG0(vc));
+ 
+-	val = RDI_CFG1_PACKING_FORMAT_MIPI;
++	val = plain16 ? 0 : RDI_CFG1_PACKING_FORMAT_MIPI;
++	if (plain16) {
++		val |= PLAIN_FORMAT_PLAIN16 << RDI_CFG1_PLAIN_FORMAT;
++		/* Keep bit 11 clear for the validated LSB-aligned Plain16 path. */
++	}
+ 	val |= RDI_CFG1_PIX_STORE;
+ 	val |= RDI_CFG1_DROP_H_EN;
+ 	val |= RDI_CFG1_DROP_V_EN;
+ 	val |= RDI_CFG1_CROP_H_EN;
+ 	val |= RDI_CFG1_CROP_V_EN;
+ 
+-	writel(val, csid->base + CSID_RDI_CFG1(port));
++	writel(val, csid->base + CSID_RDI_CFG1(vc));
+ 
+ 	val = 0;
+-	writel(val, csid->base + CSID_RDI_IRQ_SUBSAMPLE_PERIOD(port));
++	writel(val, csid->base + CSID_RDI_IRQ_SUBSAMPLE_PERIOD(vc));
+ 
+ 	val = 1;
+-	writel(val, csid->base + CSID_RDI_IRQ_SUBSAMPLE_PATTERN(port));
++	writel(val, csid->base + CSID_RDI_IRQ_SUBSAMPLE_PATTERN(vc));
+ 
+ 	val = 0;
+-	writel(val, csid->base + CSID_RDI_CTRL(port));
++	writel(val, csid->base + CSID_RDI_CTRL(vc));
+ 
+-	val = readl(csid->base + CSID_RDI_CFG0(port));
++	val = readl(csid->base + CSID_RDI_CFG0(vc));
+ 
+ 	if (enable)
+ 		val |= RDI_CFG0_EN;
+-	writel(val, csid->base + CSID_RDI_CFG0(port));
++	writel(val, csid->base + CSID_RDI_CFG0(vc));
+ }
+ 
+ static void csid_configure_stream(struct csid_device *csid, u8 enable)
+@@ -225,11 +225,11 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
+ 
+ 	__csid_configure_wrapper(csid);
+ 
+-	/* Loop through all enabled ports and configure a stream for each */
++	/* Loop through all enabled VCs and configure stream for each */
+ 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
+ 		if (csid->phy.en_vc & BIT(i)) {
+-			__csid_configure_rdi_stream(csid, enable, i, 0);
+-			__csid_configure_rx(csid, &csid->phy, 0);
++			__csid_configure_rdi_stream(csid, enable, i);
++			__csid_configure_rx(csid, &csid->phy, i);
+ 			__csid_ctrl_rdi(csid, enable, i);
+ 		}
+ }
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.c b/drivers/media/platform/qcom/camss/camss-csid.c
+index 48459b46a..6200c43eb 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -35,8 +35,6 @@
+ #define		HW_VERSION_REVISION	16
+ #define		HW_VERSION_GENERATION	28
+ 
+-#define LANE_CFG_BITWIDTH 4
+-
+ #define MSM_CSID_NAME "msm_csid"
+ 
+ const char * const csid_testgen_modes[] = {
+@@ -389,6 +387,13 @@ static const struct csid_format_info formats_gen2[] = {
+ 		10,
+ 		1,
+ 	},
++	{
++		MEDIA_BUS_FMT_SBGGR10_2X8_PADHI_LE,
++		MIPI_CSI2_DT_RAW10,
++		DECODE_FORMAT_UNCOMPRESSED_10_BIT,
++		10,
++		1,
++	},
+ 	{
+ 		MEDIA_BUS_FMT_SGBRG10_1X10,
+ 		MIPI_CSI2_DT_RAW10,
+@@ -1217,22 +1222,18 @@ void msm_csid_get_csid_id(struct media_entity *entity, u8 *id)
+ }
+ 
+ /*
+- * csid_get_lane_assign - Calculate lane assign by csiphy/tpg lane num
+- * @lane_cfg: CSI2 lane configuration
+- * @num_lanes: lane num
++ * csid_get_lane_assign - Calculate CSI2 lane assign configuration parameter
++ * @lane_cfg - CSI2 lane configuration
+  *
+  * Return lane assign
+  */
+-static u32 csid_get_lane_assign(struct csiphy_lanes_cfg *lane_cfg, int num_lanes)
++static u32 csid_get_lane_assign(struct csiphy_lanes_cfg *lane_cfg)
+ {
+ 	u32 lane_assign = 0;
+-	int pos;
+ 	int i;
+ 
+-	for (i = 0; i < num_lanes; i++) {
+-		pos = lane_cfg ? lane_cfg->data[i].pos : i;
+-		lane_assign |= pos << (i * LANE_CFG_BITWIDTH);
+-	}
++	for (i = 0; i < lane_cfg->num_data; i++)
++		lane_assign |= lane_cfg->data[i].pos << (i * 4);
+ 
+ 	return lane_assign;
+ }
+@@ -1257,7 +1258,6 @@ static int csid_link_setup(struct media_entity *entity,
+ 	if ((local->flags & MEDIA_PAD_FL_SINK) &&
+ 	    (flags & MEDIA_LNK_FL_ENABLED)) {
+ 		struct v4l2_subdev *sd;
+-		struct tpg_device *tpg;
+ 		struct csid_device *csid;
+ 		struct csiphy_device *csiphy;
+ 		struct csiphy_lanes_cfg *lane_cfg;
+@@ -1272,28 +1272,18 @@ static int csid_link_setup(struct media_entity *entity,
+ 			return -EBUSY;
+ 
+ 		sd = media_entity_to_v4l2_subdev(remote->entity);
+-		if (sd->grp_id == TPG_GRP_ID) {
+-			tpg = v4l2_get_subdevdata(sd);
++		csiphy = v4l2_get_subdevdata(sd);
+ 
+-			csid->phy.lane_cnt = tpg->res->lane_cnt;
+-			csid->phy.csiphy_id = tpg->id;
+-			csid->phy.lane_assign = csid_get_lane_assign(NULL, csid->phy.lane_cnt);
+-			csid->tpg_linked = true;
+-		} else {
+-			csiphy = v4l2_get_subdevdata(sd);
++		/* If a sensor is not linked to CSIPHY */
++		/* do no allow a link from CSIPHY to CSID */
++		if (!csiphy->cfg.csi2)
++			return -EPERM;
+ 
+-			/* If a sensor is not linked to CSIPHY */
+-			/* do no allow a link from CSIPHY to CSID */
+-			if (!csiphy->cfg.csi2)
+-				return -EPERM;
++		csid->phy.csiphy_id = csiphy->id;
+ 
+-			csid->phy.csiphy_id = csiphy->id;
+-
+-			lane_cfg = &csiphy->cfg.csi2->lane_cfg;
+-			csid->phy.lane_cnt = lane_cfg->num_data;
+-			csid->phy.lane_assign = csid_get_lane_assign(lane_cfg, lane_cfg->num_data);
+-			csid->tpg_linked = false;
+-		}
++		lane_cfg = &csiphy->cfg.csi2->lane_cfg;
++		csid->phy.lane_cnt = lane_cfg->num_data;
++		csid->phy.lane_assign = csid_get_lane_assign(lane_cfg);
+ 	}
+ 	/* Decide which virtual channels to enable based on which source pads are enabled */
+ 	if (local->flags & MEDIA_PAD_FL_SOURCE) {
+diff --git a/drivers/regulator/Kconfig b/drivers/regulator/Kconfig
+index 89789ac7a..5c8485580 100644
+--- a/drivers/regulator/Kconfig
++++ b/drivers/regulator/Kconfig
+@@ -1858,6 +1858,14 @@ config REGULATOR_VQMMC_IPQ4019
+ 	  This driver provides support for the VQMMC LDO I/0
+ 	  voltage regulator of the IPQ4019 SD/EMMC controller.
+ 
++config REGULATOR_WL2868C
++	tristate "Will Semiconductor WL2868C camera LDO regulator"
++	depends on I2C && OF
++	select REGMAP_I2C
++	help
++	  This driver supports the Will Semiconductor WL2868C 7-channel
++	  camera LDO regulator.
++
+ config REGULATOR_WM831X
+ 	tristate "Wolfson Microelectronics WM831x PMIC regulators"
+ 	depends on MFD_WM831X
+diff --git a/drivers/regulator/Makefile b/drivers/regulator/Makefile
+index 5a764cec8..d70695958 100644
+--- a/drivers/regulator/Makefile
++++ b/drivers/regulator/Makefile
+@@ -212,6 +212,7 @@ obj-$(CONFIG_REGULATOR_RZG2L_VBCTRL) += renesas-usb-vbus-regulator.o
+ obj-$(CONFIG_REGULATOR_VCTRL) += vctrl-regulator.o
+ obj-$(CONFIG_REGULATOR_VEXPRESS) += vexpress-regulator.o
+ obj-$(CONFIG_REGULATOR_VQMMC_IPQ4019) += vqmmc-ipq4019-regulator.o
++obj-$(CONFIG_REGULATOR_WL2868C) += wl2868c-regulator.o
+ obj-$(CONFIG_REGULATOR_WM831X) += wm831x-dcdc.o
+ obj-$(CONFIG_REGULATOR_WM831X) += wm831x-isink.o
+ obj-$(CONFIG_REGULATOR_WM831X) += wm831x-ldo.o
+diff --git a/drivers/regulator/wl2868c-regulator.c b/drivers/regulator/wl2868c-regulator.c
+new file mode 100644
+index 000000000..fd8e1d248
+--- /dev/null
++++ b/drivers/regulator/wl2868c-regulator.c
+@@ -0,0 +1,510 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Will Semiconductor WL2868C 7-channel camera LDO regulator.
++ */
++
++#include <linux/bitops.h>
++#include <linux/cleanup.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/regulator/driver.h>
++
++#define WL2868C_LDO1_VOUT	0x03
++#define WL2868C_LDO2_VOUT	0x04
++#define WL2868C_LDO3_VOUT	0x05
++#define WL2868C_LDO4_VOUT	0x06
++#define WL2868C_LDO5_VOUT	0x07
++#define WL2868C_LDO6_VOUT	0x08
++#define WL2868C_LDO7_VOUT	0x09
++#define WL2868C_SEQ1		0x0a
++#define WL2868C_SEQ_CNT		4
++#define WL2868C_LDO_EN		0x0e
++#define WL2868C_DISCHARGE	0x0f
++#define WL2868C_LDO1_CFG	0x11
++#define WL2868C_CHIP_EN		BIT(7)
++
++#define ET5907_LDO1_VOUT	0x04
++#define ET5907_LDO2_VOUT	0x05
++#define ET5907_LDO3_VOUT	0x06
++#define ET5907_LDO4_VOUT	0x07
++#define ET5907_LDO5_VOUT	0x08
++#define ET5907_LDO6_VOUT	0x09
++#define ET5907_LDO7_VOUT	0x0a
++#define ET5907_LDO_EN		0x03
++
++#define WL2868C_VSEL_MASK	0xff
++
++enum wl2868c_regulator_id {
++	WL2868C_LDO1,
++	WL2868C_LDO2,
++	WL2868C_LDO3,
++	WL2868C_LDO4,
++	WL2868C_LDO5,
++	WL2868C_LDO6,
++	WL2868C_LDO7,
++	WL2868C_MAX_REGULATORS,
++};
++
++struct wl2868c {
++	struct device *dev;
++	struct regmap *regmap;
++	struct gpio_desc *enable_gpio;
++	const struct wl2868c_chip *chip;
++	struct mutex lock;
++	unsigned long ldos_enabled;
++	u8 vsel_cache[WL2868C_MAX_REGULATORS];
++	bool vsel_valid[WL2868C_MAX_REGULATORS];
++	bool enable_gpio_asserted;
++	bool powered;
++};
++
++struct wl2868c_chip {
++	const char *name;
++	const struct regulator_desc *regulators;
++	unsigned int num_regulators;
++};
++
++static const struct regmap_config wl2868c_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0x1f,
++};
++
++static const struct wl2868c_chip wl2868c_chip;
++
++static int wl2868c_hw_init(struct wl2868c *wl2868c);
++
++static void wl2868c_power_down_locked(struct wl2868c *wl2868c)
++{
++	if (wl2868c->powered && wl2868c->regmap &&
++	    wl2868c->chip == &wl2868c_chip)
++		regmap_write(wl2868c->regmap, WL2868C_LDO_EN, 0x00);
++
++	if (wl2868c->enable_gpio_asserted) {
++		gpiod_set_value_cansleep(wl2868c->enable_gpio, 0);
++		wl2868c->enable_gpio_asserted = false;
++	}
++
++	wl2868c->powered = false;
++}
++
++static int wl2868c_power_up_locked(struct wl2868c *wl2868c)
++{
++	unsigned int i;
++	int ret;
++
++	if (wl2868c->powered)
++		return 0;
++
++	if (wl2868c->enable_gpio) {
++		gpiod_set_value_cansleep(wl2868c->enable_gpio, 1);
++		wl2868c->enable_gpio_asserted = true;
++		usleep_range(20000, 25000);
++	}
++
++	ret = wl2868c_hw_init(wl2868c);
++	if (ret)
++		goto err_power_down;
++
++	/* Replay cached voltages set while the PMIC was powered down. */
++	for (i = 0; i < wl2868c->chip->num_regulators; i++) {
++		const struct regulator_desc *desc = &wl2868c->chip->regulators[i];
++
++		if (!wl2868c->vsel_valid[i])
++			continue;
++
++		ret = regmap_update_bits(wl2868c->regmap, desc->vsel_reg,
++					 desc->vsel_mask,
++					 wl2868c->vsel_cache[i]);
++		if (ret)
++			goto err_power_down;
++	}
++
++	wl2868c->powered = true;
++	return 0;
++
++err_power_down:
++	wl2868c_power_down_locked(wl2868c);
++	return ret;
++}
++
++static int wl2868c_regulator_enable(struct regulator_dev *rdev)
++{
++	struct wl2868c *wl2868c = rdev_get_drvdata(rdev);
++	int id = rdev_get_id(rdev);
++	int ret;
++
++	guard(mutex)(&wl2868c->lock);
++
++	if (!wl2868c->powered) {
++		ret = wl2868c_power_up_locked(wl2868c);
++		if (ret)
++			return ret;
++	}
++
++	ret = regmap_update_bits(wl2868c->regmap, rdev->desc->enable_reg,
++				 rdev->desc->enable_mask,
++				 rdev->desc->enable_mask);
++	if (ret) {
++		if (!wl2868c->ldos_enabled)
++			wl2868c_power_down_locked(wl2868c);
++		return ret;
++	}
++
++	__set_bit(id, &wl2868c->ldos_enabled);
++	return 0;
++}
++
++static int wl2868c_regulator_disable(struct regulator_dev *rdev)
++{
++	struct wl2868c *wl2868c = rdev_get_drvdata(rdev);
++	int id = rdev_get_id(rdev);
++	int ret = 0;
++
++	guard(mutex)(&wl2868c->lock);
++
++	if (wl2868c->powered) {
++		ret = regmap_update_bits(wl2868c->regmap, rdev->desc->enable_reg,
++					 rdev->desc->enable_mask, 0);
++	}
++
++	__clear_bit(id, &wl2868c->ldos_enabled);
++	if (!wl2868c->ldos_enabled && wl2868c->powered)
++		wl2868c_power_down_locked(wl2868c);
++
++	return ret;
++}
++
++static int wl2868c_regulator_is_enabled(struct regulator_dev *rdev)
++{
++	struct wl2868c *wl2868c = rdev_get_drvdata(rdev);
++	unsigned int val;
++	int ret;
++
++	guard(mutex)(&wl2868c->lock);
++
++	if (!wl2868c->powered)
++		return 0;
++
++	ret = regmap_read(wl2868c->regmap, rdev->desc->enable_reg, &val);
++	if (ret)
++		return ret;
++
++	return !!(val & rdev->desc->enable_mask);
++}
++
++static int wl2868c_regulator_set_voltage_sel(struct regulator_dev *rdev,
++					     unsigned int sel)
++{
++	struct wl2868c *wl2868c = rdev_get_drvdata(rdev);
++	int id = rdev_get_id(rdev);
++	unsigned int shifted;
++
++	guard(mutex)(&wl2868c->lock);
++
++	shifted = (sel << (ffs(rdev->desc->vsel_mask) - 1)) & rdev->desc->vsel_mask;
++	wl2868c->vsel_cache[id] = shifted;
++	wl2868c->vsel_valid[id] = true;
++
++	if (!wl2868c->powered)
++		return 0;
++
++	return regmap_update_bits(rdev->regmap, rdev->desc->vsel_reg,
++				  rdev->desc->vsel_mask, shifted);
++}
++
++static int wl2868c_regulator_get_voltage_sel(struct regulator_dev *rdev)
++{
++	struct wl2868c *wl2868c = rdev_get_drvdata(rdev);
++	int id = rdev_get_id(rdev);
++
++	guard(mutex)(&wl2868c->lock);
++
++	if (!wl2868c->powered) {
++		if (!wl2868c->vsel_valid[id])
++			return -EIO;
++		return (wl2868c->vsel_cache[id] & rdev->desc->vsel_mask) >>
++		       (ffs(rdev->desc->vsel_mask) - 1);
++	}
++
++	return regulator_get_voltage_sel_regmap(rdev);
++}
++
++static const struct regulator_ops wl2868c_regulator_ops = {
++	.enable = wl2868c_regulator_enable,
++	.disable = wl2868c_regulator_disable,
++	.is_enabled = wl2868c_regulator_is_enabled,
++	.list_voltage = regulator_list_voltage_linear,
++	.map_voltage = regulator_map_voltage_linear,
++	.get_voltage_sel = wl2868c_regulator_get_voltage_sel,
++	.set_voltage_sel = wl2868c_regulator_set_voltage_sel,
++};
++
++#define WL2868C_REGULATOR(_id, _name, _supply, _min, _max, _step, _vsel, _enreg, _bit) \
++	[WL2868C_##_id] = {						\
++		.name = _name,						\
++		.supply_name = _supply,					\
++		.of_match = of_match_ptr(_name),			\
++		.regulators_node = of_match_ptr("regulators"),		\
++		.id = WL2868C_##_id,					\
++		.ops = &wl2868c_regulator_ops,				\
++		.type = REGULATOR_VOLTAGE,				\
++		.owner = THIS_MODULE,					\
++		.n_voltages = (((_max) - (_min)) / (_step) + 1),	\
++		.min_uV = (_min),					\
++		.uV_step = (_step),					\
++		.vsel_reg = (_vsel),					\
++		.vsel_mask = WL2868C_VSEL_MASK,				\
++		.enable_reg = (_enreg),					\
++		.enable_mask = BIT(_bit),				\
++		.enable_val = BIT(_bit),				\
++		.enable_time = 1000,					\
++	}
++
++static int wl2868c_read_with_retry(struct device *dev, struct regmap *regmap,
++				   unsigned int reg, unsigned int *val)
++{
++	int ret, i;
++
++	for (i = 0; i < 3; i++) {
++		ret = regmap_read(regmap, reg, val);
++		if (!ret)
++			return 0;
++
++		usleep_range(2000, 3000);
++	}
++
++	return ret;
++}
++
++static const struct regulator_desc wl2868c_regulators[] = {
++	WL2868C_REGULATOR(LDO1, "ldo1", "vin1", 496000, 2536000, 8000,
++			  WL2868C_LDO1_VOUT, WL2868C_LDO_EN, 0),
++	WL2868C_REGULATOR(LDO2, "ldo2", "vin1", 496000, 2536000, 8000,
++			  WL2868C_LDO2_VOUT, WL2868C_LDO_EN, 1),
++	WL2868C_REGULATOR(LDO3, "ldo3", "vin2", 1504000, 3544000, 8000,
++			  WL2868C_LDO3_VOUT, WL2868C_LDO_EN, 2),
++	WL2868C_REGULATOR(LDO4, "ldo4", "vin2", 1504000, 3544000, 8000,
++			  WL2868C_LDO4_VOUT, WL2868C_LDO_EN, 3),
++	WL2868C_REGULATOR(LDO5, "ldo5", "vin2", 1504000, 3544000, 8000,
++			  WL2868C_LDO5_VOUT, WL2868C_LDO_EN, 4),
++	WL2868C_REGULATOR(LDO6, "ldo6", "vin2", 1504000, 3544000, 8000,
++			  WL2868C_LDO6_VOUT, WL2868C_LDO_EN, 5),
++	WL2868C_REGULATOR(LDO7, "ldo7", "vin2", 1504000, 3544000, 8000,
++			  WL2868C_LDO7_VOUT, WL2868C_LDO_EN, 6),
++};
++
++static const struct regulator_desc et5907_regulators[] = {
++	WL2868C_REGULATOR(LDO1, "ldo1", "vin1", 496000, 2536000, 8000,
++			  ET5907_LDO1_VOUT, ET5907_LDO_EN, 0),
++	WL2868C_REGULATOR(LDO2, "ldo2", "vin1", 496000, 2536000, 8000,
++			  ET5907_LDO2_VOUT, ET5907_LDO_EN, 1),
++	WL2868C_REGULATOR(LDO3, "ldo3", "vin2", 1504000, 3544000, 8000,
++			  ET5907_LDO3_VOUT, ET5907_LDO_EN, 2),
++	WL2868C_REGULATOR(LDO4, "ldo4", "vin2", 1504000, 3544000, 8000,
++			  ET5907_LDO4_VOUT, ET5907_LDO_EN, 3),
++	WL2868C_REGULATOR(LDO5, "ldo5", "vin2", 1504000, 3544000, 8000,
++			  ET5907_LDO5_VOUT, ET5907_LDO_EN, 4),
++	WL2868C_REGULATOR(LDO6, "ldo6", "vin2", 1504000, 3544000, 8000,
++			  ET5907_LDO6_VOUT, ET5907_LDO_EN, 5),
++	WL2868C_REGULATOR(LDO7, "ldo7", "vin2", 1504000, 3544000, 8000,
++			  ET5907_LDO7_VOUT, ET5907_LDO_EN, 6),
++};
++
++static const struct wl2868c_chip wl2868c_chip = {
++	.name = "wl2868c",
++	.regulators = wl2868c_regulators,
++	.num_regulators = ARRAY_SIZE(wl2868c_regulators),
++};
++
++static const struct wl2868c_chip et5907_chip = {
++	.name = "et5907",
++	.regulators = et5907_regulators,
++	.num_regulators = ARRAY_SIZE(et5907_regulators),
++};
++
++static int wl2868c_hw_init(struct wl2868c *wl2868c)
++{
++	int ret, i;
++
++	if (wl2868c->chip != &wl2868c_chip)
++		return 0;
++
++	/*
++	 * Clear hardware sequencer slot registers (0x0a..0x0d): non-zero
++	 * LDOx_SEQ slots lock out individual LDO_EN (0x0e) bit control.
++	 */
++	for (i = 0; i < WL2868C_SEQ_CNT; i++) {
++		ret = regmap_write(wl2868c->regmap, WL2868C_SEQ1 + i, 0x00);
++		if (ret)
++			return ret;
++	}
++
++	ret = regmap_write(wl2868c->regmap, WL2868C_DISCHARGE, 0x00);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < WL2868C_MAX_REGULATORS; i++) {
++		ret = regmap_write(wl2868c->regmap,
++				   WL2868C_LDO1_CFG + i * 2, 0x80);
++		if (ret)
++			return ret;
++	}
++
++	/* Set master chip-enable bit with individual LDO bits cleared. */
++	return regmap_write(wl2868c->regmap, WL2868C_LDO_EN, WL2868C_CHIP_EN);
++}
++
++static void wl2868c_power_off(void *data)
++{
++	struct wl2868c *wl2868c = data;
++
++	guard(mutex)(&wl2868c->lock);
++	wl2868c_power_down_locked(wl2868c);
++}
++
++static int wl2868c_probe(struct i2c_client *client)
++{
++	struct regulator_config config = {};
++	struct device *dev = &client->dev;
++	struct wl2868c *wl2868c;
++	unsigned int id0, id1, val;
++	int ret, i;
++
++	wl2868c = devm_kzalloc(dev, sizeof(*wl2868c), GFP_KERNEL);
++	if (!wl2868c)
++		return -ENOMEM;
++
++	wl2868c->dev = dev;
++	mutex_init(&wl2868c->lock);
++	wl2868c->chip = device_get_match_data(dev);
++	if (!wl2868c->chip)
++		wl2868c->chip = &wl2868c_chip;
++
++	/*
++	 * Keep the I2C/logic bias rail (vin3) outside regulator_ops so child
++	 * enable/disable never nests regulator_list_mutex; per-LDO power
++	 * inputs (vin1 for LDO1-2, vin2 for LDO3-7) are managed natively by
++	 * regulator_core via desc->supply_name.
++	 */
++	ret = devm_regulator_get_enable_optional(dev, "vin3");
++	if (ret && ret != -ENODEV)
++		return dev_err_probe(dev, ret, "failed to enable vin3 supply\n");
++
++	wl2868c->enable_gpio = devm_gpiod_get_optional(dev, "enable",
++						       GPIOD_OUT_LOW);
++	if (IS_ERR(wl2868c->enable_gpio))
++		return dev_err_probe(dev, PTR_ERR(wl2868c->enable_gpio),
++				     "failed to request enable gpio\n");
++
++	wl2868c->regmap = devm_regmap_init_i2c(client, &wl2868c_regmap_config);
++	if (IS_ERR(wl2868c->regmap))
++		return dev_err_probe(dev, PTR_ERR(wl2868c->regmap),
++				     "failed to initialize regmap\n");
++
++	ret = devm_add_action_or_reset(dev, wl2868c_power_off, wl2868c);
++	if (ret)
++		return ret;
++
++	scoped_guard(mutex, &wl2868c->lock) {
++		ret = wl2868c_power_up_locked(wl2868c);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to power up chip\n");
++
++		ret = wl2868c_read_with_retry(dev, wl2868c->regmap, 0x00, &id0);
++		if (ret) {
++			dev_warn(dev,
++				 "failed to read device id0: %d; registering regulators\n",
++				 ret);
++		} else {
++			ret = wl2868c_read_with_retry(dev, wl2868c->regmap, 0x01, &id1);
++			if (ret)
++				dev_warn(dev, "failed to read device id1: %d\n", ret);
++			else
++				dev_dbg(dev, "device id: 0x%02x 0x%02x\n", id0, id1);
++		}
++
++		/* Seed voltage cache from hardware before dropping power on idle. */
++		for (i = 0; i < wl2868c->chip->num_regulators; i++) {
++			const struct regulator_desc *desc = &wl2868c->chip->regulators[i];
++
++			if (!regmap_read(wl2868c->regmap, desc->vsel_reg, &val)) {
++				wl2868c->vsel_cache[i] = val & desc->vsel_mask;
++				wl2868c->vsel_valid[i] = true;
++			}
++		}
++	}
++
++	config.dev = dev;
++	config.regmap = wl2868c->regmap;
++	config.driver_data = wl2868c;
++
++	dev_dbg(dev, "using %s register map\n", wl2868c->chip->name);
++
++	for (i = 0; i < wl2868c->chip->num_regulators; i++) {
++		ret = PTR_ERR_OR_ZERO(devm_regulator_register(dev,
++					&wl2868c->chip->regulators[i],
++					&config));
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to register ldo%d\n", i + 1);
++	}
++
++	/*
++	 * Drop enable GPIO and master CHIP_EN once registration completes if no
++	 * child LDO is held on (boot-on/always-on), avoiding quiescent drain
++	 * whenever cameras are idle.
++	 */
++	scoped_guard(mutex, &wl2868c->lock) {
++		if (!wl2868c->ldos_enabled)
++			wl2868c_power_down_locked(wl2868c);
++	}
++
++	i2c_set_clientdata(client, wl2868c);
++
++	return 0;
++}
++
++static void wl2868c_shutdown(struct i2c_client *client)
++{
++	struct wl2868c *wl2868c = i2c_get_clientdata(client);
++
++	if (wl2868c)
++		wl2868c_power_off(wl2868c);
++}
++
++static const struct of_device_id wl2868c_of_match[] = {
++	{ .compatible = "willsemi,wl2868c", .data = &wl2868c_chip },
++	{ .compatible = "lenovo,wl2868c", .data = &wl2868c_chip },
++	{ .compatible = "vendor,wl2868c", .data = &wl2868c_chip },
++	{ .compatible = "vendor,et5907", .data = &et5907_chip },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, wl2868c_of_match);
++
++static const struct i2c_device_id wl2868c_i2c_id[] = {
++	{ "wl2868c" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, wl2868c_i2c_id);
++
++static struct i2c_driver wl2868c_i2c_driver = {
++	.driver = {
++		.name = "wl2868c",
++		.of_match_table = wl2868c_of_match,
++	},
++	.probe = wl2868c_probe,
++	.shutdown = wl2868c_shutdown,
++	.id_table = wl2868c_i2c_id,
++};
++module_i2c_driver(wl2868c_i2c_driver);
++
++MODULE_DESCRIPTION("Will Semiconductor WL2868C regulator driver");
++MODULE_LICENSE("GPL");

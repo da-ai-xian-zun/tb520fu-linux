@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT
+pub mod autobright;
+pub mod haptics_stylus;
+pub mod hardware;
+pub mod pen_charge;
+pub mod power_key;
+pub mod protocol;
+pub mod sched;
+pub mod sd_notify;
+pub mod sync_util;
