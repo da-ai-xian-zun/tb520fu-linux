@@ -1,34 +1,109 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: TB520FU Port <tb520fu@local>
-Date: Sun, 22 Nov 2026 07:15:51 -0500
-Subject: [PATCH 11/11] tb520fu: Waydroid ZUI BPF/UTS/SELinux support and
- static_key hook skeleton
+From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:00:00 +0000
+Subject: [PATCH] tb520fu: Waydroid ZUI BPF/UTS/SELinux support and static_key
+ cold-path hooks
 
-Per-pidns BPF ID visibility, container BPF/UTS sysctl hooks, SELinux
-runtime permissive lock, and zero-overhead static_key hook skeleton for
-out-of-tree signed tb520fu_zui.ko.
+Add default-off static_key cold-path hooks and BPF/UTS/SELinux support
+for the optional Waydroid ZUI container module (mountinfo/statfs/procfs/
+commoncap/selinuxfs/init-sid hooks; zero overhead on the daily desktop).
 ---
- fs/proc/cmdline.c                   |  25 ++-
+ fs/proc/array.c                     |  13 +-
+ fs/proc/base.c                      |  12 +
+ fs/proc/cmdline.c                   |  26 +-
+ fs/proc/task_mmu.c                  |   8 +-
  fs/proc/version.c                   |   5 +
- include/linux/tb520fu_zui.h         |  51 +++++
+ fs/proc_namespace.c                 |  90 ++++-
+ fs/statfs.c                         |   6 +-
+ include/linux/tb520fu_zui.h         | 125 +++++++
  kernel/Makefile                     |   3 +-
- kernel/bpf/syscall.c                | 159 +++++++++++++++-
- kernel/sys.c                        |   3 +
- kernel/tb520fu_zui_hook.c           | 283 ++++++++++++++++++++++++++++
+ kernel/bpf/syscall.c                | 159 ++++++++-
+ kernel/sys.c                        |   7 +
+ kernel/tb520fu_zui_hook.c           | 504 ++++++++++++++++++++++++++++
  kernel/utsname_sysctl.c             |  18 +-
- net/core/sysctl_net_core.c          |  82 +++++++-
- security/selinux/include/security.h |   1 +
- security/selinux/selinuxfs.c        |  31 ++-
- security/selinux/status.c           |  45 +++++
- 12 files changed, 694 insertions(+), 12 deletions(-)
+ net/core/sysctl_net_core.c          |  82 ++++-
+ security/commoncap.c                |  10 +-
+ security/selinux/include/security.h |   5 +
+ security/selinux/selinuxfs.c        | 111 +++++-
+ security/selinux/ss/services.c      |  29 ++
+ security/selinux/status.c           |  42 +++
+ 19 files changed, 1228 insertions(+), 27 deletions(-)
  create mode 100644 include/linux/tb520fu_zui.h
  create mode 100644 kernel/tb520fu_zui_hook.c
 
+diff --git a/fs/proc/array.c b/fs/proc/array.c
+index f6f75d206..d823e0ac6 100644
+--- a/fs/proc/array.c
++++ b/fs/proc/array.c
+@@ -93,6 +93,7 @@
+ #include <linux/fs_struct.h>
+ #include <linux/kthread.h>
+ #include <linux/mmu_context.h>
++#include <linux/tb520fu_zui.h>
+ 
+ #include <asm/processor.h>
+ #include "internal.h"
+@@ -322,6 +323,9 @@ static inline void task_cap(struct seq_file *m, struct task_struct *p)
+ 	cap_ambient	= cred->cap_ambient;
+ 	rcu_read_unlock();
+ 
++	if (static_branch_unlikely(&tb520fu_zui_active))
++		tb520fu_zui_override_cap_bset(p, &cap_bset);
++
+ 	render_cap_t(m, "CapInh:\t", &cap_inheritable);
+ 	render_cap_t(m, "CapPrm:\t", &cap_permitted);
+ 	render_cap_t(m, "CapEff:\t", &cap_effective);
+@@ -335,8 +339,13 @@ static inline void task_seccomp(struct seq_file *m, struct task_struct *p)
+ #ifdef CONFIG_SECCOMP
+ 	seq_put_decimal_ull(m, "\nSeccomp:\t", p->seccomp.mode);
+ #ifdef CONFIG_SECCOMP_FILTER
+-	seq_put_decimal_ull(m, "\nSeccomp_filters:\t",
+-			    atomic_read(&p->seccomp.filter_count));
++	{
++		int filter_count = atomic_read(&p->seccomp.filter_count);
++
++		if (static_branch_unlikely(&tb520fu_zui_active))
++			tb520fu_zui_override_seccomp_filters(p, &filter_count);
++		seq_put_decimal_ull(m, "\nSeccomp_filters:\t", filter_count);
++	}
+ #endif
+ #endif
+ 	seq_puts(m, "\nSpeculation_Store_Bypass:\t");
+diff --git a/fs/proc/base.c b/fs/proc/base.c
+index 1455de58e..54f0eb795 100644
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -98,6 +98,7 @@
+ #include <linux/resctrl.h>
+ #include <linux/cn_proc.h>
+ #include <linux/ksm.h>
++#include <linux/tb520fu_zui.h>
+ #include <uapi/linux/lsm.h>
+ #include <trace/events/oom.h>
+ #include "internal.h"
+@@ -1821,6 +1822,17 @@ static int do_proc_readlink(const struct path *path, char __user *buffer, int bu
+ 	if (!tmp)
+ 		return -ENOMEM;
+ 
++	if (static_branch_unlikely(&tb520fu_zui_active)) {
++		ssize_t rlen = tb520fu_zui_copy_remapped_path(path, tmp, PATH_MAX);
++
++		if (rlen > 0) {
++			len = min_t(int, rlen, buflen);
++			if (copy_to_user(buffer, tmp, len))
++				len = -EFAULT;
++			goto out;
++		}
++	}
++
+ 	pathname = d_path(path, tmp, PATH_MAX);
+ 	len = PTR_ERR(pathname);
+ 	if (IS_ERR(pathname))
 diff --git a/fs/proc/cmdline.c b/fs/proc/cmdline.c
-index a6f761219..dea1bf1a2 100644
+index a6f761219..78c151db1 100644
 --- a/fs/proc/cmdline.c
 +++ b/fs/proc/cmdline.c
-@@ -3,20 +3,43 @@
+@@ -3,22 +3,44 @@
  #include <linux/init.h>
  #include <linux/proc_fs.h>
  #include <linux/seq_file.h>
@@ -71,8 +146,43 @@ index a6f761219..dea1bf1a2 100644
 -	pde = proc_create_single("cmdline", 0, NULL, cmdline_proc_show);
 +	pde = proc_create("cmdline", 0, NULL, &cmdline_proc_ops);
  	pde_make_permanent(pde);
- 	pde->size = saved_command_line_len + 1;
+-	pde->size = saved_command_line_len + 1;
  	return 0;
+ }
+ fs_initcall(proc_cmdline_init);
+diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+index a0b12cfb3..1c4a0f3d5 100644
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -23,6 +23,7 @@
+ #include <linux/minmax.h>
+ #include <linux/overflow.h>
+ #include <linux/buildid.h>
++#include <linux/tb520fu_zui.h>
+ 
+ #include <asm/elf.h>
+ #include <asm/tlb.h>
+@@ -518,7 +519,9 @@ show_map_vma(struct seq_file *m, struct vm_area_struct *vma)
+ 	get_vma_name(vma, &path, &name, &name_fmt);
+ 	if (path) {
+ 		seq_pad(m, ' ');
+-		seq_path(m, path, "\n");
++		if (!static_branch_unlikely(&tb520fu_zui_active) ||
++		    !tb520fu_zui_show_remapped_path(m, path))
++			seq_path(m, path, "\n");
+ 	} else if (name_fmt) {
+ 		seq_pad(m, ' ');
+ 		seq_printf(m, name_fmt, name);
+@@ -854,6 +857,9 @@ static long procfs_procmap_ioctl(struct file *file, unsigned int cmd, unsigned l
+ 
+ 	switch (cmd) {
+ 	case PROCMAP_QUERY:
++		if (static_branch_unlikely(&tb520fu_zui_active) &&
++		    tb520fu_zui_block_procmap_query())
++			return -ENOTTY;
+ 		/* priv->lock_ctx.mm is set during file open operation */
+ 		return do_procmap_query(priv->lock_ctx.mm, (void __user *)arg);
+ 	default:
 diff --git a/fs/proc/version.c b/fs/proc/version.c
 index 02e3c3cd4..1b33d055e 100644
 --- a/fs/proc/version.c
@@ -93,25 +203,222 @@ index 02e3c3cd4..1b33d055e 100644
  	seq_printf(m, linux_proc_banner,
  		utsname()->sysname,
  		utsname()->release,
+diff --git a/fs/proc_namespace.c b/fs/proc_namespace.c
+index 036356c0a..de7d2013b 100644
+--- a/fs/proc_namespace.c
++++ b/fs/proc_namespace.c
+@@ -12,6 +12,8 @@
+ #include <linux/security.h>
+ #include <linux/fs_struct.h>
+ #include <linux/sched/task.h>
++#include <linux/slab.h>
++#include <linux/tb520fu_zui.h>
+ 
+ #include "proc/internal.h" /* only for get_proc_task() in ->open() */
+ 
+@@ -98,6 +100,67 @@ static void show_type(struct seq_file *m, struct super_block *sb)
+ 	}
+ }
+ 
++/*
++ * Returns 0 to continue native formatting, 1 if the module emitted the entry,
++ * or SEQ_SKIP if the entry is outside the reader's root or filtered out.
++ */
++static int tb520fu_try_show_mount(struct seq_file *m, struct vfsmount *mnt, int fmt)
++{
++	struct proc_mounts *p;
++	struct mount *r;
++	struct path mnt_path;
++	struct super_block *sb;
++	struct tb520fu_mount_info info;
++	char *buf, *mp;
++	int rc;
++
++	if (!static_branch_unlikely(&tb520fu_zui_active) ||
++	    !tb520fu_zui_has_mountinfo_hook())
++		return 0;
++
++	p = m->private;
++	r = real_mount(mnt);
++	mnt_path.dentry = mnt->mnt_root;
++	mnt_path.mnt = mnt;
++	sb = mnt->mnt_sb;
++
++	buf = kmalloc(PATH_MAX, GFP_KERNEL);
++	if (!buf)
++		return 0;
++
++	mp = __d_path(&mnt_path, &p->root, buf, PATH_MAX);
++	if (!mp) {
++		kfree(buf);
++		return SEQ_SKIP;
++	}
++	if (IS_ERR(mp)) {
++		kfree(buf);
++		return 0;
++	}
++
++	info.fmt = fmt;
++	info.mnt_id = r->mnt_id;
++	info.parent_id = r->mnt_parent->mnt_id;
++	info.shared_id = IS_MNT_SHARED(r) ? r->mnt_group_id : 0;
++	info.master_id = IS_MNT_SLAVE(r) ? r->mnt_master->mnt_group_id : 0;
++	info.dom_id = IS_MNT_SLAVE(r) ? get_dominating_id(r, &p->root) : 0;
++	info.s_dev = sb->s_dev;
++	info.mnt_flags = mnt->mnt_flags;
++	info.sb_flags = sb->s_flags;
++	info.mountpoint = mp;
++	info.devname = r->mnt_devname;
++	info.fstype = sb->s_type->name;
++
++	rc = tb520fu_zui_show_mountinfo(m, &info);
++	kfree(buf);
++
++	if (rc > 0)
++		return 1;
++	if (rc < 0)
++		return SEQ_SKIP;
++	return 0;
++}
++
+ static int show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)
+ {
+ 	struct proc_mounts *p = m->private;
+@@ -106,6 +169,10 @@ static int show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)
+ 	struct super_block *sb = mnt_path.dentry->d_sb;
+ 	int err;
+ 
++	err = tb520fu_try_show_mount(m, mnt, TB520FU_MOUNT_MOUNTS);
++	if (err)
++		return err == 1 ? 0 : err;
++
+ 	if (sb->s_op->show_devname) {
+ 		err = sb->s_op->show_devname(m, mnt_path.dentry);
+ 		if (err)
+@@ -140,6 +207,10 @@ static int show_mountinfo(struct seq_file *m, struct vfsmount *mnt)
+ 	struct path mnt_path = { .dentry = mnt->mnt_root, .mnt = mnt };
+ 	int err;
+ 
++	err = tb520fu_try_show_mount(m, mnt, TB520FU_MOUNT_MOUNTINFO);
++	if (err)
++		return err == 1 ? 0 : err;
++
+ 	seq_printf(m, "%i %i %u:%u ", r->mnt_id, r->mnt_parent->mnt_id,
+ 		   MAJOR(sb->s_dev), MINOR(sb->s_dev));
+ 	err = show_path(m, mnt->mnt_root);
+@@ -156,11 +227,22 @@ static int show_mountinfo(struct seq_file *m, struct vfsmount *mnt)
+ 	show_vfsmnt_opts(m, mnt);
+ 
+ 	/* Tagged fields ("foo:X" or "bar") */
+-	if (IS_MNT_SHARED(r))
+-		seq_printf(m, " shared:%i", r->mnt_group_id);
++	if (IS_MNT_SHARED(r)) {
++		int gid = r->mnt_group_id;
++
++		if (static_branch_unlikely(&tb520fu_zui_active))
++			gid = tb520fu_zui_remap_mount_group(m, gid);
++		seq_printf(m, " shared:%i", gid);
++	}
+ 	if (IS_MNT_SLAVE(r)) {
+ 		int master = r->mnt_master->mnt_group_id;
+ 		int dom = get_dominating_id(r, &p->root);
++
++		if (static_branch_unlikely(&tb520fu_zui_active)) {
++			master = tb520fu_zui_remap_mount_group(m, master);
++			if (dom)
++				dom = tb520fu_zui_remap_mount_group(m, dom);
++		}
+ 		seq_printf(m, " master:%i", master);
+ 		if (dom && dom != master)
+ 			seq_printf(m, " propagate_from:%i", dom);
+@@ -198,6 +280,10 @@ static int show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
+ 	struct super_block *sb = mnt_path.dentry->d_sb;
+ 	int err;
+ 
++	err = tb520fu_try_show_mount(m, mnt, TB520FU_MOUNT_MOUNTSTATS);
++	if (err)
++		return err == 1 ? 0 : err;
++
+ 	/* device */
+ 	seq_puts(m, "device ");
+ 	if (sb->s_op->show_devname) {
+diff --git a/fs/statfs.c b/fs/statfs.c
+index 377bcef7a..924c0ea7d 100644
+--- a/fs/statfs.c
++++ b/fs/statfs.c
+@@ -7,6 +7,7 @@
+ #include <linux/namei.h>
+ #include <linux/statfs.h>
+ #include <linux/security.h>
++#include <linux/tb520fu_zui.h>
+ #include <linux/uaccess.h>
+ #include <linux/compat.h>
+ #include "internal.h"
+@@ -88,8 +89,11 @@ int vfs_statfs(const struct path *path, struct kstatfs *buf)
+ 	int error;
+ 
+ 	error = statfs_by_dentry(path->dentry, buf);
+-	if (!error)
++	if (!error) {
+ 		buf->f_flags = calculate_f_flags(path->mnt);
++		if (static_branch_unlikely(&tb520fu_zui_active))
++			tb520fu_zui_filter_statfs(path, buf);
++	}
+ 	return error;
+ }
+ EXPORT_SYMBOL(vfs_statfs);
 diff --git a/include/linux/tb520fu_zui.h b/include/linux/tb520fu_zui.h
 new file mode 100644
-index 000000000..2ba3fa59a
+index 000000000..190f6ea60
 --- /dev/null
 +++ b/include/linux/tb520fu_zui.h
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,125 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _LINUX_TB520FU_ZUI_H
 +#define _LINUX_TB520FU_ZUI_H
 +
++#include <linux/capability.h>
 +#include <linux/jump_label.h>
 +#include <linux/types.h>
 +
++struct kstatfs;
 +struct module;
 +struct net;
 +struct new_utsname;
++struct path;
 +struct pid_namespace;
 +struct seq_file;
++struct task_struct;
 +struct uts_namespace;
++
++enum tb520fu_mount_fmt {
++	TB520FU_MOUNT_MOUNTS = 0,
++	TB520FU_MOUNT_MOUNTINFO = 1,
++	TB520FU_MOUNT_MOUNTSTATS = 2,
++};
++
++struct tb520fu_mount_info {
++	int fmt;			/* enum tb520fu_mount_fmt */
++	int mnt_id;
++	int parent_id;
++	int shared_id;			/* 0 if not IS_MNT_SHARED */
++	int master_id;			/* 0 if not IS_MNT_SLAVE */
++	int dom_id;			/* 0 if no distinct dominating_id */
++	dev_t s_dev;			/* real device number; module must preserve */
++	unsigned int mnt_flags;
++	unsigned int sb_flags;
++	const char *mountpoint;		/* path relative to reader's root */
++	const char *devname;		/* mnt_devname */
++	const char *fstype;
++};
++
++struct tb520fu_selinux_av {
++	u32 allowed;
++	u32 auditallow;
++	u32 auditdeny;
++	u32 seqno;
++	u32 flags;
++};
 +
 +struct tb520fu_zui_ns_ids {
 +	pid_t pid;
@@ -127,6 +434,27 @@ index 000000000..2ba3fa59a
 +	int (*cmdline_may_open)(void);
 +	int (*show_proc_cmdline)(struct seq_file *m, const char *saved_cmdline);
 +	int (*selinux_enforcing)(void);
++	int (*may_enforcing)(void);
++	/*
++	 * Cold-path anti-detection skeleton slots (NULL => native behavior).
++	 * Module callbacks must gate on container namespace + app UID (>= 10000).
++	 */
++	bool (*override_cap_bset)(struct task_struct *task, kernel_cap_t *out_bset);
++	bool (*override_seccomp_filters)(struct task_struct *task, int *out_count);
++	/* Return 0 => native output, >0 => module emitted line, <0 => skip entry. */
++	int (*show_mountinfo)(struct seq_file *m, const struct tb520fu_mount_info *info);
++	/* Compactly remap mountinfo shared/master/propagate_from peer-group IDs. */
++	int (*remap_mount_group)(struct seq_file *m, int group_id);
++	void (*filter_statfs)(const struct path *path, struct kstatfs *st);
++	/* Return remapped display path string, or NULL => native path. */
++	const char *(*remap_proc_path)(const struct path *path);
++	/* Filter /sys/fs/selinux/access decision for container apps (UID >= 10000). */
++	void (*filter_selinux_access)(const char *scon, const char *tcon,
++				      u16 tclass, struct tb520fu_selinux_av *av);
++	/* Return 1 to serve shadow /sys/fs/selinux/status page with *out_policyload. */
++	int (*selinux_shadow_status)(bool real_enforcing, u32 *out_policyload);
++	/* Return true to keep container PID 1 on host session (sid=0 inside container). */
++	bool (*skip_init_setsid)(void);
 +};
 +
 +DECLARE_STATIC_KEY_FALSE(tb520fu_zui_active);
@@ -142,6 +470,26 @@ index 000000000..2ba3fa59a
 +int tb520fu_zui_cmdline_may_open(void);
 +int tb520fu_zui_show_proc_cmdline(struct seq_file *m, const char *saved_cmdline);
 +int tb520fu_zui_selinux_enforcing(void);
++bool tb520fu_zui_may_enforcing(void);
++bool tb520fu_zui_override_cap_bset(struct task_struct *task, kernel_cap_t *out_bset);
++bool tb520fu_zui_override_seccomp_filters(struct task_struct *task, int *out_count);
++bool tb520fu_zui_has_mountinfo_hook(void);
++int tb520fu_zui_show_mountinfo(struct seq_file *m, const struct tb520fu_mount_info *info);
++int tb520fu_zui_remap_mount_group(struct seq_file *m, int group_id);
++void tb520fu_zui_filter_statfs(const struct path *path, struct kstatfs *st);
++bool tb520fu_zui_show_remapped_path(struct seq_file *m, const struct path *path);
++ssize_t tb520fu_zui_copy_remapped_path(const struct path *path, char *buf, size_t buflen);
++bool tb520fu_zui_block_procmap_query(void);
++void tb520fu_zui_filter_selinux_access(const char *scon, const char *tcon,
++				       u16 tclass, struct tb520fu_selinux_av *av);
++bool tb520fu_zui_selinux_shadow_status(bool real_enforcing, u32 *out_policyload);
++bool tb520fu_zui_skip_init_setsid(void);
++
++#ifdef CONFIG_SECURITY_SELINUX
++void selinux_force_permissive_for_zui(void);
++#else
++static inline void selinux_force_permissive_for_zui(void) {}
++#endif
 +
 +/* Registration API for out-of-tree tb520fu_zui.ko policy module */
 +int tb520fu_zui_register_ops(const struct tb520fu_zui_ops *ops);
@@ -165,7 +513,7 @@ index 1e1a31673..4b95cb8ba 100644
  obj-$(CONFIG_MULTIUSER) += groups.o
  obj-$(CONFIG_VHOST_TASK) += vhost_task.o
 diff --git a/kernel/bpf/syscall.c b/kernel/bpf/syscall.c
-index 96217b993..2426b6180 100644
+index 1836cf940..48d1d2162 100644
 --- a/kernel/bpf/syscall.c
 +++ b/kernel/bpf/syscall.c
 @@ -21,6 +21,11 @@
@@ -279,7 +627,7 @@ index 96217b993..2426b6180 100644
  	map->id = 0;
  
  	spin_unlock_irqrestore(&map_idr_lock, flags);
-@@ -2416,6 +2499,16 @@ static int bpf_prog_alloc_id(struct bpf_prog *prog)
+@@ -2423,6 +2506,16 @@ static int bpf_prog_alloc_id(struct bpf_prog *prog)
  	if (WARN_ON_ONCE(!id))
  		return -ENOSPC;
  
@@ -296,7 +644,7 @@ index 96217b993..2426b6180 100644
  	return id > 0 ? 0 : id;
  }
  
-@@ -2433,6 +2526,7 @@ void bpf_prog_free_id(struct bpf_prog *prog)
+@@ -2440,6 +2533,7 @@ void bpf_prog_free_id(struct bpf_prog *prog)
  
  	spin_lock_irqsave(&prog_idr_lock, flags);
  	idr_remove(&prog_idr, prog->aux->id);
@@ -304,7 +652,7 @@ index 96217b993..2426b6180 100644
  	prog->aux->id = 0;
  	spin_unlock_irqrestore(&prog_idr_lock, flags);
  }
-@@ -3280,6 +3374,7 @@ static void bpf_link_free_id(int id)
+@@ -3286,6 +3380,7 @@ static void bpf_link_free_id(int id)
  
  	spin_lock_bh(&link_idr_lock);
  	idr_remove(&link_idr, id);
@@ -312,7 +660,7 @@ index 96217b993..2426b6180 100644
  	spin_unlock_bh(&link_idr_lock);
  }
  
-@@ -3500,6 +3595,13 @@ static int bpf_link_alloc_id(struct bpf_link *link)
+@@ -3506,6 +3601,13 @@ static int bpf_link_alloc_id(struct bpf_link *link)
  	spin_unlock_bh(&link_idr_lock);
  	idr_preload_end();
  
@@ -326,7 +674,7 @@ index 96217b993..2426b6180 100644
  	return id;
  }
  
-@@ -4832,6 +4934,7 @@ static int bpf_obj_get_next_id(const union bpf_attr *attr,
+@@ -4854,6 +4956,7 @@ static int bpf_obj_get_next_id(const union bpf_attr *attr,
  			       spinlock_t *lock)
  {
  	u32 next_id = attr->start_id;
@@ -334,7 +682,7 @@ index 96217b993..2426b6180 100644
  	int err = 0;
  
  	if (CHECK_ATTR(BPF_OBJ_GET_NEXT_ID) || next_id >= INT_MAX)
-@@ -4840,10 +4943,22 @@ static int bpf_obj_get_next_id(const union bpf_attr *attr,
+@@ -4862,10 +4965,22 @@ static int bpf_obj_get_next_id(const union bpf_attr *attr,
  	if (!capable(CAP_SYS_ADMIN))
  		return -EPERM;
  
@@ -359,7 +707,7 @@ index 96217b993..2426b6180 100644
  	spin_unlock_bh(lock);
  
  	if (!err)
-@@ -4859,6 +4974,14 @@ struct bpf_map *bpf_map_get_curr_or_next(u32 *id)
+@@ -4881,6 +4996,14 @@ struct bpf_map *bpf_map_get_curr_or_next(u32 *id)
  	spin_lock_bh(&map_idr_lock);
  again:
  	map = idr_get_next(&map_idr, id);
@@ -374,7 +722,7 @@ index 96217b993..2426b6180 100644
  	if (map) {
  		map = __bpf_map_inc_not_zero(map, false);
  		if (IS_ERR(map)) {
-@@ -4878,6 +5001,14 @@ struct bpf_prog *bpf_prog_get_curr_or_next(u32 *id)
+@@ -4900,6 +5023,14 @@ struct bpf_prog *bpf_prog_get_curr_or_next(u32 *id)
  	spin_lock_bh(&prog_idr_lock);
  again:
  	prog = idr_get_next(&prog_idr, id);
@@ -389,7 +737,7 @@ index 96217b993..2426b6180 100644
  	if (prog) {
  		prog = bpf_prog_inc_not_zero(prog);
  		if (IS_ERR(prog)) {
-@@ -4901,7 +5032,7 @@ struct bpf_prog *bpf_prog_by_id(u32 id)
+@@ -4923,7 +5054,7 @@ struct bpf_prog *bpf_prog_by_id(u32 id)
  
  	spin_lock_bh(&prog_idr_lock);
  	prog = idr_find(&prog_idr, id);
@@ -398,7 +746,7 @@ index 96217b993..2426b6180 100644
  		prog = bpf_prog_inc_not_zero(prog);
  	else
  		prog = ERR_PTR(-ENOENT);
-@@ -4954,7 +5085,7 @@ static int bpf_map_get_fd_by_id(const union bpf_attr *attr)
+@@ -4976,7 +5107,7 @@ static int bpf_map_get_fd_by_id(const union bpf_attr *attr)
  
  	spin_lock_bh(&map_idr_lock);
  	map = idr_find(&map_idr, id);
@@ -407,7 +755,7 @@ index 96217b993..2426b6180 100644
  		map = __bpf_map_inc_not_zero(map, true);
  	else
  		map = ERR_PTR(-ENOENT);
-@@ -6039,6 +6170,8 @@ struct bpf_link *bpf_link_by_id(u32 id)
+@@ -6067,6 +6198,8 @@ struct bpf_link *bpf_link_by_id(u32 id)
  	spin_lock_bh(&link_idr_lock);
  	/* before link is "settled", ID is 0, pretend it doesn't exist yet */
  	link = idr_find(&link_idr, id);
@@ -416,7 +764,7 @@ index 96217b993..2426b6180 100644
  	if (link) {
  		if (link->id)
  			link = bpf_link_inc_not_zero(link);
-@@ -6058,6 +6191,14 @@ struct bpf_link *bpf_link_get_curr_or_next(u32 *id)
+@@ -6086,6 +6219,14 @@ struct bpf_link *bpf_link_get_curr_or_next(u32 *id)
  	spin_lock_bh(&link_idr_lock);
  again:
  	link = idr_get_next(&link_idr, id);
@@ -431,7 +779,7 @@ index 96217b993..2426b6180 100644
  	if (link) {
  		if (link->id)
  			link = bpf_link_inc_not_zero(link);
-@@ -6720,6 +6861,16 @@ static int bpf_unpriv_handler(const struct ctl_table *table, int write,
+@@ -6748,6 +6889,16 @@ static int bpf_unpriv_handler(const struct ctl_table *table, int write,
  		return -EPERM;
  
  	tmp.data = &unpriv_enable;
@@ -449,7 +797,7 @@ index 96217b993..2426b6180 100644
  	if (write && !ret) {
  		if (locked_state && unpriv_enable != 1)
 diff --git a/kernel/sys.c b/kernel/sys.c
-index 35b538ba8..f827e943a 100644
+index 755bfa5cc..dcab1b8c7 100644
 --- a/kernel/sys.c
 +++ b/kernel/sys.c
 @@ -9,6 +9,7 @@
@@ -460,7 +808,18 @@ index 35b538ba8..f827e943a 100644
  #include <linux/mman.h>
  #include <linux/reboot.h>
  #include <linux/prctl.h>
-@@ -1355,6 +1356,8 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
+@@ -1276,6 +1277,10 @@ int ksys_setsid(void)
+ 	pid_t session = pid_vnr(sid);
+ 	int err = -EPERM;
+ 
++	if (static_branch_unlikely(&tb520fu_zui_active) &&
++	    is_child_reaper(sid) && tb520fu_zui_skip_init_setsid())
++		return session;
++
+ 	write_lock_irq(&tasklist_lock);
+ 	/* Fail if I am already a session leader */
+ 	if (group_leader->signal->leader)
+@@ -1358,6 +1363,8 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
  	down_read(&uts_sem);
  	memcpy(&tmp, utsname(), sizeof(tmp));
  	up_read(&uts_sem);
@@ -471,10 +830,10 @@ index 35b538ba8..f827e943a 100644
  
 diff --git a/kernel/tb520fu_zui_hook.c b/kernel/tb520fu_zui_hook.c
 new file mode 100644
-index 000000000..8ae8bef4e
+index 000000000..d703962eb
 --- /dev/null
 +++ b/kernel/tb520fu_zui_hook.c
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,504 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * tb520fu_zui_hook.c — Thin static_key + SRCU hook skeleton for modular Waydroid ZUI support.
@@ -486,6 +845,7 @@ index 000000000..8ae8bef4e
 +
 +#include <linux/atomic.h>
 +#include <linux/capability.h>
++#include <linux/cred.h>
 +#include <linux/errno.h>
 +#include <linux/export.h>
 +#include <linux/mutex.h>
@@ -495,9 +855,13 @@ index 000000000..8ae8bef4e
 +#include <linux/pid_namespace.h>
 +#include <linux/rcupdate.h>
 +#include <linux/sched.h>
++#include <linux/sched/signal.h>
 +#include <linux/sched/task.h>
++#include <linux/seq_file.h>
 +#include <linux/srcu.h>
++#include <linux/string.h>
 +#include <linux/tb520fu_zui.h>
++#include <linux/uidgid.h>
 +#include <linux/utsname.h>
 +#include <net/net_namespace.h>
 +
@@ -596,6 +960,8 @@ index 000000000..8ae8bef4e
 +
 +	/* Wait until every in-flight hook callback has exited before module unload. */
 +	synchronize_srcu(&tb520fu_zui_srcu);
++	/* Sleepable process context, outside all locks/SRCU: revert SELinux to permissive. */
++	selinux_force_permissive_for_zui();
 +}
 +EXPORT_SYMBOL_GPL(tb520fu_zui_unregister_ops);
 +
@@ -621,6 +987,7 @@ index 000000000..8ae8bef4e
 +		zui_sync_static_key_locked();
 +		mutex_unlock(&zui_lock);
 +		synchronize_srcu(&tb520fu_zui_srcu);
++		selinux_force_permissive_for_zui();
 +		if (out)
 +			memset(out, 0, sizeof(*out));
 +		return 0;
@@ -655,6 +1022,27 @@ index 000000000..8ae8bef4e
 +		}
 +	}
 +	task_unlock(t);
++
++	/*
++	 * If LXC already called setsid() on container PID 1 before the start-host
++	 * hook ran, detach PID 1 back to init_struct_pid (sid=0 inside container
++	 * PID ns, matching native Android kernel PID 1) so zygote64 and all apps
++	 * inherit sid=0 and Android ZygoteInit's Os.setpgid(0, 0) succeeds.
++	 */
++	if (!ret && thread_group_leader(t) && is_child_reaper(task_pid(t))) {
++		struct pid *pids[PIDTYPE_MAX] = { 0 };
++
++		write_lock_irq(&tasklist_lock);
++		if (t->signal && t->signal->leader &&
++		    task_session(t) == task_pid(t)) {
++			t->signal->leader = 0;
++			change_pid(pids, t, PIDTYPE_SID, &init_struct_pid);
++			if (task_pgrp(t) == task_pid(t))
++				change_pid(pids, t, PIDTYPE_PGID, &init_struct_pid);
++		}
++		write_unlock_irq(&tasklist_lock);
++		free_pids(pids);
++	}
 +	put_task_struct(t);
 +
 +	if (ret)
@@ -758,6 +1146,198 @@ index 000000000..8ae8bef4e
 +	srcu_read_unlock(&tb520fu_zui_srcu, idx);
 +	return ret;
 +}
++
++bool tb520fu_zui_may_enforcing(void)
++{
++	const struct tb520fu_zui_ops *ops;
++	bool allow = false;
++	int idx;
++
++	if (!static_branch_unlikely(&tb520fu_zui_active))
++		return false;
++
++	idx = srcu_read_lock(&tb520fu_zui_srcu);
++	ops = srcu_dereference(zui_ops, &tb520fu_zui_srcu);
++	if (ops && ops->may_enforcing)
++		allow = ops->may_enforcing() != 0;
++	srcu_read_unlock(&tb520fu_zui_srcu, idx);
++	return allow;
++}
++
++bool tb520fu_zui_override_cap_bset(struct task_struct *task, kernel_cap_t *out_bset)
++{
++	const struct tb520fu_zui_ops *ops;
++	bool handled = false;
++	int idx;
++
++	idx = srcu_read_lock(&tb520fu_zui_srcu);
++	ops = srcu_dereference(zui_ops, &tb520fu_zui_srcu);
++	if (ops && ops->override_cap_bset)
++		handled = ops->override_cap_bset(task, out_bset);
++	srcu_read_unlock(&tb520fu_zui_srcu, idx);
++	return handled;
++}
++
++bool tb520fu_zui_override_seccomp_filters(struct task_struct *task, int *out_count)
++{
++	const struct tb520fu_zui_ops *ops;
++	bool handled = false;
++	int idx;
++
++	idx = srcu_read_lock(&tb520fu_zui_srcu);
++	ops = srcu_dereference(zui_ops, &tb520fu_zui_srcu);
++	if (ops && ops->override_seccomp_filters)
++		handled = ops->override_seccomp_filters(task, out_count);
++	srcu_read_unlock(&tb520fu_zui_srcu, idx);
++	return handled;
++}
++
++bool tb520fu_zui_has_mountinfo_hook(void)
++{
++	const struct tb520fu_zui_ops *ops;
++	bool present;
++	int idx;
++
++	idx = srcu_read_lock(&tb520fu_zui_srcu);
++	ops = srcu_dereference(zui_ops, &tb520fu_zui_srcu);
++	present = ops && ops->show_mountinfo;
++	srcu_read_unlock(&tb520fu_zui_srcu, idx);
++	return present;
++}
++
++int tb520fu_zui_show_mountinfo(struct seq_file *m, const struct tb520fu_mount_info *info)
++{
++	const struct tb520fu_zui_ops *ops;
++	int ret = 0;
++	int idx;
++
++	idx = srcu_read_lock(&tb520fu_zui_srcu);
++	ops = srcu_dereference(zui_ops, &tb520fu_zui_srcu);
++	if (ops && ops->show_mountinfo)
++		ret = ops->show_mountinfo(m, info);
++	srcu_read_unlock(&tb520fu_zui_srcu, idx);
++	return ret;
++}
++
++int tb520fu_zui_remap_mount_group(struct seq_file *m, int group_id)
++{
++	const struct tb520fu_zui_ops *ops;
++	int ret = group_id;
++	int idx;
++
++	idx = srcu_read_lock(&tb520fu_zui_srcu);
++	ops = srcu_dereference(zui_ops, &tb520fu_zui_srcu);
++	if (ops && ops->remap_mount_group)
++		ret = ops->remap_mount_group(m, group_id);
++	srcu_read_unlock(&tb520fu_zui_srcu, idx);
++	return ret;
++}
++
++void tb520fu_zui_filter_statfs(const struct path *path, struct kstatfs *st)
++{
++	const struct tb520fu_zui_ops *ops;
++	int idx;
++
++	idx = srcu_read_lock(&tb520fu_zui_srcu);
++	ops = srcu_dereference(zui_ops, &tb520fu_zui_srcu);
++	if (ops && ops->filter_statfs)
++		ops->filter_statfs(path, st);
++	srcu_read_unlock(&tb520fu_zui_srcu, idx);
++}
++
++bool tb520fu_zui_show_remapped_path(struct seq_file *m, const struct path *path)
++{
++	const struct tb520fu_zui_ops *ops;
++	const char *mapped;
++	bool handled = false;
++	int idx;
++
++	idx = srcu_read_lock(&tb520fu_zui_srcu);
++	ops = srcu_dereference(zui_ops, &tb520fu_zui_srcu);
++	if (ops && ops->remap_proc_path) {
++		mapped = ops->remap_proc_path(path);
++		if (mapped) {
++			seq_puts(m, mapped);
++			handled = true;
++		}
++	}
++	srcu_read_unlock(&tb520fu_zui_srcu, idx);
++	return handled;
++}
++
++ssize_t tb520fu_zui_copy_remapped_path(const struct path *path, char *buf, size_t buflen)
++{
++	const struct tb520fu_zui_ops *ops;
++	const char *mapped;
++	ssize_t len = 0;
++	int idx;
++
++	if (!buflen)
++		return 0;
++
++	idx = srcu_read_lock(&tb520fu_zui_srcu);
++	ops = srcu_dereference(zui_ops, &tb520fu_zui_srcu);
++	if (ops && ops->remap_proc_path) {
++		mapped = ops->remap_proc_path(path);
++		if (mapped) {
++			size_t slen = strlen(mapped);
++
++			len = min_t(size_t, slen, buflen - 1);
++			memcpy(buf, mapped, len);
++			buf[len] = '\0';
++		}
++	}
++	srcu_read_unlock(&tb520fu_zui_srcu, idx);
++	return len;
++}
++
++bool tb520fu_zui_block_procmap_query(void)
++{
++	if (!tb520fu_zui_is_current_container())
++		return false;
++	return from_kuid_munged(&init_user_ns, current_euid()) >= 10000;
++}
++
++void tb520fu_zui_filter_selinux_access(const char *scon, const char *tcon,
++				       u16 tclass, struct tb520fu_selinux_av *av)
++{
++	const struct tb520fu_zui_ops *ops;
++	int idx;
++
++	idx = srcu_read_lock(&tb520fu_zui_srcu);
++	ops = srcu_dereference(zui_ops, &tb520fu_zui_srcu);
++	if (ops && ops->filter_selinux_access)
++		ops->filter_selinux_access(scon, tcon, tclass, av);
++	srcu_read_unlock(&tb520fu_zui_srcu, idx);
++}
++
++bool tb520fu_zui_selinux_shadow_status(bool real_enforcing, u32 *out_policyload)
++{
++	const struct tb520fu_zui_ops *ops;
++	bool use_shadow = false;
++	int idx;
++
++	idx = srcu_read_lock(&tb520fu_zui_srcu);
++	ops = srcu_dereference(zui_ops, &tb520fu_zui_srcu);
++	if (ops && ops->selinux_shadow_status)
++		use_shadow = ops->selinux_shadow_status(real_enforcing, out_policyload) > 0;
++	srcu_read_unlock(&tb520fu_zui_srcu, idx);
++	return use_shadow;
++}
++
++bool tb520fu_zui_skip_init_setsid(void)
++{
++	const struct tb520fu_zui_ops *ops;
++	bool skip = false;
++	int idx;
++
++	idx = srcu_read_lock(&tb520fu_zui_srcu);
++	ops = srcu_dereference(zui_ops, &tb520fu_zui_srcu);
++	if (ops && ops->skip_init_setsid)
++		skip = ops->skip_init_setsid();
++	srcu_read_unlock(&tb520fu_zui_srcu, idx);
++	return skip;
++}
 diff --git a/kernel/utsname_sysctl.c b/kernel/utsname_sysctl.c
 index 6c1522201..f6fcc44ff 100644
 --- a/kernel/utsname_sysctl.c
@@ -808,7 +1388,7 @@ index 6c1522201..f6fcc44ff 100644
  	},
  	{
 diff --git a/net/core/sysctl_net_core.c b/net/core/sysctl_net_core.c
-index eb35da355..eeb662a08 100644
+index aa3dcc289..e86b95ad1 100644
 --- a/net/core/sysctl_net_core.c
 +++ b/net/core/sysctl_net_core.c
 @@ -9,6 +9,7 @@
@@ -819,7 +1399,7 @@ index eb35da355..eeb662a08 100644
  #include <linux/module.h>
  #include <linux/socket.h>
  #include <linux/netdevice.h>
-@@ -787,15 +788,88 @@ static int __init fb_tunnels_only_for_init_net_sysctl_setup(char *str)
+@@ -792,15 +793,88 @@ static int __init fb_tunnels_only_for_init_net_sysctl_setup(char *str)
  }
  __setup("fb_tunnels=", fb_tunnels_only_for_init_net_sysctl_setup);
  
@@ -909,7 +1489,7 @@ index eb35da355..eeb662a08 100644
  
  	for (i = 0; i < table_size; ++i) {
  		if (tbl[i].data == &sysctl_wmem_max)
-@@ -806,6 +880,11 @@ static const struct ctl_table *netns_core_table_dup(struct net *net)
+@@ -811,6 +885,11 @@ static const struct ctl_table *netns_core_table_dup(struct net *net)
  	for (; i < table_size; ++i)
  		tbl[i].mode &= ~0222;
  
@@ -921,7 +1501,7 @@ index eb35da355..eeb662a08 100644
  	return tbl;
  }
  
-@@ -819,6 +898,7 @@ static __net_init int sysctl_core_net_init(struct net *net)
+@@ -824,6 +903,7 @@ static __net_init int sysctl_core_net_init(struct net *net)
  		tbl = netns_core_table_dup(net);
  		if (tbl == NULL)
  			goto err_dup;
@@ -929,20 +1509,61 @@ index eb35da355..eeb662a08 100644
  	}
  
  	net->core.sysctl_hdr = register_net_sysctl_sz(net, "net/core", tbl, table_size);
+diff --git a/security/commoncap.c b/security/commoncap.c
+index 339953580..8f53fad4a 100644
+--- a/security/commoncap.c
++++ b/security/commoncap.c
+@@ -25,6 +25,7 @@
+ #include <linux/binfmts.h>
+ #include <linux/personality.h>
+ #include <linux/mnt_idmapping.h>
++#include <linux/tb520fu_zui.h>
+ #include <uapi/linux/lsm.h>
+ 
+ #define CREATE_TRACE_POINTS
+@@ -1305,10 +1306,15 @@ int cap_task_prctl(int option, unsigned long arg2, unsigned long arg3,
+ 	struct cred *new;
+ 
+ 	switch (option) {
+-	case PR_CAPBSET_READ:
++	case PR_CAPBSET_READ: {
++		kernel_cap_t bset = old->cap_bset;
++
+ 		if (!cap_valid(arg2))
+ 			return -EINVAL;
+-		return !!cap_raised(old->cap_bset, arg2);
++		if (static_branch_unlikely(&tb520fu_zui_active))
++			tb520fu_zui_override_cap_bset(current, &bset);
++		return !!cap_raised(bset, arg2);
++	}
+ 
+ 	case PR_CAPBSET_DROP:
+ 		return cap_prctl_drop(arg2);
 diff --git a/security/selinux/include/security.h b/security/selinux/include/security.h
-index a74415e3a..4da457b19 100644
+index a74415e3a..b7959b310 100644
 --- a/security/selinux/include/security.h
 +++ b/security/selinux/include/security.h
-@@ -385,6 +385,7 @@ const char *security_get_initial_sid_context(u32 sid);
+@@ -232,6 +232,10 @@ int security_load_policy(void *data, size_t len,
+ 			 struct selinux_load_state *load_state);
+ void selinux_policy_commit(struct selinux_load_state *load_state);
+ void selinux_policy_cancel(struct selinux_load_state *load_state);
++bool selinux_policy_has_kernel_permissive(struct selinux_policy *policy);
++bool selinux_policy_kernel_permissive(void);
++bool __selinux_force_permissive_locked(void);
++void selinux_force_permissive_for_zui(void);
+ int security_read_policy(void **data, size_t *len);
+ int security_read_state_kernel(void **data, size_t *len);
+ int security_policycap_supported(unsigned int req_cap);
+@@ -385,6 +389,7 @@ const char *security_get_initial_sid_context(u32 sid);
   * status notifier using mmap interface
   */
  extern struct page *selinux_kernel_status_page(void);
-+extern struct page *selinux_kernel_shadow_status_page(void);
++extern struct page *selinux_kernel_shadow_status_page(u32 policyload);
  
  #define SELINUX_KERNEL_STATUS_VERSION 1
  struct selinux_kernel_status {
 diff --git a/security/selinux/selinuxfs.c b/security/selinux/selinuxfs.c
-index c7d914769..f40c55ab6 100644
+index c7d914769..4e64f2134 100644
 --- a/security/selinux/selinuxfs.c
 +++ b/security/selinux/selinuxfs.c
 @@ -13,6 +13,7 @@
@@ -953,7 +1574,7 @@ index c7d914769..f40c55ab6 100644
  #include <linux/pagemap.h>
  #include <linux/slab.h>
  #include <linux/vmalloc.h>
-@@ -121,10 +122,15 @@ static ssize_t sel_read_enforce(struct file *filp, char __user *buf,
+@@ -121,13 +122,46 @@ static ssize_t sel_read_enforce(struct file *filp, char __user *buf,
  				size_t count, loff_t *ppos)
  {
  	char tmpbuf[TMPBUFLEN];
@@ -962,7 +1583,7 @@ index c7d914769..f40c55ab6 100644
  
 -	length = scnprintf(tmpbuf, TMPBUFLEN, "%d",
 -			   enforcing_enabled());
-+	if (static_branch_unlikely(&tb520fu_zui_active)) {
++	if (!enforcing && static_branch_unlikely(&tb520fu_zui_active)) {
 +		int v = tb520fu_zui_selinux_enforcing();
 +		if (v >= 0)
 +			enforcing = v;
@@ -971,51 +1592,222 @@ index c7d914769..f40c55ab6 100644
  	return simple_read_from_buffer(buf, count, ppos, tmpbuf, length);
  }
  
-@@ -155,6 +161,19 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
++bool __selinux_force_permissive_locked(void)
++{
++	lockdep_assert_held(&selinux_state.policy_mutex);
++
++	if (!enforcing_enabled())
++		return false;
++
++	enforcing_set(false);
++	avc_ss_reset(0);
++	selnl_notify_setenforce(0);
++	selinux_status_update_setenforce(false);
++	selinux_ima_measure_state_locked();
++	pr_info("SELinux: forced back to permissive by TB520FU host-safety guard\n");
++	return true;
++}
++
++void selinux_force_permissive_for_zui(void)
++{
++	bool changed;
++
++	mutex_lock(&selinux_state.policy_mutex);
++	changed = __selinux_force_permissive_locked();
++	mutex_unlock(&selinux_state.policy_mutex);
++	if (changed)
++		call_blocking_lsm_notifier(LSM_POLICY_CHANGE, NULL);
++}
++EXPORT_SYMBOL_GPL(selinux_force_permissive_for_zui);
++
+ #ifdef CONFIG_SECURITY_SELINUX_DEVELOP
+ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
+ 				 size_t count, loff_t *ppos)
+@@ -136,7 +170,7 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
+ 	char *page = NULL;
+ 	ssize_t length;
+ 	int scan_value;
+-	bool old_value, new_value;
++	bool old_value, new_value, changed = false;
+ 
+ 	if (count >= PAGE_SIZE)
+ 		return -ENOMEM;
+@@ -155,13 +189,29 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
  
  	new_value = !!scan_value;
  
 +	/*
-+	 * TB520FU Waydroid host-safety guard:
-+	 * SELinux enforcing mode is global, not namespaced. ZUI Android init
-+	 * in the container may write enforce=1 after loading its policy; that
-+	 * would flip the shared mode to enforcing and lock the unlabeled Debian
-+	 * host (which has no host SELinux policy). Clamp every write to
-+	 * permissive so the real mode can never become enforcing. Boot cmdline
-+	 * already sets enforcing=0; this pins it at runtime. The write still
-+	 * returns success below so container init does not abort on setenforce.
-+	 * Native Android uses its own GKI kernel and is unaffected.
++	 * TB520FU Waydroid conditional host-safety guard:
++	 * Allow enforcing=1 ONLY when all three hold simultaneously:
++	 *   1. tb520fu_zui is loaded, bound to the container, and allow_enforcing=1;
++	 *   2. A policy is loaded;
++	 *   3. The loaded policy marks the host's kernel initial SID domain permissive.
++	 * Writing 0 (permissive) is always permitted. Held under policy_mutex to
++	 * eliminate TOCTOU races with sel_write_load().
 +	 */
-+	new_value = false;
++	mutex_lock(&selinux_state.policy_mutex);
++	if (new_value && !(tb520fu_zui_may_enforcing() &&
++			   selinux_policy_kernel_permissive()))
++		new_value = false;
 +
  	old_value = enforcing_enabled();
  	if (new_value != old_value) {
  		length = avc_has_perm(current_sid(), SECINITSID_SECURITY,
-@@ -214,7 +233,13 @@ static const struct file_operations sel_handle_unknown_ops = {
+ 				      SECCLASS_SECURITY, SECURITY__SETENFORCE,
+ 				      NULL);
+-		if (length)
++		if (length) {
++			mutex_unlock(&selinux_state.policy_mutex);
+ 			goto out;
++		}
+ 		audit_log(audit_context(), GFP_KERNEL, AUDIT_MAC_STATUS,
+ 			"enforcing=%d old_enforcing=%d auid=%u ses=%u"
+ 			" enabled=1 old-enabled=1 lsm=selinux res=1",
+@@ -173,11 +223,13 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
+ 			avc_ss_reset(0);
+ 		selnl_notify_setenforce(new_value);
+ 		selinux_status_update_setenforce(new_value);
+-		if (!new_value)
+-			call_blocking_lsm_notifier(LSM_POLICY_CHANGE, NULL);
+-
+-		selinux_ima_measure_state();
++		selinux_ima_measure_state_locked();
++		changed = true;
+ 	}
++	mutex_unlock(&selinux_state.policy_mutex);
++	if (changed && !new_value)
++		call_blocking_lsm_notifier(LSM_POLICY_CHANGE, NULL);
++
+ 	length = count;
+ out:
+ 	kfree(page);
+@@ -214,7 +266,17 @@ static const struct file_operations sel_handle_unknown_ops = {
  
  static int sel_open_handle_status(struct inode *inode, struct file *filp)
  {
 -	struct page    *status = selinux_kernel_status_page();
 +	struct page    *status = NULL;
 +
-+	if (static_branch_unlikely(&tb520fu_zui_active) &&
-+	    tb520fu_zui_selinux_enforcing() == 1)
-+		status = selinux_kernel_shadow_status_page();
++	if (static_branch_unlikely(&tb520fu_zui_active)) {
++		u32 shadow_pload = 1;
++
++		if (tb520fu_zui_selinux_shadow_status(enforcing_enabled(),
++						      &shadow_pload))
++			status = selinux_kernel_shadow_status_page(shadow_pload);
++	}
 +	if (!status)
 +		status = selinux_kernel_status_page();
  
  	if (!status)
  		return -ENOMEM;
+@@ -543,6 +605,7 @@ static ssize_t sel_write_load(struct file *file, const char __user *buf,
+ 	struct selinux_load_state load_state;
+ 	ssize_t length;
+ 	void *data = NULL;
++	bool forced_permissive = false;
+ 
+ 	/* no partial writes */
+ 	if (*ppos)
+@@ -578,6 +641,17 @@ static ssize_t sel_write_load(struct file *file, const char __user *buf,
+ 		goto out_unlock;
+ 	}
+ 
++	/*
++	 * Host-safety guard: never commit a policy while enforcing unless the
++	 * incoming policy keeps the host's kernel initial SID domain permissive.
++	 * policy_mutex is already held here, so call the locked helper.
++	 */
++	if (enforcing_enabled() &&
++	    !selinux_policy_has_kernel_permissive(load_state.policy)) {
++		pr_warn("SELinux: incoming policy lacks permissive kernel domain; forcing permissive before commit\n");
++		forced_permissive = __selinux_force_permissive_locked();
++	}
++
+ 	selinux_policy_commit(&load_state);
+ 	length = count;
+ 	audit_log(audit_context(), GFP_KERNEL, AUDIT_MAC_POLICY_LOAD,
+@@ -587,6 +661,8 @@ static ssize_t sel_write_load(struct file *file, const char __user *buf,
+ 
+ out_unlock:
+ 	mutex_unlock(&selinux_state.policy_mutex);
++	if (forced_permissive)
++		call_blocking_lsm_notifier(LSM_POLICY_CHANGE, NULL);
+ out:
+ 	vfree(data);
+ 	return length;
+@@ -823,6 +899,23 @@ static ssize_t sel_write_access(struct file *file, char *buf, size_t size)
+ 
+ 	security_compute_av_user(ssid, tsid, tclass, &avd);
+ 
++	if (static_branch_unlikely(&tb520fu_zui_active)) {
++		struct tb520fu_selinux_av zui_av = {
++			.allowed = avd.allowed,
++			.auditallow = avd.auditallow,
++			.auditdeny = avd.auditdeny,
++			.seqno = avd.seqno,
++			.flags = avd.flags,
++		};
++
++		tb520fu_zui_filter_selinux_access(scon, tcon, tclass, &zui_av);
++		avd.allowed = zui_av.allowed;
++		avd.auditallow = zui_av.auditallow;
++		avd.auditdeny = zui_av.auditdeny;
++		avd.seqno = zui_av.seqno;
++		avd.flags = zui_av.flags;
++	}
++
+ 	length = scnprintf(buf, SIMPLE_TRANSACTION_LIMIT,
+ 			  "%x %x %x %x %u %x",
+ 			  avd.allowed, 0xffffffff,
+diff --git a/security/selinux/ss/services.c b/security/selinux/ss/services.c
+index da77ad769..88947579a 100644
+--- a/security/selinux/ss/services.c
++++ b/security/selinux/ss/services.c
+@@ -2228,6 +2228,35 @@ void selinux_policy_cancel(struct selinux_load_state *load_state)
+ 	kfree(load_state->convert_data);
+ }
+ 
++bool selinux_policy_has_kernel_permissive(struct selinux_policy *policy)
++{
++	struct context *ctx;
++
++	if (!policy || !policy->sidtab)
++		return false;
++
++	ctx = sidtab_search(policy->sidtab, SECINITSID_KERNEL);
++	if (!ctx)
++		return false;
++
++	return !!ebitmap_get_bit(&policy->policydb.permissive_map, ctx->type);
++}
++
++bool selinux_policy_kernel_permissive(void)
++{
++	struct selinux_policy *policy;
++	bool perm;
++
++	if (!selinux_initialized())
++		return false;
++
++	rcu_read_lock();
++	policy = rcu_dereference(selinux_state.policy);
++	perm = selinux_policy_has_kernel_permissive(policy);
++	rcu_read_unlock();
++	return perm;
++}
++
+ static void selinux_notify_policy_change(u32 seqno)
+ {
+ 	/* Flush external caches and notify userspace of policy load */
 diff --git a/security/selinux/status.c b/security/selinux/status.c
-index dffca22ce..479476999 100644
+index dffca22ce..c2eae9914 100644
 --- a/security/selinux/status.c
 +++ b/security/selinux/status.c
-@@ -39,6 +39,38 @@
+@@ -39,6 +39,44 @@
   * It returns a reference to selinux_status_page. If the status page is
   * not allocated yet, it also tries to allocate it at the first time.
   */
 +static struct page *zui_shadow_status_page;
-+static u32 zui_policyload_seq;
 +
 +/*
 + * Permanent lazy singleton shadow status page (enforcing=1) for a bound
@@ -1023,10 +1815,11 @@ index dffca22ce..479476999 100644
 + * VMAs can never hit a use-after-free, while host selinux_state.status_page
 + * remains untouched (NULL until opened by host).
 + */
-+struct page *selinux_kernel_shadow_status_page(void)
++struct page *selinux_kernel_shadow_status_page(u32 policyload)
 +{
 +	struct selinux_kernel_status *status;
 +	struct page *result = NULL;
++	u32 deny = !security_get_allow_unknown();
 +
 +	mutex_lock(&selinux_state.status_lock);
 +	if (!zui_shadow_status_page) {
@@ -1036,8 +1829,14 @@ index dffca22ce..479476999 100644
 +			status->version = SELINUX_KERNEL_STATUS_VERSION;
 +			status->sequence = 0;
 +			status->enforcing = 1;
-+			status->policyload = zui_policyload_seq;
-+			status->deny_unknown = !security_get_allow_unknown();
++			status->policyload = policyload;
++			status->deny_unknown = deny;
++		}
++	} else {
++		status = page_address(zui_shadow_status_page);
++		if (status->policyload != policyload || status->deny_unknown != deny) {
++			status->policyload = policyload;
++			status->deny_unknown = deny;
 +		}
 +	}
 +	result = zui_shadow_status_page;
@@ -1049,29 +1848,13 @@ index dffca22ce..479476999 100644
  struct page *selinux_kernel_status_page(void)
  {
  	struct selinux_kernel_status   *status;
-@@ -106,6 +138,7 @@ void selinux_status_update_policyload(u32 seqno)
- 	struct selinux_kernel_status   *status;
- 
- 	mutex_lock(&selinux_state.status_lock);
-+	zui_policyload_seq = seqno;
- 	if (selinux_state.status_page) {
- 		status = page_address(selinux_state.status_page);
- 
-@@ -118,5 +151,17 @@ void selinux_status_update_policyload(u32 seqno)
+@@ -118,5 +156,9 @@ void selinux_status_update_policyload(u32 seqno)
  		smp_wmb();
  		status->sequence++;
  	}
 +	if (zui_shadow_status_page) {
 +		status = page_address(zui_shadow_status_page);
-+
-+		status->sequence++;
-+		smp_wmb();
-+
-+		status->policyload = seqno;
 +		status->deny_unknown = !security_get_allow_unknown();
-+
-+		smp_wmb();
-+		status->sequence++;
 +	}
  	mutex_unlock(&selinux_state.status_lock);
  }

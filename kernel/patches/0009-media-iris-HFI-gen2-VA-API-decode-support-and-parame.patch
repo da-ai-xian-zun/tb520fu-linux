@@ -1,12 +1,11 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: TB520FU Port <tb520fu@local>
-Date: Sun, 22 Nov 2026 07:15:51 -0500
-Subject: [PATCH 09/11] media: iris: HFI gen2 VA-API decode support and
- parameterized clock headroom
+From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:00:00 +0000
+Subject: [PATCH] media: iris: HFI gen2 VA-API decode support and parameterized
+ decode clocks
 
-Decode-order output, larger capture pools, deblocking controls, error
-timestamp preservation, buffer recycling, and parameterized 4K60 decoder
-headroom/floor controls.
+Add Qualcomm Iris HFI gen2 VA-API decode patches and parameterized 4K60
+decode clock headroom/floor controls.
 ---
  .../media/platform/qcom/iris/iris_buffer.c    |   3 +-
  drivers/media/platform/qcom/iris/iris_ctrls.c |  93 ++++++++++++
@@ -36,7 +35,7 @@ index eb8de60c1..f790483d1 100644
  		return 0;
  	}
 diff --git a/drivers/media/platform/qcom/iris/iris_ctrls.c b/drivers/media/platform/qcom/iris/iris_ctrls.c
-index bf17d310e..3bf018897 100644
+index 232be0cb7..c83c7ab05 100644
 --- a/drivers/media/platform/qcom/iris/iris_ctrls.c
 +++ b/drivers/media/platform/qcom/iris/iris_ctrls.c
 @@ -54,6 +54,18 @@ static enum platform_inst_fw_cap_type iris_get_cap_id(u32 id)
@@ -99,7 +98,7 @@ index bf17d310e..3bf018897 100644
  	case REQUEST_SYNC_FRAME:
  		return V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME;
  	default:
-@@ -855,6 +887,67 @@ int iris_set_entropy_mode_gen2(struct iris_inst *inst, enum platform_inst_fw_cap
+@@ -857,6 +889,67 @@ int iris_set_entropy_mode_gen2(struct iris_inst *inst, enum platform_inst_fw_cap
  				     &entropy_mode, sizeof(u32));
  }
  
@@ -470,7 +469,7 @@ index f43aea100..9edd575bd 100644
  #define HFI_PROP_DEC_DEFAULT_HEADER		0x03000168
  #define HFI_PROP_DEC_START_FROM_RAP_FRAME	0x03000169
 diff --git a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
-index 8c2644c7f..0615e6f54 100644
+index f0782c4b1..a545410d1 100644
 --- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
 +++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_response.c
 @@ -101,9 +101,7 @@ static int iris_hfi_gen2_get_driver_buffer_flags(struct iris_inst *inst, u32 hfi
@@ -546,7 +545,7 @@ index 8c2644c7f..0615e6f54 100644
  	}
  
 diff --git a/drivers/media/platform/qcom/iris/iris_platform_common.h b/drivers/media/platform/qcom/iris/iris_platform_common.h
-index 974809509..9faab3a70 100644
+index a9453d539..5aa93675a 100644
 --- a/drivers/media/platform/qcom/iris/iris_platform_common.h
 +++ b/drivers/media/platform/qcom/iris/iris_platform_common.h
 @@ -136,6 +136,12 @@ enum platform_inst_fw_cap_type {
@@ -653,10 +652,10 @@ index 91aa21d40..0151d369d 100644
  }
  
 diff --git a/drivers/media/platform/qcom/iris/iris_vidc.c b/drivers/media/platform/qcom/iris/iris_vidc.c
-index fcbc60016..4555b2228 100644
+index 63c1611af..184d33dc5 100644
 --- a/drivers/media/platform/qcom/iris/iris_vidc.c
 +++ b/drivers/media/platform/qcom/iris/iris_vidc.c
-@@ -122,6 +122,9 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
+@@ -139,6 +139,9 @@ iris_m2m_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue *dst_
  	dst_vq->drv_priv = inst;
  	dst_vq->buf_struct_size = sizeof(struct iris_buffer);
  	dst_vq->min_reqbufs_allocation = MIN_BUFFERS;

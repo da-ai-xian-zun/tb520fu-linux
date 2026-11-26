@@ -2,12 +2,14 @@
 //! `tb520fu-daemon`: Backward-compatible CLI client (`tb520fu-daemon ctl <subcommand>`)
 //! for the split `tb520fu-safetyd` + `tb520fu-tuned` control plane.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use tb520fu_daemon::hardware::BYPASS_CHARGE_LIMIT_PCT;
-use tb520fu_daemon::protocol::{call_safetyd, DaemonReq, DaemonStatus, SafetyReq, SOCK_PATH};
+use tb520fu_daemon::protocol::{
+    call_safetyd, read_bounded_line, DaemonReq, DaemonStatus, SafetyReq, SOCK_PATH,
+};
 use tb520fu_daemon::sched::PowerProfile;
 
 fn send_ipc(req: &DaemonReq) -> Result<DaemonStatus, String> {
@@ -18,7 +20,7 @@ fn send_ipc(req: &DaemonReq) -> Result<DaemonStatus, String> {
     s.write_all(js.as_bytes()).map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(s);
     let mut reply = String::new();
-    reader.read_line(&mut reply).map_err(|e| e.to_string())?;
+    read_bounded_line(&mut reader, &mut reply, 65_536)?;
     serde_json::from_str(&reply).map_err(|e| e.to_string())
 }
 

@@ -158,6 +158,10 @@ pub struct ShellPrefs {
     /// Stylus floating quick-action orb — OFF by default per user spec!
     #[serde(default)]
     pub pen_orb: bool,
+    #[serde(default = "default_corner_left_pref")]
+    pub corner_left: String,
+    #[serde(default = "default_corner_right_pref")]
+    pub corner_right: String,
     #[serde(default)]
     pub live_captions: bool,
     #[serde(default)]
@@ -175,6 +179,28 @@ pub struct ShellPrefs {
     #[serde(default = "default_cc_tiles")]
     pub cc_tiles: Vec<String>,
     pub favorites: Vec<String>,
+    #[serde(default = "default_true")]
+    pub show_power_w: bool,
+    #[serde(default)]
+    pub show_netspeed: bool,
+    #[serde(default)]
+    pub show_seconds: bool,
+    #[serde(default = "default_true")]
+    pub show_battery_pct: bool,
+    #[serde(default)]
+    pub tray_collapse: bool,
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f32,
+}
+
+fn default_font_scale() -> f32 {
+    1.0
+}
+fn default_corner_left_pref() -> String {
+    "quick_note".into()
+}
+fn default_corner_right_pref() -> String {
+    "screenshot_annot".into()
 }
 
 impl Default for ShellPrefs {
@@ -199,6 +225,8 @@ impl Default for ShellPrefs {
             high_refresh: true,
             pen_corners: false,
             pen_orb: false,
+            corner_left: default_corner_left_pref(),
+            corner_right: default_corner_right_pref(),
             live_captions: false,
             launch_mode: LaunchMode::NewCol,
             win_width_presets: default_win_width_presets(),
@@ -216,6 +244,12 @@ impl Default for ShellPrefs {
                 "mpv".into(),
                 "code".into(),
             ],
+            show_power_w: true,
+            show_netspeed: false,
+            show_seconds: false,
+            show_battery_pct: true,
+            tray_collapse: false,
+            font_scale: 1.0,
         }
     }
 }
@@ -243,6 +277,63 @@ pub fn current_accent() -> AccentColor {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .accent
+}
+
+/// `(show_seconds, show_netspeed)` from the live prefs snapshot (sys poll thread).
+pub fn live_topbar_flags() -> (bool, bool) {
+    let g = LIVE_PREFS_SNAP
+        .get_or_init(|| Mutex::new(ShellPrefs::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    (g.show_seconds, g.show_netspeed)
+}
+
+/// HH:MM:SS variant of `format_local_clock` for the opt-in seconds display.
+pub fn format_local_clock_hms() -> String {
+    let mut now: libc::time_t = 0;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::time(&mut now);
+        libc::localtime_r(&now, &mut tm);
+    }
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+/// Combined rx+tx bytes/s across non-loopback interfaces from `/proc/net/dev`.
+/// Single-flight state lives in a static: the sys poll thread is the only caller.
+fn sample_net_speed_bps() -> u64 {
+    static PREV: OnceLock<Mutex<(u64, u64)>> = OnceLock::new();
+    let Ok(txt) = std::fs::read_to_string("/proc/net/dev") else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for line in txt.lines().skip(2) {
+        let Some((iface, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if iface.trim() == "lo" {
+            continue;
+        }
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        if f.len() >= 9 {
+            total += f[0].parse::<u64>().unwrap_or(0) + f[8].parse::<u64>().unwrap_or(0);
+        }
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut g = PREV
+        .get_or_init(|| Mutex::new((total, now_ms)))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (prev_total, prev_ms) = *g;
+    *g = (total, now_ms);
+    let dt_ms = now_ms.saturating_sub(prev_ms);
+    if dt_ms < 200 {
+        return 0;
+    }
+    total.saturating_sub(prev_total) * 1000 / dt_ms
 }
 
 pub fn local_minutes_of_day() -> u16 {
@@ -297,6 +388,8 @@ impl ShellPrefs {
             high_refresh: c.display.high_refresh,
             pen_corners: c.input.pen_corners,
             pen_orb: c.input.pen_orb,
+            corner_left: c.input.corner_left.clone(),
+            corner_right: c.input.corner_right.clone(),
             live_captions: false,
             launch_mode,
             win_width_presets: tb520fu_sys::config::normalize_width_presets(&c.window.width_presets),
@@ -306,6 +399,12 @@ impl ShellPrefs {
             dsi_hdr: c.display.hdr,
             cc_tiles: tb520fu_sys::config::normalize_cc_tiles(&c.control_center.tiles),
             favorites: c.control_center.favorites.clone(),
+            show_power_w: c.topbar.show_power_w,
+            show_netspeed: c.topbar.show_netspeed,
+            show_seconds: c.topbar.show_seconds,
+            show_battery_pct: c.topbar.show_battery_pct,
+            tray_collapse: c.topbar.tray_collapse,
+            font_scale: c.appearance.font_scale,
         }
     }
 
@@ -332,6 +431,8 @@ impl ShellPrefs {
         c.power.keep_awake_persist = self.keep_awake_persist;
         c.input.pen_corners = self.pen_corners;
         c.input.pen_orb = self.pen_orb;
+        c.input.corner_left = self.corner_left.clone();
+        c.input.corner_right = self.corner_right.clone();
         c.window.launch_mode = match self.launch_mode {
             LaunchMode::NewCol => "new-col".into(),
             LaunchMode::Stack => "stack".into(),
@@ -341,6 +442,12 @@ impl ShellPrefs {
         c.window.aspect_locked_presets = self.aspect_locked_presets;
         c.control_center.tiles = tb520fu_sys::config::normalize_cc_tiles(&self.cc_tiles);
         c.control_center.favorites = self.favorites.clone();
+        c.topbar.show_power_w = self.show_power_w;
+        c.topbar.show_netspeed = self.show_netspeed;
+        c.topbar.show_seconds = self.show_seconds;
+        c.topbar.show_battery_pct = self.show_battery_pct;
+        c.topbar.tray_collapse = self.tray_collapse;
+        c.appearance.font_scale = self.font_scale;
     }
 
     pub fn normalized_width_presets(&self) -> Vec<u8> {
@@ -418,12 +525,12 @@ impl ShellPrefs {
         *LIVE_PREFS_SNAP
             .get_or_init(|| Mutex::new(self.clone()))
             .lock()
-            .unwrap() = self.clone();
+            .unwrap_or_else(|e| e.into_inner()) = self.clone();
         if let Ok(serde_json::Value::Object(new_map)) = serde_json::to_value(self) {
             let mut prev_guard = EMITTED_PREFS_JSON
                 .get_or_init(|| Mutex::new(None))
                 .lock()
-                .unwrap();
+                .unwrap_or_else(|e| e.into_inner());
             let mut diffs: Vec<(String, String)> = Vec::new();
             if let Some(ref prev_map) = *prev_guard {
                 for (k, v) in &new_map {
@@ -455,12 +562,12 @@ impl ShellPrefs {
         *LIVE_PREFS_SNAP
             .get_or_init(|| Mutex::new(loaded.clone()))
             .lock()
-            .unwrap() = loaded.clone();
+            .unwrap_or_else(|e| e.into_inner()) = loaded.clone();
         if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(&loaded) {
             *EMITTED_PREFS_JSON
                 .get_or_init(|| Mutex::new(None))
                 .lock()
-                .unwrap() = Some(map);
+                .unwrap_or_else(|e| e.into_inner()) = Some(map);
         }
         loaded
     }
@@ -483,6 +590,19 @@ pub struct DesktopApp {
     pub icon_name: String,
     pub categories: Vec<String>,
     pub icon: Option<BitmapIcon>,
+}
+
+impl std::fmt::Debug for DesktopApp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopApp")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("exec_argv", &self.exec_argv)
+            .field("icon_name", &self.icon_name)
+            .field("categories", &self.categories)
+            .field("icon", &self.icon.as_ref().map(|i| i.id))
+            .finish()
+    }
 }
 
 impl DesktopApp {
@@ -539,6 +659,10 @@ pub const BYPASS_CHARGE_LIMIT_PCT: u8 = 90;
 #[derive(Debug, Clone, PartialEq)]
 pub struct SysSnapshot {
     pub time_hm: String,
+    /// HH:MM:SS — only refreshed while `show_seconds` is on (avoids 1 Hz redraws otherwise).
+    pub time_hms: String,
+    /// Combined rx+tx rate, bytes/s — only refreshed while `show_netspeed` is on.
+    pub net_speed_bps: u64,
     pub date_short: String,
     pub date_long: String,
 
@@ -578,12 +702,15 @@ pub struct SysSnapshot {
     pub media_playing: bool,
     pub media_title: String,
     pub media_artist: String,
+    pub screen_recording: bool,
 }
 
 impl Default for SysSnapshot {
     fn default() -> Self {
         Self {
             time_hm: "12:00".into(),
+            time_hms: "12:00:00".into(),
+            net_speed_bps: 0,
             date_short: "11月13日 周五".into(),
             date_long: "11月13日 星期五".into(),
             bat_pct: 86,
@@ -616,6 +743,7 @@ impl Default for SysSnapshot {
             media_playing: false,
             media_title: String::new(),
             media_artist: String::new(),
+            screen_recording: false,
         }
     }
 }
@@ -625,6 +753,8 @@ impl SysSnapshot {
     /// ignoring invisible sensor drift (`lux`, `bat_temp_c`, `pen_hover`, `pen_action_*`).
     pub fn ui_visible_eq(&self, other: &Self) -> bool {
         self.time_hm == other.time_hm
+            && self.time_hms == other.time_hms
+            && self.net_speed_bps / 1024 == other.net_speed_bps / 1024
             && self.date_short == other.date_short
             && self.date_long == other.date_long
             && self.bat_pct == other.bat_pct
@@ -847,6 +977,8 @@ pub(crate) fn parse_shell_ctrl_line(line: &str) -> Option<ShellBusEvent> {
         "close" | "dismiss" => Some(ShellBusEvent::DismissOverlays),
         "annot" => Some(ShellBusEvent::StartAnnot),
         "quicknote" => Some(ShellBusEvent::ToggleQuickNote),
+        "clipboard" => Some(ShellBusEvent::ToggleClipboard),
+        "record" | "screen-record" => Some(ShellBusEvent::ToggleScreenRecord),
         "win-menu" => {
             let win_id = parts.next()?.parse::<u64>().ok()?;
             let cx = parts.next()?.parse::<f32>().ok()?;
@@ -1178,6 +1310,19 @@ fn spawn_pogo_touchpad_edge_listener(
         });
 }
 
+pub fn set_logind_locked_hint(locked: bool) {
+    let _ = send_async_bus_cmd(AsyncBusCmd::SetLogindLockedHint(locked, None));
+}
+
+/// Synchronously flush `org.freedesktop.login1.Session.SetLockedHint(locked)` (up to 350 ms)
+/// so isolated `tb520fu-lock` reliably updates logind before exiting.
+pub fn set_logind_locked_hint_sync(locked: bool) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    if send_async_bus_cmd(AsyncBusCmd::SetLogindLockedHint(locked, Some(tx))) {
+        let _ = rx.recv_timeout(Duration::from_millis(350));
+    }
+}
+
 pub fn unlock_logind_session() {
     if !send_async_bus_cmd(AsyncBusCmd::UnlockLogindSession) {
         std::thread::spawn(|| {
@@ -1226,6 +1371,7 @@ pub enum AsyncBusCmd {
     SetChargeLimit(u8),
     ToggleMute,
     ToggleMicMute,
+    SetLogindLockedHint(bool, Option<mpsc::SyncSender<bool>>),
     UnlockLogindSession,
     GpuBoost(u16),
     SetWaydroidActive(bool),
@@ -1425,6 +1571,13 @@ fn poll_inprocess_hw_and_clock(prev: &mut SysSnapshot) {
     prev.time_hm = hm;
     prev.date_short = ds;
     prev.date_long = dl;
+    let (want_secs, want_net) = live_topbar_flags();
+    if want_secs {
+        prev.time_hms = format_local_clock_hms();
+    }
+    if want_net {
+        prev.net_speed_bps = sample_net_speed_bps();
+    }
 
     // 1. Hardware daemon (`autobright`, `brightness`, `torch`, `charge_limit`, `pen`, `pen_hover`, `pen_action`)
     if let Some(st) = tb520fu_sys::daemon::get_status_fast() {
@@ -1882,6 +2035,9 @@ pub fn spawn_shell_async_runtime(
                     }
                 }
             });
+        // App-menu hot refresh: newly installed/removed .desktop entries appear
+        // without a shell restart (same bus + eventfd wakeup pattern).
+        crate::app_watch::spawn_app_menu_watcher(bus_tx.clone(), wakeup_fd);
     }
 
     // Seed initial sysfs/clock/PipeWire snapshot synchronously so frame 1 already shows accurate clock, battery & volume
@@ -1931,18 +2087,39 @@ pub fn spawn_shell_async_runtime(
                     let sock_path = shell_ctrl_sock_path();
                     let _ = fs::remove_file(&sock_path);
                     if let Ok(listener) = tokio::net::UnixListener::bind(&sock_path) {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(
+                            &sock_path,
+                            fs::Permissions::from_mode(0o600),
+                        );
                         let tx_ctrl = bus_tx.clone();
                         tokio::task::spawn_local(async move {
+                            const MAX_CTRL_LINE: usize = 4096;
                             while let Ok((stream, _)) = listener.accept().await {
                                 let tx_conn = tx_ctrl.clone();
                                 tokio::task::spawn_local(async move {
-                                    let mut lines = tokio::io::AsyncBufReadExt::lines(
-                                        tokio::io::BufReader::new(stream),
-                                    );
-                                    while let Ok(Some(line)) = lines.next_line().await {
-                                        if let Some(ev) = parse_shell_ctrl_line(&line) {
-                                            let _ = tx_conn.send(ev);
-                                            wake_fd(wakeup_fd);
+                                    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+                                    let mut reader = tokio::io::BufReader::new(stream);
+                                    loop {
+                                        let mut raw = Vec::new();
+                                        let mut limited =
+                                            (&mut reader).take((MAX_CTRL_LINE + 1) as u64);
+                                        let res = tokio::time::timeout(
+                                            Duration::from_secs(2),
+                                            limited.read_until(b'\n', &mut raw),
+                                        )
+                                        .await;
+                                        let Ok(Ok(n)) = res else {
+                                            break;
+                                        };
+                                        if n == 0 || raw.len() > MAX_CTRL_LINE {
+                                            break;
+                                        }
+                                        if let Ok(line) = std::str::from_utf8(&raw) {
+                                            if let Some(ev) = parse_shell_ctrl_line(line) {
+                                                let _ = tx_conn.send(ev);
+                                                wake_fd(wakeup_fd);
+                                            }
                                         }
                                     }
                                 });
@@ -1970,13 +2147,25 @@ pub fn spawn_shell_async_runtime(
                     tokio::task::spawn_local(async move {
                         refresh_audio_wpctl(&shared_aud, wakeup_fd).await;
                         loop {
-                            let Ok(mut child) = tokio::process::Command::new("pactl")
-                                .arg("subscribe")
+                            // Bind child lifetime to `tb520fu-shell` via `PR_SET_PDEATHSIG` so
+                            // `KillMode=process` (kept for app-launcher children) never leaks
+                            // orphan `pactl subscribe` processes across shell restarts.
+                            let parent_pid = unsafe { libc::getpid() };
+                            let mut cmd = tokio::process::Command::new("pactl");
+                            cmd.arg("subscribe")
                                 .stdout(Stdio::piped())
                                 .stderr(Stdio::null())
-                                .kill_on_drop(true)
-                                .spawn()
-                            else {
+                                .kill_on_drop(true);
+                            unsafe {
+                                cmd.pre_exec(move || {
+                                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                                    if libc::getppid() != parent_pid {
+                                        libc::_exit(0);
+                                    }
+                                    Ok(())
+                                });
+                            }
+                            let Ok(mut child) = cmd.spawn() else {
                                 tokio::time::sleep(Duration::from_secs(5)).await;
                                 continue;
                             };
@@ -2162,62 +2351,37 @@ pub fn spawn_shell_async_runtime(
                     let sc_lg = sc.clone();
                     let tx_lg = bus_tx.clone();
                     tokio::task::spawn_local(async move {
+                        let mut seat0_path = find_seat0_session_path(&sc_lg).await;
                         if session_daemon {
-                            let my_uid = unsafe { libc::getuid() };
-                            if let Ok(reply) = sc_lg
-                                .call_method(
-                                    Some("org.freedesktop.login1"),
-                                    "/org/freedesktop/login1",
-                                    Some("org.freedesktop.login1.Manager"),
-                                    "ListSessions",
-                                    &(),
-                                )
-                                .await
-                            {
-                                type SessRow = (
-                                    String,
-                                    u32,
-                                    String,
-                                    String,
-                                    zbus::zvariant::OwnedObjectPath,
-                                );
-                                if let Ok(rows) = reply.body().deserialize::<Vec<SessRow>>() {
-                                    for (_id, uid, _user, seat, path) in rows {
-                                        if uid == my_uid && seat == "seat0" {
-                                            if let Ok(prop) = sc_lg
-                                                .call_method(
-                                                    Some("org.freedesktop.login1"),
-                                                    path.as_str(),
-                                                    Some("org.freedesktop.DBus.Properties"),
-                                                    "Get",
-                                                    &("org.freedesktop.login1.Session", "LockedHint"),
-                                                )
-                                                .await
-                                            {
-                                                if let Ok(val) = prop
-                                                    .body()
-                                                    .deserialize::<zbus::zvariant::OwnedValue>()
-                                                {
-                                                    if bool::try_from(val).unwrap_or(false) {
-                                                        let _ = tx_lg.send(
-                                                            crate::notifications::ShellBusEvent::LockRequested,
-                                                        );
-                                                        wake_fd(wakeup_fd);
-                                                    }
-                                                }
-                                            }
-                                            break;
+                            if let Some(ref path) = seat0_path {
+                                if let Ok(prop) = sc_lg
+                                    .call_method(
+                                        Some("org.freedesktop.login1"),
+                                        path.as_str(),
+                                        Some("org.freedesktop.DBus.Properties"),
+                                        "Get",
+                                        &("org.freedesktop.login1.Session", "LockedHint"),
+                                    )
+                                    .await
+                                {
+                                    if let Ok(val) = prop
+                                        .body()
+                                        .deserialize::<zbus::zvariant::OwnedValue>()
+                                    {
+                                        if bool::try_from(val).unwrap_or(false) {
+                                            let _ = tx_lg.send(
+                                                crate::notifications::ShellBusEvent::LockRequested,
+                                            );
+                                            wake_fd(wakeup_fd);
                                         }
                                     }
                                 }
                             }
                         }
 
-                        let Ok(rule) = zbus::MatchRule::builder()
-                            .msg_type(zbus::message::Type::Signal)
-                            .interface("org.freedesktop.login1.Session")
-                            .map(|b| b.build())
-                        else {
+                        let Some(rule) = build_logind_session_match_rule(
+                            seat0_path.as_ref().map(|p| p.as_str()),
+                        ) else {
                             return;
                         };
                         let Ok(mut stream) =
@@ -2226,10 +2390,34 @@ pub fn spawn_shell_async_runtime(
                             return;
                         };
                         while let Some(msg) = next_bus_msg(&mut stream).await {
-                            let ev_opt = msg
-                                .header()
-                                .member()
-                                .and_then(|m| crate::notifications::decode_logind_signal(m.as_str()));
+                            // Defense-in-depth: require signal path to match our own seat0 session
+                            // and sender to be the UID-0 owner of `org.freedesktop.login1`.
+                            if seat0_path.is_none() {
+                                seat0_path = find_seat0_session_path(&sc_lg).await;
+                            }
+                            let expected_path = match seat0_path.as_ref() {
+                                Some(p) => p.as_str(),
+                                None => continue,
+                            };
+                            let (msg_path, sender, ev_opt) = {
+                                let hdr = msg.header();
+                                (
+                                    hdr.path().map(|p| p.as_str().to_string()),
+                                    hdr.sender().map(|s| s.as_str().to_string()),
+                                    hdr.member().and_then(|m| {
+                                        crate::notifications::decode_logind_signal(m.as_str())
+                                    }),
+                                )
+                            };
+                            if msg_path.as_deref() != Some(expected_path) {
+                                continue;
+                            }
+                            let Some(sender) = sender else {
+                                continue;
+                            };
+                            if !sender_is_root_login1(&sc_lg, &sender).await {
+                                continue;
+                            }
                             if let Some(ev) = ev_opt {
                                 let _ = tx_lg.send(ev);
                                 wake_fd(wakeup_fd);
@@ -2761,11 +2949,26 @@ pub fn spawn_shell_async_runtime(
                             tb520fu_sys::audio::toggle_mic_mute_async().await;
                             refresh_audio_wpctl(&shared, wakeup_fd).await;
                         }
+                        AsyncBusCmd::SetLogindLockedHint(locked, ack) => {
+                            let ok = match sys_conn {
+                                Some(ref sc) => set_seat0_locked_hint(sc, locked).await,
+                                None => false,
+                            };
+                            if let Some(tx) = ack {
+                                let _ = tx.send(ok);
+                            }
+                        }
                         AsyncBusCmd::UnlockLogindSession => {
-                            let _ = tokio::process::Command::new("loginctl")
-                                .arg("unlock-session")
-                                .status()
-                                .await;
+                            let dbus_ok = match sys_conn {
+                                Some(ref sc) => set_seat0_locked_hint(sc, false).await,
+                                None => false,
+                            };
+                            if !dbus_ok {
+                                let _ = tokio::process::Command::new("loginctl")
+                                    .arg("unlock-session")
+                                    .status()
+                                    .await;
+                            }
                         }
                         AsyncBusCmd::GpuBoost(ms) => {
                             let _ = tokio::task::spawn_blocking(move || {
@@ -2801,20 +3004,32 @@ pub fn spawn_shell_async_runtime(
 
 // ---------------- Desktop App Scanner ----------------
 
-pub fn scan_desktop_apps() -> Vec<DesktopApp> {
+/// XDG applications dirs scanned for the app menu (also watched by `app_watch`).
+pub fn desktop_app_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![PathBuf::from("/usr/share/applications")];
     if let Ok(home) = std::env::var("HOME") {
         dirs.push(PathBuf::from(home).join(".local/share/applications"));
     }
+    dirs
+}
+
+pub fn scan_desktop_apps() -> Vec<DesktopApp> {
+    let dirs = desktop_app_dirs();
 
     let mut apps: Vec<DesktopApp> = Vec::new();
-    for dir in dirs {
+    // XDG：用户目录优先，同一个 desktop id 只认优先级最高的那份——
+    // 用户目录里 NoDisplay 的副本要能把系统那份藏掉（如 ~/.local 的 Waydroid.desktop）。
+    let mut seen_ids: std::collections::HashSet<std::ffi::OsString> = Default::default();
+    for dir in dirs.iter().rev() {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         for e in entries.flatten() {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) != Some("desktop") {
+                continue;
+            }
+            if !seen_ids.insert(e.file_name()) {
                 continue;
             }
             if let Some(app) = parse_desktop_file(&p) {
@@ -3069,7 +3284,7 @@ fn load_icon_via_gdk_pixbuf(path: &Path, target_px: i32) -> Option<BitmapIcon> {
     }
 }
 
-fn load_icon_file_128(path: &Path) -> Option<BitmapIcon> {
+pub(crate) fn load_icon_file_128(path: &Path) -> Option<BitmapIcon> {
     let p_str = path.to_string_lossy();
     if p_str.contains("-symbolic") || p_str.contains("/symbolic/") {
         return None;
@@ -3097,11 +3312,14 @@ pub fn resolve_desktop_icon(icon_name: &str, app_id: &str) -> Option<BitmapIcon>
     roots.push(PathBuf::from("/usr/local/share/icons"));
     roots.push(PathBuf::from("/usr/share/icons"));
 
-    const THEMES: &[&str] = &["hicolor", "Papirus", "breeze", "Adwaita", "gnome", "locolor"];
+    const THEMES: &[&str] = &["Papirus", "Papirus-Light", "Papirus-Dark", "hicolor", "breeze", "Adwaita", "gnome", "locolor"];
     const SUBDIRS: &[&str] = &["apps", "devices", "categories", "mimetypes", "places"];
     const SIZES_AND_EXTS: &[(&str, &str)] = &[
         ("scalable", "svg"),
         ("scalable", "svgz"),
+        ("64x64", "svg"),
+        ("48x48", "svg"),
+        ("128x128", "svg"),
         ("512x512", "png"),
         ("256x256@2", "png"),
         ("256x256", "png"),
@@ -3110,6 +3328,7 @@ pub fn resolve_desktop_icon(icon_name: &str, app_id: &str) -> Option<BitmapIcon>
         ("96x96", "png"),
         ("64x64", "png"),
         ("48x48", "png"),
+        ("32x32", "svg"),
         ("32x32", "png"),
     ];
 
@@ -3173,6 +3392,103 @@ pub fn resolve_desktop_icon(icon_name: &str, app_id: &str) -> Option<BitmapIcon>
         }
     }
     None
+}
+
+async fn find_seat0_session_path(
+    sc: &zbus::Connection,
+) -> Option<zbus::zvariant::OwnedObjectPath> {
+    let my_uid = unsafe { libc::getuid() };
+    let reply = sc
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.login1.Manager"),
+            "ListSessions",
+            &(),
+        )
+        .await
+        .ok()?;
+    type SessRow = (
+        String,
+        u32,
+        String,
+        String,
+        zbus::zvariant::OwnedObjectPath,
+    );
+    let rows = reply.body().deserialize::<Vec<SessRow>>().ok()?;
+    for (_id, uid, _user, seat, path) in rows {
+        if uid == my_uid && seat == "seat0" {
+            return Some(path);
+        }
+    }
+    None
+}
+
+async fn set_seat0_locked_hint(sc: &zbus::Connection, locked: bool) -> bool {
+    let Some(path) = find_seat0_session_path(sc).await else {
+        return false;
+    };
+    sc.call_method(
+        Some("org.freedesktop.login1"),
+        path.as_str(),
+        Some("org.freedesktop.login1.Session"),
+        "SetLockedHint",
+        &(locked,),
+    )
+    .await
+    .is_ok()
+}
+
+/// Verify that a System D-Bus signal sender both owns `org.freedesktop.login1`
+/// and runs as UID 0 (`systemd-logind`).
+async fn sender_is_root_login1(sc: &zbus::Connection, sender: &str) -> bool {
+    let Ok(owner_reply) = sc
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &("org.freedesktop.login1",),
+        )
+        .await
+    else {
+        return false;
+    };
+    let Ok(owner) = owner_reply.body().deserialize::<String>() else {
+        return false;
+    };
+    if owner != sender {
+        return false;
+    }
+    let Ok(uid_reply) = sc
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetConnectionUnixUser",
+            &(sender,),
+        )
+        .await
+    else {
+        return false;
+    };
+    uid_reply.body().deserialize::<u32>().ok() == Some(0)
+}
+
+fn build_logind_session_match_rule(
+    session_path: Option<&str>,
+) -> Option<zbus::MatchRule<'static>> {
+    let b = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.freedesktop.login1")
+        .ok()?
+        .interface("org.freedesktop.login1.Session")
+        .ok()?;
+    let b = match session_path {
+        Some(p) => b.path(p.to_string()).ok()?,
+        None => b,
+    };
+    Some(b.build())
 }
 
 #[cfg(test)]
@@ -3454,5 +3770,29 @@ mod tests {
         assert!(prefs.apply_set_pref("muted_notif_apps", "[\"Telegram\"]"));
         assert!(prefs.is_app_muted("Telegram"));
         assert!(prefs.should_suppress_banner(10 * 60, false, "Telegram"));
+    }
+
+    #[test]
+    fn logind_session_match_rule_pins_sender_interface_and_session_path() {
+        let rule = build_logind_session_match_rule(Some("/org/freedesktop/login1/session/_35"))
+            .expect("valid match rule");
+        let wire = rule.to_string();
+        assert!(wire.contains("sender='org.freedesktop.login1'"), "{wire}");
+        assert!(
+            wire.contains("interface='org.freedesktop.login1.Session'"),
+            "{wire}"
+        );
+        assert!(
+            wire.contains("path='/org/freedesktop/login1/session/_35'"),
+            "{wire}"
+        );
+
+        let fallback = build_logind_session_match_rule(None).expect("fallback match rule");
+        let fb_wire = fallback.to_string();
+        assert!(
+            fb_wire.contains("sender='org.freedesktop.login1'"),
+            "{fb_wire}"
+        );
+        assert!(!fb_wire.contains("path="), "{fb_wire}");
     }
 }

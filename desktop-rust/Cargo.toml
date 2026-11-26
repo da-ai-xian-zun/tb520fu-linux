@@ -7,6 +7,7 @@ members = [
     "crates/tb520fu-shell",
     "crates/tb520fu-sys",
     "crates/tb520fu-settings",
+    "crates/tb520fu-clipd",
 ]
 
 [workspace.package]

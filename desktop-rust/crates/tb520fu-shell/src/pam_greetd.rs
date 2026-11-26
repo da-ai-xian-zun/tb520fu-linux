@@ -94,6 +94,68 @@ unsafe extern "C" fn pam_conv_cb(
     PAM_SUCCESS
 }
 
+type PamStartFn = unsafe extern "C" fn(
+    *const libc::c_char,
+    *const libc::c_char,
+    *const PamConv,
+    *mut *mut PamHandle,
+) -> libc::c_int;
+type PamAuthFn = unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> libc::c_int;
+type PamEndFn = unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> libc::c_int;
+type PamStrerrFn = unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> *const libc::c_char;
+
+struct PamApi {
+    /// Kept resident for the lifetime of the process — never `dlclose`d so PAM modules
+    /// with thread-local destructors cannot segfault after returning.
+    _lib: libloading::Library,
+    pam_start: PamStartFn,
+    pam_authenticate: PamAuthFn,
+    pam_acct_mgmt: PamAuthFn,
+    pam_end: PamEndFn,
+    pam_strerror: Option<PamStrerrFn>,
+}
+
+// SAFETY: `PamApi` holds a resident `dlopen` handle and resolved C function pointers.
+unsafe impl Send for PamApi {}
+unsafe impl Sync for PamApi {}
+
+fn pam_api() -> Result<&'static PamApi, String> {
+    static PAM: std::sync::OnceLock<Result<PamApi, String>> = std::sync::OnceLock::new();
+    match PAM.get_or_init(|| unsafe {
+        let lib = libloading::Library::new("libpam.so.0")
+            .or_else(|_| libloading::Library::new("/lib/aarch64-linux-gnu/libpam.so.0"))
+            .or_else(|_| libloading::Library::new("/lib/x86_64-linux-gnu/libpam.so.0"))
+            .map_err(|e| format!("无法加载 libpam.so.0: {e}"))?;
+        let pam_start: PamStartFn = *lib
+            .get::<PamStartFn>(b"pam_start\0")
+            .map_err(|e| e.to_string())?;
+        let pam_authenticate: PamAuthFn = *lib
+            .get::<PamAuthFn>(b"pam_authenticate\0")
+            .map_err(|e| e.to_string())?;
+        let pam_acct_mgmt: PamAuthFn = *lib
+            .get::<PamAuthFn>(b"pam_acct_mgmt\0")
+            .map_err(|e| e.to_string())?;
+        let pam_end: PamEndFn = *lib
+            .get::<PamEndFn>(b"pam_end\0")
+            .map_err(|e| e.to_string())?;
+        let pam_strerror: Option<PamStrerrFn> = lib
+            .get::<PamStrerrFn>(b"pam_strerror\0")
+            .ok()
+            .map(|s| *s);
+        Ok(PamApi {
+            _lib: lib,
+            pam_start,
+            pam_authenticate,
+            pam_acct_mgmt,
+            pam_end,
+            pam_strerror,
+        })
+    }) {
+        Ok(api) => Ok(api),
+        Err(e) => Err(e.clone()),
+    }
+}
+
 /// Authenticate `username` + `password` against standard Linux PAM (`login` stack -> `pam_unix.so` / `unix_chkpwd`),
 /// followed by `pam_acct_mgmt` account validity verification.
 pub fn verify_pam_password(username: &str, password: &str) -> Result<(), String> {
@@ -101,51 +163,26 @@ pub fn verify_pam_password(username: &str, password: &str) -> Result<(), String>
     let c_user = CString::new(username).map_err(|e| e.to_string())?;
     let c_pass = CString::new(password).map_err(|_| "密码包含非法空字符".to_string())?;
 
+    let api = pam_api()?;
     let res = unsafe {
-        let lib = libloading::Library::new("libpam.so.0")
-            .or_else(|_| libloading::Library::new("/lib/aarch64-linux-gnu/libpam.so.0"))
-            .or_else(|_| libloading::Library::new("/lib/x86_64-linux-gnu/libpam.so.0"))
-            .map_err(|e| format!("无法加载 libpam.so.0: {e}"))?;
-
-        type PamStartFn = unsafe extern "C" fn(
-            *const libc::c_char,
-            *const libc::c_char,
-            *const PamConv,
-            *mut *mut PamHandle,
-        ) -> libc::c_int;
-        type PamAuthFn = unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> libc::c_int;
-        type PamEndFn = unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> libc::c_int;
-        type PamStrerrFn =
-            unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> *const libc::c_char;
-
-        let pam_start: libloading::Symbol<PamStartFn> =
-            lib.get(b"pam_start\0").map_err(|e| e.to_string())?;
-        let pam_authenticate: libloading::Symbol<PamAuthFn> =
-            lib.get(b"pam_authenticate\0").map_err(|e| e.to_string())?;
-        let pam_acct_mgmt: libloading::Symbol<PamAuthFn> =
-            lib.get(b"pam_acct_mgmt\0").map_err(|e| e.to_string())?;
-        let pam_end: libloading::Symbol<PamEndFn> =
-            lib.get(b"pam_end\0").map_err(|e| e.to_string())?;
-        let pam_strerror: Option<libloading::Symbol<PamStrerrFn>> = lib.get(b"pam_strerror\0").ok();
-
         let conv = PamConv {
             conv: pam_conv_cb,
             appdata_ptr: (&c_pass as *const CString) as *mut libc::c_void,
         };
         let mut pamh: *mut PamHandle = std::ptr::null_mut();
-        let rc_start = pam_start(c_service.as_ptr(), c_user.as_ptr(), &conv, &mut pamh);
+        let rc_start = (api.pam_start)(c_service.as_ptr(), c_user.as_ptr(), &conv, &mut pamh);
         if rc_start != PAM_SUCCESS || pamh.is_null() {
             Err(format!("PAM 初始化失败 ({rc_start})"))
         } else {
-            let rc_auth = pam_authenticate(pamh, 0);
+            let rc_auth = (api.pam_authenticate)(pamh, 0);
             let rc_final = if rc_auth == PAM_SUCCESS {
-                pam_acct_mgmt(pamh, 0)
+                (api.pam_acct_mgmt)(pamh, 0)
             } else {
                 rc_auth
             };
             let err_msg = if rc_final != PAM_SUCCESS {
-                let detail = pam_strerror
-                    .as_ref()
+                let detail = api
+                    .pam_strerror
                     .map(|f| f(pamh, rc_final))
                     .filter(|p| !p.is_null())
                     .map(|p| CStr::from_ptr(p).to_string_lossy().into_owned())
@@ -154,7 +191,7 @@ pub fn verify_pam_password(username: &str, password: &str) -> Result<(), String>
             } else {
                 None
             };
-            let _ = pam_end(pamh, rc_final);
+            let _ = (api.pam_end)(pamh, rc_final);
 
             if let Some(_detail) = err_msg {
                 Err("密码错误，请重试".into())
@@ -169,24 +206,86 @@ pub fn verify_pam_password(username: &str, password: &str) -> Result<(), String>
     res
 }
 
-/// Detect current desktop username from kernel UID (`getpwuid(getuid())`) FIRST,
+/// Detect current desktop username from kernel UID (`getpwuid_r(getuid())`) FIRST,
 /// never trusting `$USER` over the real process UID for PAM session locking.
 pub fn current_username() -> String {
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if !pw.is_null() && !(*pw).pw_name.is_null() {
-            let s = CStr::from_ptr((*pw).pw_name).to_string_lossy().into_owned();
+    let uid = unsafe { libc::getuid() };
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut res: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0u8; 1024];
+    loop {
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 65536 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc == 0 && !res.is_null() && !pwd.pw_name.is_null() {
+            let s = unsafe { CStr::from_ptr(pwd.pw_name) }
+                .to_string_lossy()
+                .into_owned();
             if !s.is_empty() && s != "_greetd" {
                 return s;
             }
         }
+        break;
     }
     if let Ok(u) = std::env::var("USER") {
         if !u.trim().is_empty() && u != "_greetd" {
             return u;
         }
     }
-    "debian".into()
+    discover_default_login_user()
+}
+
+/// Enumerate human login accounts (`1000 <= uid < 65534`, interactive shell) from `/etc/passwd`
+/// so greetd does not hardcode `"debian"`.
+pub fn parse_default_login_user_from_passwd(contents: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut cols = line.split(':');
+        let Some(name) = cols.next() else { continue };
+        let _pw = cols.next();
+        let Some(uid_str) = cols.next() else { continue };
+        let _gid = cols.next();
+        let _gecos = cols.next();
+        let _home = cols.next();
+        let shell = cols.next().unwrap_or("");
+        if name.is_empty() || name == "_greetd" || name == "nobody" {
+            continue;
+        }
+        let Ok(uid) = uid_str.parse::<u32>() else {
+            continue;
+        };
+        if !(1000..65534).contains(&uid) {
+            continue;
+        }
+        if shell.ends_with("/nologin") || shell.ends_with("/false") || shell.is_empty() {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(b_uid, _)| uid < *b_uid) {
+            best = Some((uid, name.to_string()));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+pub fn discover_default_login_user() -> String {
+    std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|txt| parse_default_login_user_from_passwd(&txt))
+        .unwrap_or_else(|| "debian".into())
 }
 
 // ---------------- `greetd` Native IPC Client (`$GREETD_SOCK`) ----------------
@@ -303,5 +402,31 @@ pub fn greetd_login(
             let _ = greetd_send(&mut stream, &GreetdReq::CancelSession);
             Err("greetd 状态异常".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwd_parser_picks_first_interactive_human_user_and_skips_system_accounts() {
+        let sample = "\
+root:x:0:0:root:/root:/bin/bash
+daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
+_greetd:x:998:998:greetd:/var/lib/greetd:/usr/sbin/nologin
+nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
+svc1000:x:1000:1000:service:/nonexistent:/bin/false
+alice:x:1002:1002:Alice:/home/alice:/bin/zsh
+bob:x:1001:1001:Bob:/home/bob:/bin/bash
+";
+        assert_eq!(
+            parse_default_login_user_from_passwd(sample).as_deref(),
+            Some("bob")
+        );
+        assert_eq!(
+            parse_default_login_user_from_passwd("root:x:0:0:root:/root:/bin/bash\n"),
+            None
+        );
     }
 }

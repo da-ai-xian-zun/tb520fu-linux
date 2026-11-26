@@ -1,29 +1,18 @@
 // SPDX-License-Identifier: MIT
-pub mod app_menu;
-pub mod curtain;
-pub mod ime_popup;
-pub mod lockscreen;
-pub mod niri_ipc;
-pub mod notifications;
-pub mod pam_greetd;
-pub mod statusbar;
-pub mod stylus_tools;
-pub mod sys_state;
-
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tb520fu_osk::fcitx::{
-    lookup_evdev_code, spawn_fcitx_bridge, FcitxCmd, FcitxEvent, KimpanelEvent,
-};
+use tb520fu_osk::fcitx::{lookup_evdev_code, spawn_fcitx_bridge, FcitxCmd, FcitxEvent};
 use tb520fu_osk::kbd_watch::{spawn_kbd_watcher, KbdState};
 use tb520fu_osk::layouts::KbMode;
 use tb520fu_osk::render::OskRenderer;
 use tb520fu_osk::state::{OskState, OutgoingAction, PanelKind};
 use tb520fu_ui::canvas::{Canvas, RectF};
-use tb520fu_ui::clipboard::spawn_native_clipboard;
+use tb520fu_ui::clipboard::{spawn_native_clipboard_rich, ClipboardItem};
 use tb520fu_ui::color::{Palette, Rgba, Skin};
 use tb520fu_ui::haptics::{HapticEngine, HapticKind};
 use tb520fu_ui::svg_icons::IconSet;
@@ -31,21 +20,25 @@ use tb520fu_ui::text::TextEngine;
 use tb520fu_ui::touch_gate::{GateVerdict, TouchGateShm};
 use tb520fu_ui::wayland::{KbFocus, LayerConfig, LayerKind, SurfaceId, UiEvent, WaylandApp};
 
-use crate::curtain::{Curtain, CurtainEffect};
-use crate::ime_popup::ImePopupState;
-use crate::lockscreen::{evdev_to_ascii, Lockscreen};
-use crate::niri_ipc::{
-    apply_portrait_policy, send_niri_request, spawn_niri_listener, ExternalOutput, NiriSnapshot,
-    WindowInfo, WorkspaceInfo,
+use tb520fu_shell::curtain::{Curtain, CurtainEffect};
+use tb520fu_shell::headless_png::run_headless_png;
+use tb520fu_shell::ime_popup::ImePopupState;
+use tb520fu_shell::lockscreen::{evdev_to_ascii, Lockscreen};
+use tb520fu_shell::niri_ipc::{apply_portrait_policy, spawn_niri_listener, NiriSnapshot};
+use tb520fu_shell::notifications::{BannerAction, BannerOsdView, HwOsdCmd, NotifItem, ShellBusEvent};
+use tb520fu_shell::polkit_agent::{PolkitCmd, PolkitDialog, PolkitEvent};
+use tb520fu_shell::recorder::ScreenRecorder;
+use tb520fu_shell::statusbar::{
+    BarAction, PullWing, StatusBar, BAR_HEIGHT, MEDIA_EQ_SUB_H, MEDIA_EQ_SUB_W,
 };
-use crate::notifications::{BannerAction, BannerOsdView, HwOsdCmd, NotifItem, ShellBusEvent};
-use crate::statusbar::{BarAction, PullWing, StatusBar, BAR_HEIGHT};
-use crate::stylus_tools::{CompanionTools, InkStroke, StrokePt, ToolEffect};
-use crate::sys_state::{
+use tb520fu_shell::stylus_tools::{CompanionTools, ToolEffect};
+use tb520fu_shell::sys_state::{
     scan_desktop_apps, send_shell_ctrl_sock, set_brightness_pct, set_volume_pct,
-    spawn_shell_async_runtime, sync_display_ctm_and_hz, toggle_mic_mute, toggle_mute, BtDevKind,
-    BtPeripheral, ShellPrefs, SysSnapshot, WifiNetwork,
+    spawn_shell_async_runtime, sync_display_ctm_and_hz, toggle_mic_mute, toggle_mute, ShellPrefs,
+    SysSnapshot,
 };
+use tb520fu_shell::tray::{TrayCmd, TrayEvent, TrayItemView, TrayMenuState};
+use tb520fu_shell::{composite_subcanvas, inline_osk_origin};
 
 static SIGUSR1_LOCK: AtomicBool = AtomicBool::new(false);
 
@@ -64,6 +57,8 @@ enum OskOwner {
     CurtainWifiPw,
     /// Inline inside `tb520fu-tools` Quick Note pad.
     ToolsQuickNote,
+    /// Inline inside `tb520fu-tools` polkit password dialog.
+    ToolsPolkit,
     /// Inline inside `ext_session_lock_v1` Lockscreen password stage.
     Lockscreen,
 }
@@ -78,7 +73,7 @@ impl OskOwner {
     fn is_inline(self) -> bool {
         matches!(
             self,
-            Self::CurtainSearch | Self::CurtainWifiPw | Self::ToolsQuickNote
+            Self::CurtainSearch | Self::CurtainWifiPw | Self::ToolsQuickNote | Self::ToolsPolkit
         )
     }
 }
@@ -92,6 +87,7 @@ enum ShellTextFocus {
     AppSearch,
     WifiPassword,
     QuickNote,
+    Polkit,
 }
 
 impl ShellTextFocus {
@@ -105,7 +101,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     if args.iter().any(|a| a == "--greeter") {
-        if let Err(e) = run_greeter(&args) {
+        if let Err(e) = run_greeter_delegated(&args) {
             eprintln!("tb520fu-shell --greeter fatal: {e}");
             std::process::exit(1);
         }
@@ -153,7 +149,7 @@ fn main() {
                     .and_then(|s| s.parse::<i8>().ok())
                     .unwrap_or(6);
                 if !send_shell_ctrl_sock(&format!("bri {raw_delta}"))
-                    && !crate::sys_state::adjust_brightness_via_daemon(raw_delta)
+                    && !tb520fu_shell::sys_state::adjust_brightness_via_daemon(raw_delta)
                 {
                     let step = if raw_delta >= 0 {
                         format!("{}%+", raw_delta.unsigned_abs())
@@ -168,18 +164,20 @@ fn main() {
             }
             "lock" => {
                 if !send_shell_ctrl_sock("lock") && call_shell_dbus("Lock").is_err() {
-                    let _ = std::process::Command::new("loginctl")
-                        .arg("lock-session")
-                        .status();
-                    let _ = std::process::Command::new("pkill")
-                        .args(["-USR1", "-x", "tb520fu-shell"])
-                        .status();
+                    if spawn_isolated_lock(false).is_none() {
+                        let _ = std::process::Command::new("loginctl")
+                            .arg("lock-session")
+                            .status();
+                        let _ = std::process::Command::new("pkill")
+                            .args(["-USR1", "-x", "tb520fu-shell"])
+                            .status();
+                    }
                 }
                 return;
             }
             "standby" => {
-                if !send_shell_ctrl_sock("standby") {
-                    let _ = call_shell_dbus("StartStandby");
+                if !send_shell_ctrl_sock("standby") && call_shell_dbus("StartStandby").is_err() {
+                    let _ = spawn_isolated_lock(true);
                 }
                 return;
             }
@@ -209,6 +207,14 @@ fn main() {
                 if !send_shell_ctrl_sock("quicknote") {
                     let _ = call_shell_dbus("ToggleQuickNote");
                 }
+                return;
+            }
+            "clipboard" => {
+                let _ = send_shell_ctrl_sock("clipboard");
+                return;
+            }
+            "record" | "screen-record" => {
+                let _ = send_shell_ctrl_sock("record");
                 return;
             }
             "get-prefs" => {
@@ -377,888 +383,66 @@ fn call_shell_set_pref(key: &str, value_json: &str) -> Result<bool, String> {
     })
 }
 
-/// Compute screen-space origin `(ox, oy)` of the embedded in-process Y700 OSK on a full-screen `sw x sh` surface.
-pub(crate) fn inline_osk_origin(osk: &OskState, sw: f32, sh: f32) -> (f32, f32) {
-    let surf_w = osk.metrics.surf_w as f32;
-    let surf_h = osk.metrics.surf_h as f32;
-    if osk.prefs.mode == KbMode::Float {
-        (
-            (osk.prefs.float_x as f32).clamp(0.0, (sw - surf_w).max(0.0)),
-            (osk.prefs.float_y as f32).clamp(0.0, (sh - surf_h).max(0.0)),
-        )
-    } else {
-        ((sw - surf_w) * 0.5, sh - surf_h)
+/// Locate the isolated `tb520fu-lock` binary (sibling of `tb520fu-shell` first, then `/usr/local/bin/tb520fu-lock`).
+fn find_lock_binary() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("tb520fu-lock");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
     }
+    let installed = PathBuf::from("/usr/local/bin/tb520fu-lock");
+    installed.is_file().then_some(installed)
 }
 
-pub(crate) fn composite_subcanvas(
-    dst: &mut Canvas,
-    sub: &Canvas,
-    logical_dx: f32,
-    logical_dy: f32,
-) {
-    let pdx = logical_dx * dst.scale;
-    let pdy = logical_dy * dst.scale;
-    for mut inst in sub.instances.iter().cloned() {
-        // MODE_CAPSULE_LINE stores `[x0, y0, x1, y1]` in `rect`; all other modes store `[x, y, w, h]`.
-        if (inst.params[0] - tb520fu_ui::canvas::MODE_CAPSULE_LINE).abs() < 0.1 {
-            inst.rect[0] += pdx;
-            inst.rect[1] += pdy;
-            inst.rect[2] += pdx;
-            inst.rect[3] += pdy;
-        } else {
-            inst.rect[0] += pdx;
-            inst.rect[1] += pdy;
-        }
-        if inst.clip_rect[2] > 0.0 && inst.clip_rect[3] > 0.0 {
-            inst.clip_rect[0] += pdx;
-            inst.clip_rect[1] += pdy;
-        }
-        if (inst.params[0] - tb520fu_ui::canvas::MODE_RADIAL_GLOW).abs() < 0.1 {
-            inst.uv_rect[0] += pdx;
-            inst.uv_rect[1] += pdy;
-        }
-        dst.instances.push(inst);
-    }
-    for b in &sub.blur_rects {
-        let mut moved = *b;
-        moved.rect.x += logical_dx;
-        moved.rect.y += logical_dy;
-        dst.blur_rects.push(moved);
-    }
-}
-
-fn run_headless_png(out_path: &str, args: &[String]) -> Result<(), String> {
-    // no compositor here: glass samples the scene's own pre-blurred wallpaper
-    tb520fu_ui::canvas::set_own_backdrop_default(true);
-    let sw = 1472u32;
-    let sh = 920u32;
-    let scale = 2.0_f32;
-    let pw = ((sw as f32) * scale).round() as u32;
-    let ph = ((sh as f32) * scale).round() as u32;
-
-    let mut scene = "console-right";
-    let mut skin = Skin::GlassDark;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--scene" if i + 1 < args.len() => {
-                scene = args[i + 1].as_str();
-                i += 1;
-            }
-            "--skin" if i + 1 < args.len() => {
-                skin = Skin::from_name(&args[i + 1]);
-                i += 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if matches!(scene, "console-wifi-light" | "ime-popup-light") {
-        skin = Skin::GlassLight;
-    }
-
-    let pal = Palette::for_skin(skin);
-    let icons = IconSet::new();
-    let mut text = TextEngine::new();
-    let mut prefs = ShellPrefs::default();
-    prefs.skin = skin;
-    prefs.night_light = false;
-
-    let mut sys = SysSnapshot {
-        time_hm: "14:36".into(),
-        date_short: "11月14日 周六".into(),
-        date_long: "11月14日 星期六".into(),
-        bat_pct: 84,
-        bat_charging: true,
-        usb_online: true,
-        bat_watts: 22.5,
-        bat_temp_c: 31.4,
-        pen_docked: true,
-        pen_charging: false,
-        pen_pct: 98,
-        pen_hover: false,
-        pen_action_seq: 0,
-        pen_action_code: 0,
-        brightness_pct: 68,
-        autobright: true,
-        lux: 245.0,
-        torch: false,
-        charge_limit: 90,
-        volume_pct: 62,
-        muted: false,
-        mic_muted: false,
-        wifi_on: true,
-        wifi_ssid: "YogaPad-5G".into(),
-        wifi_signal: 92,
-        wifi_list: vec![
-            WifiNetwork {
-                ssid: "YogaPad-5G".into(),
-                signal: 92,
-                active: true,
-                secured: true,
-                saved: true,
-            },
-            WifiNetwork {
-                ssid: "HomeLab-WiFi7".into(),
-                signal: 81,
-                active: false,
-                secured: true,
-                saved: true,
-            },
-            WifiNetwork {
-                ssid: "TB520FU-Hotspot".into(),
-                signal: 66,
-                active: false,
-                secured: true,
-                saved: false,
-            },
-        ],
-        bt_on: true,
-        bt_device: "Sony WH-1000XM5".into(),
-        bt_peripherals: vec![
-            BtPeripheral {
-                name: "Sony WH-1000XM5".into(),
-                mac: "AA:11:22:33:44:55".into(),
-                kind: BtDevKind::Audio,
-                battery_pct: Some(82),
-                official_pen: false,
-                connected: true,
-                paired: true,
-                charging: false,
-            },
-            BtPeripheral {
-                name: "MX Anywhere 3S".into(),
-                mac: "BB:11:22:33:44:55".into(),
-                kind: BtDevKind::Mouse,
-                battery_pct: Some(18),
-                official_pen: false,
-                connected: true,
-                paired: true,
-                charging: false,
-            },
-            BtPeripheral {
-                name: "Keychron K3 Pro".into(),
-                mac: "CC:11:22:33:44:55".into(),
-                kind: BtDevKind::Keyboard,
-                battery_pct: Some(64),
-                official_pen: false,
-                connected: true,
-                paired: true,
-                charging: false,
-            },
-        ],
-        power_profile: "balanced".into(),
-        media_playing: true,
-        media_title: "Clair de Lune".into(),
-        media_artist: "Claude Debussy".into(),
+fn is_lock_child_alive(slot: &mut Option<Child>) -> bool {
+    let Some(child) = slot.as_mut() else {
+        return false;
     };
-
-    if scene == "console-empty" {
-        sys.brightness_pct = 10;
-    }
-
-    // Pure-blood Niri "左一右二" ("left full-height 1, right stacked 2") + occupied WS 2 + trailing empty WS 3 `○`!
-    let mut niri = NiriSnapshot {
-        connected: true,
-        workspaces: vec![
-            WorkspaceInfo {
-                id: 1,
-                idx: 1,
-                output: "DSI-1".into(),
-                is_active: true,
-                is_focused: true,
-            },
-            WorkspaceInfo {
-                id: 2,
-                idx: 2,
-                output: "DSI-1".into(),
-                is_active: false,
-                is_focused: false,
-            },
-        ],
-        windows: vec![
-            WindowInfo {
-                id: 10,
-                title: "nvim — desktop-rust".into(),
-                app_id: "foot".into(),
-                workspace_id: Some(1),
-                is_focused: true,
-                col_index: Some(1),
-                row_index: Some(1),
-                tile_width: 718.0,
-                tile_height: 850.0,
-                ..Default::default()
-            },
-            WindowInfo {
-                id: 11,
-                title: "Firefox".into(),
-                app_id: "firefox".into(),
-                workspace_id: Some(1),
-                is_focused: false,
-                col_index: Some(2),
-                row_index: Some(1),
-                tile_width: 718.0,
-                tile_height: 430.0,
-                ..Default::default()
-            },
-            WindowInfo {
-                id: 12,
-                title: "cargo test".into(),
-                app_id: "foot".into(),
-                workspace_id: Some(1),
-                is_focused: false,
-                col_index: Some(2),
-                row_index: Some(2),
-                tile_width: 718.0,
-                tile_height: 408.0,
-                ..Default::default()
-            },
-            WindowInfo {
-                id: 20,
-                title: "Rnote".into(),
-                app_id: "rnote".into(),
-                workspace_id: Some(2),
-                is_focused: false,
-                col_index: Some(1),
-                row_index: Some(1),
-                tile_width: 1200.0,
-                tile_height: 850.0,
-                ..Default::default()
-            },
-        ],
-        overview: false,
-        external_dp: Some(ExternalOutput {
-            name: "DP-1".into(),
-            enabled: true,
-        }),
-    };
-
-    let mut notifs = vec![
-        NotifItem {
-            id: 1,
-            app_name: "手写笔".into(),
-            summary: "Tab Pen Pro 已充满".into(),
-            body: "电量 98%".into(),
-            time_hm: "14:20".into(),
-            created_at: Instant::now(),
-        },
-        NotifItem {
-            id: 2,
-            app_name: "蓝牙".into(),
-            summary: "MX Anywhere 3S 电量偏低".into(),
-            body: "剩余电量 18%".into(),
-            time_hm: "14:32".into(),
-            created_at: Instant::now(),
-        },
-    ];
-    if matches!(scene, "empty-home" | "console-empty") {
-        notifs.clear();
-    }
-    if scene == "empty-home" {
-        niri.windows.clear();
-        niri.workspaces.truncate(1);
-    }
-
-    let mut desktop = Canvas::new(pw, ph, scale);
-    desktop.set_screen_context(0.0, 0.0, sw as f32, sh as f32);
-
-    if scene == "lockscreen-glance" {
-        let mut lock = Lockscreen::new_session_lock(None);
-        let mut osk = OskState::new(sw, sh);
-        let mut osk_ren = OskRenderer::new();
-        let mut osk_sub = Canvas::new(64, 64, scale);
-        lock.enter_lock(&mut osk, false);
-        lock.render(
-            &mut desktop,
-            &icons,
-            &mut text,
-            &pal,
-            &sys,
-            &notifs,
-            &mut osk,
-            &mut osk_ren,
-            &mut osk_sub,
-        );
-        return desktop.save_png(out_path);
-    }
-    if scene == "lockscreen" {
-        let mut lock = Lockscreen::new_session_lock(None);
-        let mut osk = OskState::new(sw, sh);
-        let mut osk_ren = OskRenderer::new();
-        let mut osk_sub = Canvas::new(64, 64, scale);
-        lock.enter_lock(&mut osk, false);
-        lock.open_auth_stage(&mut osk, true);
-        lock.auth_reveal.snap(1.0);
-        osk.slide_y.snap(0.0);
-        lock.pw_buf = "debian".into();
-        lock.render(
-            &mut desktop,
-            &icons,
-            &mut text,
-            &pal,
-            &sys,
-            &notifs,
-            &mut osk,
-            &mut osk_ren,
-            &mut osk_sub,
-        );
-        return desktop.save_png(out_path);
-    }
-    if scene == "standby" {
-        let mut lock = Lockscreen::new_session_lock(None);
-        let mut osk = OskState::new(sw, sh);
-        let mut osk_ren = OskRenderer::new();
-        let mut osk_sub = Canvas::new(64, 64, scale);
-        lock.enter_lock(&mut osk, true);
-        lock.render(
-            &mut desktop,
-            &icons,
-            &mut text,
-            &pal,
-            &sys,
-            &notifs,
-            &mut osk,
-            &mut osk_ren,
-            &mut osk_sub,
-        );
-        return desktop.save_png(out_path);
-    }
-    if scene == "standby-frame" {
-        let mut lock = Lockscreen::new_session_lock(None);
-        let mut osk = OskState::new(sw, sh);
-        let mut osk_ren = OskRenderer::new();
-        let mut osk_sub = Canvas::new(64, 64, scale);
-        lock.enter_lock(&mut osk, true);
-        lock.set_standby_page(1);
-        lock.page_spring.snap(1.0);
-        lock.render(
-            &mut desktop,
-            &icons,
-            &mut text,
-            &pal,
-            &sys,
-            &notifs,
-            &mut osk,
-            &mut osk_ren,
-            &mut osk_sub,
-        );
-        return desktop.save_png(out_path);
-    }
-    if scene == "annot" {
-        let mut tools = CompanionTools::new();
-        tools.annot_open = true;
-        tools.annot_strokes.push(InkStroke {
-            color: Rgba::hex(0xff453a),
-            base_width: 5.5,
-            pts: vec![
-                StrokePt { x: 380.0, y: 310.0, pressure: 0.7 },
-                StrokePt { x: 520.0, y: 265.0, pressure: 0.9 },
-                StrokePt { x: 690.0, y: 295.0, pressure: 0.85 },
-                StrokePt { x: 840.0, y: 250.0, pressure: 0.6 },
-            ],
-        });
-        tools.render(&mut desktop, &icons, &mut text, &pal, &sys, &niri, &prefs);
-        return desktop.save_png(out_path);
-    }
-
-    // Render TB520FU stock wallpaper + clean borderless Niri "左一右二" tiled windows (8px radius)
-    desktop.clear(Rgba::hex(0x0b1120));
-    desktop.draw_wallpaper_background(RectF::new(0.0, 0.0, sw as f32, sh as f32), 1.0);
-
-    if scene != "empty-home" {
-        let wy = (BAR_HEIGHT as f32) + 12.0;
-        let wh = (sh as f32) - wy - 12.0;
-        let left_w = (sw as f32) * 0.5 - 18.0;
-        let left_win = RectF::new(12.0, wy, left_w, wh);
-        desktop.draw_soft_shadow(left_win, 8.0, 14.0, 5.0, 0.34);
-        desktop.fill_round_rect(left_win, 8.0, Rgba::rgba_f(14, 19, 30, 0.88));
-        desktop.stroke_round_rect(left_win, 8.0, 2.0, pal.acc.with_alpha(0.85));
-
-        let rx = 12.0 + left_w + 12.0;
-        let rw = (sw as f32) - rx - 12.0;
-        let rh_top = wh * 0.52 - 6.0;
-        let top_right = RectF::new(rx, wy, rw, rh_top);
-        let bot_right = RectF::new(rx, wy + rh_top + 12.0, rw, wh - rh_top - 12.0);
-        for wr in [top_right, bot_right] {
-            desktop.draw_soft_shadow(wr, 8.0, 14.0, 5.0, 0.30);
-            desktop.fill_round_rect(wr, 8.0, Rgba::rgba_f(18, 24, 38, 0.84));
-            desktop.stroke_round_rect(wr, 8.0, 1.0, Rgba::rgba_f(255, 255, 255, 0.12));
+    match child.try_wait() {
+        Ok(None) => true,
+        Ok(Some(_)) | Err(_) => {
+            *slot = None;
+            false
         }
     }
-
-    // TopBar (`46px`)
-    let bar_ph = ((BAR_HEIGHT as f32) * scale).round() as u32;
-    let mut bar_canvas = Canvas::new(pw, bar_ph, scale);
-    bar_canvas.set_screen_context(0.0, 0.0, sw as f32, sh as f32);
-    let mut bar = StatusBar::new();
-    bar.sync_target(&niri);
-    bar.glass_reveal.snap(bar.glass_reveal.target);
-    bar.sync_media(&sys);
-    bar.media_reveal.snap(bar.media_reveal.target);
-    if scene == "topbar-osd" {
-        bar.show_volume_osd(68, false);
-        bar.osd_reveal.snap(1.0);
-        bar.osd_val.snap(0.68);
-    } else if scene == "topbar-osd-bri" {
-        bar.show_brightness_osd(76);
-        bar.osd_reveal.snap(1.0);
-        bar.osd_val.snap(0.76);
-    }
-    bar.step(0.35, true, &niri);
-    bar.render(
-        &mut bar_canvas,
-        &icons,
-        &mut text,
-        &pal,
-        &sys,
-        &niri,
-        &prefs,
-        notifs.len(),
-    );
-    composite_subcanvas(&mut desktop, &bar_canvas, 0.0, 0.0);
-
-    if scene == "notif-banner" {
-        let mut banner = BannerOsdView::default();
-        if let Some(first) = notifs.first().cloned() {
-            banner.push_banner(first);
-            banner.reveal.snap(1.0);
-        }
-        let bw = 460u32;
-        let bh = 104u32;
-        let ox = ((sw - bw) as f32) * 0.5;
-        let oy = 52.0_f32;
-        let mut b_canvas = Canvas::new(
-            ((bw as f32) * scale).round() as u32,
-            ((bh as f32) * scale).round() as u32,
-            scale,
-        );
-        b_canvas.set_screen_context(ox, oy, sw as f32, sh as f32);
-        let _ = banner.render(&mut b_canvas, &icons, &mut text, &pal);
-        composite_subcanvas(&mut desktop, &b_canvas, ox, oy);
-    }
-
-    // Companion Tools (Window Pill Menu + Media Popup / QuickNote)
-    let mut tools = CompanionTools::new();
-    if scene == "island-quicknote" {
-        tools.island_open = true;
-        tools.sync_island(&sys);
-        tools.island_reveal.snap(1.0);
-        tools.note_open = true;
-        tools.note_focused = true;
-        tools.note_text = "阅读摘录\n- Debussy: Suite bergamasque\n- Wayland fractional-scale-v1".into();
-    } else if scene == "win-menu" {
-        tools.open_window_menu(10, 371.0, (BAR_HEIGHT as f32) + 12.0, false);
-    }
-    let mut tools_canvas = Canvas::new(pw, ph, scale);
-    tools_canvas.set_screen_context(0.0, 0.0, sw as f32, sh as f32);
-    tools.render(
-        &mut tools_canvas,
-        &icons,
-        &mut text,
-        &pal,
-        &sys,
-        &niri,
-        &prefs,
-    );
-    composite_subcanvas(&mut desktop, &tools_canvas, 0.0, 0.0);
-
-    if matches!(scene, "ime-popup" | "ime-popup-light") {
-        // Draw simulated editor text + live caret inside the left tiled window, then composite
-        // our OriginOS frosted-glass Pinyin candidate bar right below the caret!
-        let sample_line = "debian@tb520fu:~$ 正在使用实体键盘输入中文";
-        text.draw_in_rect(
-            &mut desktop,
-            sample_line,
-            RectF::new(34.0, 210.0, 640.0, 28.0),
-            16.0,
-            tb520fu_ui::text::FontWeight::Normal,
-            Rgba::WHITE.with_alpha(0.92),
-            cosmic_text::Align::Left,
-        );
-        let (lw_txt, _) = text.measure(
-            sample_line,
-            16.0,
-            tb520fu_ui::text::FontWeight::Normal,
-            scale,
-        );
-        let caret_x = (34.0 + lw_txt + 3.0).round() as i32;
-        let caret_y = 213i32;
-        desktop.fill_round_rect(
-            RectF::new(caret_x as f32, caret_y as f32, 2.0, 22.0),
-            1.0,
-            pal.acc,
-        );
-
-        let mut popup = ImePopupState::new();
-        popup.apply_event(KimpanelEvent::Enable(true));
-        popup.apply_event(KimpanelEvent::ShowPreedit(true));
-        popup.apply_event(KimpanelEvent::ShowLookupTable(true));
-        popup.apply_event(KimpanelEvent::Preedit {
-            text: "ni'hao'shi'jie".into(),
-            attr: String::new(),
-        });
-        popup.apply_event(KimpanelEvent::PreeditCaret(14));
-        popup.apply_event(KimpanelEvent::LookupTable {
-            labels: vec!["1.".into(), "2.".into(), "3.".into(), "4.".into(), "5.".into()],
-            candidates: vec![
-                "你好世界".into(),
-                "你好时节".into(),
-                "拟好".into(),
-                "霓虹".into(),
-                "逆行".into(),
-            ],
-            has_prev: false,
-            has_next: true,
-            cursor: 0,
-            layout: 2,
-        });
-        popup.reveal.snap(1.0);
-        popup.measure_layout(&mut text, scale, sw as f32);
-        let _ = popup.tick(
-            0.016,
-            false,
-            sw as f32,
-            sh as f32,
-            Some((caret_x, caret_y, 2, 22)),
-            None,
-        );
-        let mut ime_canvas = Canvas::new(
-            ((popup.surf_w as f32) * scale).round() as u32,
-            ((popup.surf_h as f32) * scale).round() as u32,
-            scale,
-        );
-        ime_canvas.set_screen_context(
-            popup.margin_left as f32,
-            popup.margin_top as f32,
-            sw as f32,
-            sh as f32,
-        );
-        let _ = popup.render(&mut ime_canvas, &mut text, &pal);
-        composite_subcanvas(
-            &mut desktop,
-            &ime_canvas,
-            popup.margin_left as f32,
-            popup.margin_top as f32,
-        );
-        return desktop.save_png(out_path);
-    }
-
-    if matches!(
-        scene,
-        "console-right"
-            | "console-empty"
-            | "console-left-bt"
-            | "console-wifi-light"
-            | "controls"
-            | "cc-edit"
-    ) {
-        let mut curtain = Curtain::new(scan_desktop_apps());
-        curtain.open = true;
-        curtain.progress.snap(1.0);
-        if scene == "console-left-bt" {
-            curtain.wing = PullWing::Left;
-            curtain.bt_open = true;
-            curtain.bt_spring.snap(1.0);
-            curtain.app_menu.search_focused = true;
-            curtain.app_menu.query = "f".into();
-        } else if scene == "console-wifi-light" {
-            curtain.wing = PullWing::Right;
-            curtain.wifi_open = true;
-            curtain.wifi_spring.snap(1.0);
-        } else if scene == "cc-edit" {
-            curtain.wing = PullWing::Right;
-            curtain.edit_tiles_open = true;
-        } else {
-            curtain.wing = PullWing::Right;
-        }
-
-        let mut osk_inset = 0.0_f32;
-        let mut osk_opt: Option<(OskState, OskRenderer)> = None;
-        if scene == "console-left-bt" {
-            let mut osk = OskState::new(sw, sh);
-            osk.prefs.skin = skin;
-            osk.pal = pal;
-            osk.prefs.mode = KbMode::Split;
-            osk.enter_label = Some("打开");
-            osk.rebuild_geometry();
-            osk.shown = true;
-            osk.slide_y.snap(0.0);
-            osk_inset = osk.metrics.kb_h + 12.0;
-            osk_opt = Some((osk, OskRenderer::new()));
-        }
-
-        let mut cc_canvas = Canvas::new(pw, ph, scale);
-        cc_canvas.set_screen_context(0.0, 0.0, sw as f32, sh as f32);
-        curtain.render(
-            &mut cc_canvas,
-            &icons,
-            &mut text,
-            &pal,
-            &sys,
-            &niri,
-            &prefs,
-            &notifs,
-            osk_inset,
-        );
-        composite_subcanvas(&mut desktop, &cc_canvas, 0.0, 0.0);
-
-        if let Some((mut osk, mut osk_ren)) = osk_opt {
-            let (ox, oy) = inline_osk_origin(&osk, sw as f32, sh as f32);
-            let mut osk_canvas = Canvas::new(
-                ((osk.metrics.surf_w as f32) * scale).round() as u32,
-                ((osk.metrics.surf_h as f32) * scale).round() as u32,
-                scale,
-            );
-            osk_canvas.set_screen_context(ox, oy, sw as f32, sh as f32);
-            osk_ren.render(&mut osk, &mut osk_canvas);
-            composite_subcanvas(&mut desktop, &osk_canvas, ox, oy);
-        }
-    }
-
-    desktop.save_png(out_path)
 }
 
-// ---------------- Graphical `greetd` Greeter Mode (`--greeter`) ----------------
-
-fn run_greeter(args: &[String]) -> Result<(), String> {
-    let mut username = "debian".to_string();
-    let mut session_cmd = vec!["niri-session".to_string()];
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--user" if i + 1 < args.len() => {
-                username = args[i + 1].clone();
-                i += 1;
-            }
-            "--cmd" if i + 1 < args.len() => {
-                session_cmd = args[i + 1]
-                    .split_whitespace()
-                    .map(|s| s.to_string())
-                    .collect();
-                i += 1;
-            }
-            _ => {}
-        }
-        i += 1;
+fn spawn_isolated_lock(standby: bool) -> Option<Child> {
+    let bin = find_lock_binary()?;
+    let mut cmd = Command::new(bin);
+    if standby {
+        cmd.arg("--standby");
     }
+    cmd.spawn().ok()
+}
 
-    let mut wl = WaylandApp::connect()?;
-    let wakeup_fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-    let wakeup_opt = if wakeup_fd >= 0 { Some(wakeup_fd) } else { None };
-
-    let auto_rotate_flag = Arc::new(AtomicBool::new(true));
-    let sys_shared = Arc::new(Mutex::new(SysSnapshot::default()));
-    let greeter_bus_rx =
-        spawn_shell_async_runtime(sys_shared.clone(), auto_rotate_flag, wakeup_opt, false);
-
-    let dsi_out = wl
-        .outputs()
-        .iter()
-        .find(|o| o.name == "DSI-1")
-        .map(|o| o.output.clone());
-
-    let surf_id = wl.create_layer_surface(
-        "tb520fu-greeter",
-        LayerConfig {
-            layer: LayerKind::Overlay,
-            anchor_top: true,
-            anchor_bottom: true,
-            anchor_left: true,
-            anchor_right: true,
-            width: 0,
-            height: 0,
-            exclusive_zone: -1,
-            margin_top: 0,
-            margin_right: 0,
-            margin_bottom: 0,
-            margin_left: 0,
-            kb_focus: KbFocus::Exclusive,
-        },
-        dsi_out.as_ref(),
-    )?;
-
-    let pal = Palette::for_skin(Skin::GlassDark);
-    let icons = IconSet::new();
-    let mut text = TextEngine::new();
-    let mut osk = OskState::new(1472, 920);
-    let mut osk_ren = OskRenderer::new();
-    let mut osk_sub_canvas = Canvas::new(64, 64, 2.0);
-    let mut greeter = Lockscreen::new_greeter(username, session_cmd, wakeup_opt);
-    greeter.enter_lock(&mut osk, false);
-
-    let mut canvas = Canvas::new(64, 64, 2.0);
-    canvas.own_backdrop = true; // the greeter paints its own wallpaper
-    let mut touch_coords: HashMap<i32, (f32, f32)> = HashMap::new();
-    let mut sys_local = sys_shared.lock().unwrap().clone();
-    let mut dirty = true;
-    let mut last_tick = Instant::now();
-
-    loop {
-        while let Ok(bev) = greeter_bus_rx.try_recv() {
-            match bev {
-                ShellBusEvent::SystemResumed => {
-                    greeter.on_system_resumed();
-                    dirty = true;
-                }
-                ShellBusEvent::TouchpadLockWake => {
-                    if greeter.phase == crate::lockscreen::LockPhase::StandbyCompanion
-                        || greeter.auth_reveal.target < 0.5
-                    {
-                        greeter.open_auth_stage(&mut osk, false);
-                        dirty = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        {
-            let latest = sys_shared.lock().unwrap().clone();
-            if latest != sys_local {
-                sys_local = latest;
-                dirty = true;
-            }
-        }
-
-        let events = wl.poll_events()?;
-        for ev in events {
-            match ev {
-                UiEvent::Configured { surface, .. } if surface == surf_id => {
-                    dirty = true;
-                }
-                UiEvent::TouchDown {
-                    surface,
-                    slot,
-                    x,
-                    y,
-                    ..
-                } if surface == surf_id => {
-                    touch_coords.insert(slot, (x, y));
-                    if greeter.on_touch_down(&mut osk, slot, x, y) {
-                        dirty = true;
-                    }
-                }
-                UiEvent::TouchMotion {
-                    surface,
-                    slot,
-                    x,
-                    y,
-                    ..
-                } if surface == surf_id => {
-                    touch_coords.insert(slot, (x, y));
-                    if greeter.on_touch_motion(&mut osk, slot, x, y) {
-                        dirty = true;
-                    }
-                }
-                UiEvent::TouchUp { surface, slot, .. } if surface == surf_id => {
-                    let (x, y) = touch_coords.remove(&slot).unwrap_or((0.0, 0.0));
-                    if greeter.on_touch_up(&mut osk, slot, x, y) {
-                        dirty = true;
-                    }
-                }
-                UiEvent::TouchCancel { surface } if surface == surf_id => {
-                    touch_coords.clear();
-                    greeter.on_touch_cancel(&mut osk);
-                    dirty = true;
-                }
-                UiEvent::Scroll {
-                    surface, dx, dy, ..
-                } if surface == surf_id => {
-                    if greeter.on_scroll(dx, dy) {
-                        dirty = true;
-                    }
-                }
-                UiEvent::ScrollStop { surface } if surface == surf_id => {
-                    if greeter.on_scroll_stop(&mut osk) {
-                        dirty = true;
-                    }
-                }
-                UiEvent::PointerActivity { surface } if surface == surf_id => {
-                    greeter.on_pointer_activity();
-                }
-                UiEvent::PointerSecondaryClick { surface, .. } if surface == surf_id => {
-                    if greeter.on_secondary_click(&mut osk) {
-                        dirty = true;
-                    }
-                }
-                UiEvent::KeyPress {
-                    evdev_code,
-                    pressed,
-                } => {
-                    if greeter.on_evdev_key_event(&mut osk, evdev_code, pressed) {
-                        dirty = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let now = Instant::now();
-        let dt = now.duration_since(last_tick).as_secs_f32().min(0.05);
-        if dt >= 0.001 {
-            last_tick = now;
-            let (rd, logged_in) = greeter.tick(&mut osk, dt, &sys_local, true);
-            dirty |= rd;
-            if logged_in {
-                let _ = send_niri_request("{\"Action\":{\"Quit\":{\"skip_confirmation\":true}}}");
-                return Ok(());
-            }
-        }
-
-        if dirty && wl.frame_ready(surf_id) {
-            if let Some((lw, lh, sc)) = wl.surface_geometry(surf_id) {
-                canvas.resize(
-                    ((lw as f32) * sc).round() as u32,
-                    ((lh as f32) * sc).round() as u32,
-                    sc,
-                );
-                canvas.set_screen_context(0.0, 0.0, lw as f32, lh as f32);
-                greeter.render(
-                    &mut canvas,
-                    &icons,
-                    &mut text,
-                    &pal,
-                    &sys_local,
-                    &[],
-                    &mut osk,
-                    &mut osk_ren,
-                    &mut osk_sub_canvas,
-                );
-                if wl.present(surf_id, &canvas, greeter.is_animating(&osk)) {
-                    dirty = false;
-                }
-            }
-        }
-
-        let timeout_ms = if greeter.is_animating(&osk) {
-            7
-        } else if greeter.verifying || greeter.error_msg.is_some() {
-            100
-        } else {
-            1000
-        };
-
-        let mut pfds = [
-            libc::pollfd {
-                fd: wl.raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wakeup_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let nfds = if wakeup_fd >= 0 { 2 } else { 1 };
+fn signal_isolated_lock_standby(slot: &mut Option<Child>) -> bool {
+    if !is_lock_child_alive(slot) {
+        return false;
+    }
+    if let Some(child) = slot.as_ref() {
         unsafe {
-            let timeout_ms = if wl.has_queued_events() { 0 } else { timeout_ms };
-            let _ = libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms);
-            if wakeup_fd >= 0 && (pfds[1].revents & libc::POLLIN) != 0 {
-                let mut sink = 0u64;
-                let _ = libc::read(wakeup_fd, &mut sink as *mut u64 as *mut libc::c_void, 8);
-            }
+            libc::kill(child.id() as libc::pid_t, libc::SIGUSR2);
         }
+        return true;
+    }
+    false
+}
+
+fn run_greeter_delegated(args: &[String]) -> Result<(), String> {
+    let bin = find_lock_binary()
+        .ok_or_else(|| "isolated binary tb520fu-lock not found".to_string())?;
+    let status = Command::new(bin)
+        .args(args)
+        .status()
+        .map_err(|e| format!("failed to launch tb520fu-lock --greeter: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("tb520fu-lock --greeter exited with {status}"))
     }
 }
 
@@ -1314,8 +498,11 @@ fn run_shell_daemon() -> Result<(), String> {
     let sys_shared = Arc::new(Mutex::new(SysSnapshot::default()));
     let bus_rx =
         spawn_shell_async_runtime(sys_shared.clone(), auto_rotate_flag.clone(), wakeup_opt, true);
-    let (clip_item_tx, clip_rx) = std::sync::mpsc::channel::<String>();
-    let _clip_tx = spawn_native_clipboard(clip_item_tx, wakeup_opt);
+    let (clip_item_tx, clip_rx) = std::sync::mpsc::channel::<ClipboardItem>();
+    let clip_ctl = spawn_native_clipboard_rich(clip_item_tx, wakeup_opt);
+    let mut recorder = ScreenRecorder::new();
+    let (tray_tx, tray_rx) = tb520fu_shell::tray::spawn_tray_bridge(wakeup_opt);
+    let (polkit_tx, polkit_rx) = tb520fu_shell::polkit_agent::spawn_polkit_agent(wakeup_opt);
 
     let dsi_out = wl
         .outputs()
@@ -1479,12 +666,25 @@ fn run_shell_daemon() -> Result<(), String> {
 
     let icons = IconSet::new();
     let mut text = TextEngine::new();
+    text.font_scale = prefs.font_scale;
     let mut bar = StatusBar::new();
+    let eq_sub_id = wl
+        .create_subsurface(bar_id, MEDIA_EQ_SUB_W, MEDIA_EQ_SUB_H)
+        .ok();
+    if eq_sub_id.is_some() {
+        bar.set_eq_subsurface_enabled(true);
+    }
+    let mut dirty_eq_sub = false;
     let mut curtain = Curtain::new(scan_desktop_apps());
     let mut tools = CompanionTools::new();
+    tools.tray_tx = Some(tray_tx.clone());
+    tools.polkit_tx = Some(polkit_tx.clone());
+    let mut tray_items: Vec<TrayItemView> = Vec::new();
+    let mut tray_anchor: Option<(f32, f32)> = None;
     let mut osd_banner = BannerOsdView::default();
     let mut lockscreen = Lockscreen::new_session_lock(wakeup_opt);
     let mut lock_surfaces: Vec<SurfaceId> = Vec::new();
+    let mut lock_child: Option<Child> = None;
     let mut text_focus = ShellTextFocus::None;
     let mut phys_shift_l = false;
     let mut phys_shift_r = false;
@@ -1502,8 +702,8 @@ fn run_shell_daemon() -> Result<(), String> {
     let mut lock_canvas = Canvas::new(64, 64, 2.0);
     lock_canvas.own_backdrop = true; // paints its own wallpaper; nothing for the compositor to blur
 
-    let mut sys_local = sys_shared.lock().unwrap().clone();
-    let mut niri_local = niri_shared.lock().unwrap().clone();
+    let mut sys_local = sys_shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut niri_local = niri_shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
     bar.sync_media(&sys_local);
     bar.media_reveal.snap(bar.media_reveal.target);
     tools.sync_island(&sys_local);
@@ -1535,30 +735,151 @@ fn run_shell_daemon() -> Result<(), String> {
 
     loop {
         let t_iter = tb520fu_ui::perf::start();
-        if SIGUSR1_LOCK.swap(false, Ordering::Relaxed) && !lockscreen.locked {
-            if let Ok(ids) = wl.lock_session() {
-                lock_surfaces = ids;
-                set_shell_text_focus(&mut text_focus, &mut wl, &mut curtain, &mut tools, ShellTextFocus::None);
-                osk.enter_lock(
-                    &mut wl,
-                    ime_id,
-                    &mut ime_popup,
-                    &mut ime_surface_mapped,
-                    &mut lockscreen,
-                    false,
-                );
-                dirty_ime = false;
-                dirty_lock = true;
+        let mut ext_locked = is_lock_child_alive(&mut lock_child);
+        if SIGUSR1_LOCK.swap(false, Ordering::Relaxed) && !lockscreen.locked && !ext_locked {
+            let mut act = ShellActionCtx {
+                osk: &mut osk,
+                text_focus: &mut text_focus,
+                curtain: &mut curtain,
+                tools: &mut tools,
+                dirty_tools: &mut dirty_tools,
+                wl: &mut wl,
+                ime_id,
+                ime_popup: &mut ime_popup,
+                ime_surface_mapped: &mut ime_surface_mapped,
+                dirty_ime: &mut dirty_ime,
+                lockscreen: &mut lockscreen,
+                lock_surfaces: &mut lock_surfaces,
+                lock_child: &mut lock_child,
+                dirty_lock: &mut dirty_lock,
+            };
+            act.enter_session_lock(false);
+            ext_locked = is_lock_child_alive(&mut lock_child);
+        }
+
+        while let Ok(clip_item) = clip_rx.try_recv() {
+            match clip_item {
+                ClipboardItem::Text(clip_txt) => {
+                    tools.clip_popup.push_text(clip_txt.clone());
+                    osk.state.push_clipboard(clip_txt);
+                    if osk.owner == OskOwner::GlobalApp
+                        && osk.state.shown
+                        && osk.state.panel == PanelKind::Clipboard
+                    {
+                        osk.dirty_global = true;
+                    }
+                    if tools.clip_popup.open {
+                        dirty_tools = true;
+                    }
+                }
+                ClipboardItem::ImagePng(png_bytes) => {
+                    tools.clip_popup.push_png(png_bytes);
+                    if tools.clip_popup.open {
+                        dirty_tools = true;
+                    }
+                }
             }
         }
 
-        while let Ok(clip_txt) = clip_rx.try_recv() {
-            osk.state.push_clipboard(clip_txt);
-            if osk.owner == OskOwner::GlobalApp
-                && osk.state.shown
-                && osk.state.panel == PanelKind::Clipboard
-            {
-                osk.dirty_global = true;
+        // Keep screen-recording duration capsule & state synchronized
+        if recorder.poll_exited() {
+            sys_local.screen_recording = false;
+            if bar.set_recording_label(None) {
+                dirty_bar = true;
+            }
+            if curtain.is_mapped() {
+                dirty_curtain = true;
+            }
+        } else if recorder.is_recording() {
+            sys_local.screen_recording = true;
+            if bar.set_recording_label(recorder.elapsed_label()) {
+                dirty_bar = true;
+            }
+        }
+
+        // SNI tray: icon set / DBusMenu layout / menu-closed echoes from the D-Bus thread.
+        while let Ok(tev) = tray_rx.try_recv() {
+            match tev {
+                TrayEvent::Items(items) => {
+                    bar.set_tray_icons(
+                        items
+                            .iter()
+                            .filter(|i| !i.passive)
+                            .map(|i| (i.id.clone(), i.title.clone(), i.icon.clone()))
+                            .collect(),
+                    );
+                    tray_items = items;
+                    dirty_bar = true;
+                }
+                TrayEvent::Menu { item_id, nodes } => {
+                    let (ax, ay) = tray_anchor
+                        .take()
+                        .unwrap_or((screen_logical.0 - 60.0, BAR_HEIGHT as f32));
+                    tools.tray_menu = Some(TrayMenuState::new(item_id, nodes, ax, ay));
+                    dirty_tools = true;
+                }
+                TrayEvent::MenuClosed { item_id } => {
+                    if tools
+                        .tray_menu
+                        .as_ref()
+                        .is_some_and(|m| m.item_id == item_id)
+                    {
+                        tools.tray_menu = None;
+                        dirty_tools = true;
+                    }
+                }
+            }
+        }
+
+        // Polkit agent: modal password dialog lifecycle from the system-bus thread.
+        while let Ok(pev) = polkit_rx.try_recv() {
+            match pev {
+                PolkitEvent::Begin(req) => {
+                    if lockscreen.locked || ext_locked {
+                        let _ = polkit_tx.send(PolkitCmd::Cancel { cookie: req.cookie });
+                        continue;
+                    }
+                    tools.polkit = Some(PolkitDialog::new(req));
+                    set_shell_text_focus(
+                        &mut text_focus,
+                        &mut wl,
+                        &mut curtain,
+                        &mut tools,
+                        ShellTextFocus::Polkit,
+                    );
+                    if osk.kbd_state.should_prime() {
+                        osk.enter_inline(&mut wl, OskOwner::ToolsPolkit, "认证", true);
+                    }
+                    dirty_tools = true;
+                }
+                PolkitEvent::Failure { cookie } => {
+                    if let Some(pd) = &mut tools.polkit {
+                        if pd.cookie == cookie {
+                            pd.buf.clear();
+                            pd.verifying = false;
+                            pd.error = Some("密码错误，请重试".into());
+                            dirty_tools = true;
+                        }
+                    }
+                }
+                PolkitEvent::Done { cookie } => {
+                    if tools.polkit.as_ref().is_some_and(|p| p.cookie == cookie) {
+                        tools.polkit = None;
+                        if text_focus == ShellTextFocus::Polkit {
+                            set_shell_text_focus(
+                                &mut text_focus,
+                                &mut wl,
+                                &mut curtain,
+                                &mut tools,
+                                ShellTextFocus::None,
+                            );
+                        }
+                        if osk.owner == OskOwner::ToolsPolkit {
+                            osk.hide_inline(false);
+                        }
+                        dirty_tools = true;
+                    }
+                }
             }
         }
 
@@ -1585,13 +906,13 @@ fn run_shell_daemon() -> Result<(), String> {
                         continue;
                     }
                     if forced {
-                        crate::sys_state::request_gpu_boost(550);
+                        tb520fu_shell::sys_state::request_gpu_boost(550);
                         osk.pending_auto_show_until = None;
                         osk.show_global(&mut wl, true, false);
                     } else if let Some(gate) = &osk.touch_gate {
                         match gate.snapshot().allow_auto_show() {
                             GateVerdict::Allow(_) => {
-                                crate::sys_state::request_gpu_boost(550);
+                                tb520fu_shell::sys_state::request_gpu_boost(550);
                                 osk.pending_auto_show_until = None;
                                 osk.show_global(&mut wl, false, false);
                             }
@@ -1604,7 +925,7 @@ fn run_shell_daemon() -> Result<(), String> {
                             }
                         }
                     } else {
-                        crate::sys_state::request_gpu_boost(550);
+                        tb520fu_shell::sys_state::request_gpu_boost(550);
                         osk.show_global(&mut wl, false, false);
                     }
                 }
@@ -1614,7 +935,7 @@ fn run_shell_daemon() -> Result<(), String> {
                         continue;
                     }
                     if (forced || !osk.state.forced_open) && osk.state.shown {
-                        crate::sys_state::request_gpu_boost(450);
+                        tb520fu_shell::sys_state::request_gpu_boost(450);
                         osk.hide_global(&mut wl, false);
                     } else if forced && !osk.state.shown {
                         wl.update_layer_config(osk.surf_id, osk.state.layer_cfg());
@@ -1629,7 +950,7 @@ fn run_shell_daemon() -> Result<(), String> {
                     if lockscreen.locked {
                         continue;
                     }
-                    crate::sys_state::request_gpu_boost(550);
+                    tb520fu_shell::sys_state::request_gpu_boost(550);
                     if osk.owner.is_inline() {
                         if osk.state.shown {
                             osk.hide_inline(false);
@@ -1696,6 +1017,11 @@ fn run_shell_daemon() -> Result<(), String> {
                         }
                     }
                 }
+                FcitxEvent::ImeBadgeChanged(badge) => {
+                    if bar.set_ime_badge(badge) {
+                        dirty_bar = true;
+                    }
+                }
                 FcitxEvent::PrimeRequested => {
                     let _ = osk.fcitx_tx.send(FcitxCmd::PrimeOnScreenMode);
                 }
@@ -1715,7 +1041,7 @@ fn run_shell_daemon() -> Result<(), String> {
                 match gate.snapshot().allow_auto_show() {
                     GateVerdict::Allow(_) => {
                         osk.pending_auto_show_until = None;
-                        crate::sys_state::request_gpu_boost(550);
+                        tb520fu_shell::sys_state::request_gpu_boost(550);
                         osk.show_global(&mut wl, false, false);
                     }
                     GateVerdict::Suppress(_) => {
@@ -1729,7 +1055,7 @@ fn run_shell_daemon() -> Result<(), String> {
         while let Ok(bev) = bus_rx.try_recv() {
             match bev {
                 ShellBusEvent::HardwareKeyOsd(hw_cmd) => {
-                    crate::sys_state::request_gpu_boost(450);
+                    tb520fu_shell::sys_state::request_gpu_boost(450);
                     last_hw_osd_at = Some(Instant::now());
                     match hw_cmd {
                         HwOsdCmd::VolumeDelta(delta) => {
@@ -1793,7 +1119,7 @@ fn run_shell_daemon() -> Result<(), String> {
                     let focused_fullscreen = niri_local
                         .focused_window()
                         .is_some_and(|w| w.tile_height >= (screen_logical.1 as f64) - 6.0);
-                    let now_mins = crate::sys_state::local_minutes_of_day();
+                    let now_mins = tb520fu_shell::sys_state::local_minutes_of_day();
                     if !prefs.should_suppress_banner(now_mins, focused_fullscreen, &item.app_name)
                         && !curtain.open
                         && !lockscreen.locked
@@ -1827,66 +1153,67 @@ fn run_shell_daemon() -> Result<(), String> {
                     }
                 }
                 ShellBusEvent::LockRequested => {
-                    if !lockscreen.locked {
-                        if let Ok(ids) = wl.lock_session() {
-                            lock_surfaces = ids;
-                            set_shell_text_focus(
-                                &mut text_focus,
-                                &mut wl,
-                                &mut curtain,
-                                &mut tools,
-                                ShellTextFocus::None,
-                            );
-                            osk.enter_lock(
-                                &mut wl,
-                                ime_id,
-                                &mut ime_popup,
-                                &mut ime_surface_mapped,
-                                &mut lockscreen,
-                                false,
-                            );
-                            dirty_ime = false;
-                            dirty_lock = true;
-                        }
+                    if let Some(tm) = tools.tray_menu.take() {
+                        let _ = tray_tx.send(TrayCmd::CloseMenu { item_id: tm.item_id });
+                        dirty_tools = true;
                     }
+                    let mut act = ShellActionCtx {
+                        osk: &mut osk,
+                        text_focus: &mut text_focus,
+                        curtain: &mut curtain,
+                        tools: &mut tools,
+                        dirty_tools: &mut dirty_tools,
+                        wl: &mut wl,
+                        ime_id,
+                        ime_popup: &mut ime_popup,
+                        ime_surface_mapped: &mut ime_surface_mapped,
+                        dirty_ime: &mut dirty_ime,
+                        lockscreen: &mut lockscreen,
+                        lock_surfaces: &mut lock_surfaces,
+                        lock_child: &mut lock_child,
+                        dirty_lock: &mut dirty_lock,
+                    };
+                    act.enter_session_lock(false);
+                    ext_locked = is_lock_child_alive(&mut lock_child);
                 }
                 ShellBusEvent::StartStandby => {
-                    if !lockscreen.locked {
-                        if let Ok(ids) = wl.lock_session() {
-                            lock_surfaces = ids;
-                            set_shell_text_focus(
-                                &mut text_focus,
-                                &mut wl,
-                                &mut curtain,
-                                &mut tools,
-                                ShellTextFocus::None,
-                            );
-                            osk.enter_lock(
-                                &mut wl,
-                                ime_id,
-                                &mut ime_popup,
-                                &mut ime_surface_mapped,
-                                &mut lockscreen,
-                                true,
-                            );
-                            dirty_ime = false;
-                            dirty_lock = true;
-                        }
-                    } else {
-                        lockscreen.switch_to_standby(&mut osk.state);
-                        dirty_lock = true;
-                    }
+                    let mut act = ShellActionCtx {
+                        osk: &mut osk,
+                        text_focus: &mut text_focus,
+                        curtain: &mut curtain,
+                        tools: &mut tools,
+                        dirty_tools: &mut dirty_tools,
+                        wl: &mut wl,
+                        ime_id,
+                        ime_popup: &mut ime_popup,
+                        ime_surface_mapped: &mut ime_surface_mapped,
+                        dirty_ime: &mut dirty_ime,
+                        lockscreen: &mut lockscreen,
+                        lock_surfaces: &mut lock_surfaces,
+                        lock_child: &mut lock_child,
+                        dirty_lock: &mut dirty_lock,
+                    };
+                    act.enter_session_lock(true);
+                    ext_locked = is_lock_child_alive(&mut lock_child);
                 }
                 ShellBusEvent::UnlockRequested => {
                     if lockscreen.locked {
-                        crate::sys_state::request_gpu_boost(650);
+                        tb520fu_shell::sys_state::request_gpu_boost(650);
                         wl.unlock_session(&lock_surfaces);
                         lock_surfaces.clear();
                         lockscreen.locked = false;
                         osk.leave_lock(&mut wl);
+                        tb520fu_shell::sys_state::set_logind_locked_hint(false);
                     }
                 }
                 ShellBusEvent::ToggleControlCenter => {
+                    if lockscreen.locked || ext_locked {
+                        continue;
+                    }
+                    if let Some(tm) = tools.tray_menu.take() {
+                        let _ = tray_tx.send(TrayCmd::CloseMenu { item_id: tm.item_id });
+                        dirty_tools = true;
+                    }
                     if curtain.open {
                         curtain.close();
                         if text_focus.on_curtain() {
@@ -1907,6 +1234,9 @@ fn run_shell_daemon() -> Result<(), String> {
                     dirty_curtain = true;
                 }
                 ShellBusEvent::ToggleNotifications => {
+                    if lockscreen.locked || ext_locked {
+                        continue;
+                    }
                     if curtain.open && curtain.wing == PullWing::Left {
                         curtain.close();
                         if text_focus.on_curtain() {
@@ -1945,11 +1275,56 @@ fn run_shell_daemon() -> Result<(), String> {
                     tools.note_open = false;
                     tools.note_focused = false;
                     tools.annot_open = false;
+                    tools.clip_popup.close();
                     tools.orb_expanded = false;
                     dirty_curtain = true;
                     dirty_tools = true;
                 }
+                ShellBusEvent::ToggleClipboard => {
+                    if lockscreen.locked || ext_locked {
+                        continue;
+                    }
+                    curtain.close();
+                    if let Some(tm) = tools.tray_menu.take() {
+                        let _ = tray_tx.send(TrayCmd::CloseMenu { item_id: tm.item_id });
+                    }
+                    tools.island_open = false;
+                    tools.win_menu = None;
+                    tools.clip_popup.toggle();
+                    dirty_curtain = true;
+                    dirty_tools = true;
+                }
+                ShellBusEvent::ToggleScreenRecord => {
+                    if lockscreen.locked || ext_locked {
+                        continue;
+                    }
+                    if recorder.is_recording() {
+                        let _ = recorder.stop();
+                        sys_local.screen_recording = false;
+                        bar.set_recording_label(None);
+                        bar.show_toast_osd("check", "录屏已保存至 ~/Videos");
+                    } else {
+                        curtain.close();
+                        dirty_curtain = true;
+                        match recorder.start() {
+                            Ok(_) => {
+                                sys_local.screen_recording = true;
+                                bar.set_recording_label(Some("00:00".into()));
+                            }
+                            Err(_) => {
+                                bar.show_toast_osd("record", "录屏启动失败");
+                            }
+                        }
+                    }
+                    dirty_bar = true;
+                }
                 ShellBusEvent::StartAnnot => {
+                    if lockscreen.locked || ext_locked {
+                        continue;
+                    }
+                    if let Some(tm) = tools.tray_menu.take() {
+                        let _ = tray_tx.send(TrayCmd::CloseMenu { item_id: tm.item_id });
+                    }
                     curtain.close();
                     set_shell_text_focus(
                         &mut text_focus,
@@ -1966,26 +1341,27 @@ fn run_shell_daemon() -> Result<(), String> {
                     dirty_tools = true;
                 }
                 ShellBusEvent::ToggleQuickNote => {
+                    if lockscreen.locked || ext_locked {
+                        continue;
+                    }
                     curtain.close();
-                    handle_curtain_effect(
-                        CurtainEffect::ToggleQuickNote,
-                        false,
-                        &mut osk,
-                        &mut text_focus,
-                        &mut curtain,
-                        &mut tools,
-                        &mut osd_banner,
-                        &mut dirty_tools,
-                        &mut dirty_osd,
-                        &mut wl,
+                    let mut act = ShellActionCtx {
+                        osk: &mut osk,
+                        text_focus: &mut text_focus,
+                        curtain: &mut curtain,
+                        tools: &mut tools,
+                        dirty_tools: &mut dirty_tools,
+                        wl: &mut wl,
                         ime_id,
-                        &mut ime_popup,
-                        &mut ime_surface_mapped,
-                        &mut dirty_ime,
-                        &mut lockscreen,
-                        &mut lock_surfaces,
-                        &mut dirty_lock,
-                    );
+                        ime_popup: &mut ime_popup,
+                        ime_surface_mapped: &mut ime_surface_mapped,
+                        dirty_ime: &mut dirty_ime,
+                        lockscreen: &mut lockscreen,
+                        lock_surfaces: &mut lock_surfaces,
+                        lock_child: &mut lock_child,
+                        dirty_lock: &mut dirty_lock,
+                    };
+                    act.handle_curtain_effect(CurtainEffect::ToggleQuickNote, false);
                     dirty_curtain = true;
                 }
                 ShellBusEvent::OpenWindowMenu {
@@ -2081,6 +1457,9 @@ fn run_shell_daemon() -> Result<(), String> {
                     }
                 }
                 ShellBusEvent::SetPref { key, value_json } => {
+                    if lockscreen.locked || ext_locked {
+                        continue;
+                    }
                     let prev_skin = prefs.skin;
                     let prev_accent = prefs.accent;
                     let prev_wall = prefs.wallpaper.clone();
@@ -2100,7 +1479,7 @@ fn run_shell_daemon() -> Result<(), String> {
                         if prefs.wallpaper != prev_wall {
                             tb520fu_ui::vk_renderer::set_active_wallpaper_spec(&prefs.wallpaper);
                             if let Some(vk_mtx) = tb520fu_ui::vk_renderer::VkRenderer::global() {
-                                let _ = vk_mtx.lock().unwrap().reload_wallpaper();
+                                let _ = vk_mtx.lock().unwrap_or_else(|e| e.into_inner()).reload_wallpaper();
                             }
                             dirty_wall = true;
                             dirty_lock = true;
@@ -2108,7 +1487,7 @@ fn run_shell_daemon() -> Result<(), String> {
                         if prefs.auto_rotate != prev_auto_rot {
                             auto_rotate_flag.store(prefs.auto_rotate, Ordering::Relaxed);
                             if prefs.auto_rotate {
-                                crate::niri_ipc::set_dsi_transform("normal");
+                                tb520fu_shell::niri_ipc::set_dsi_transform("normal");
                             }
                         }
                         if (
@@ -2148,10 +1527,11 @@ fn run_shell_daemon() -> Result<(), String> {
                     }
                     // Single ConfigWatcher drives BOTH shell prefs and unified OSK prefs!
                     osk.reload_prefs(&mut wl);
+                    text.font_scale = prefs.font_scale;
                     if prefs.wallpaper != prev_wall {
                         tb520fu_ui::vk_renderer::set_active_wallpaper_spec(&prefs.wallpaper);
                         if let Some(vk_mtx) = tb520fu_ui::vk_renderer::VkRenderer::global() {
-                            let _ = vk_mtx.lock().unwrap().reload_wallpaper();
+                            let _ = vk_mtx.lock().unwrap_or_else(|e| e.into_inner()).reload_wallpaper();
                         }
                         dirty_wall = true;
                         dirty_lock = true;
@@ -2159,7 +1539,7 @@ fn run_shell_daemon() -> Result<(), String> {
                     if prefs.auto_rotate != prev_auto_rot {
                         auto_rotate_flag.store(prefs.auto_rotate, Ordering::Relaxed);
                         if prefs.auto_rotate {
-                            crate::niri_ipc::set_dsi_transform("normal");
+                            tb520fu_shell::niri_ipc::set_dsi_transform("normal");
                         }
                     }
                     if (
@@ -2179,9 +1559,15 @@ fn run_shell_daemon() -> Result<(), String> {
                         dirty_lock = true;
                     }
                 }
+                ShellBusEvent::AppsChanged(apps) => {
+                    curtain.set_apps(apps);
+                    if curtain.is_mapped() {
+                        dirty_curtain = true;
+                    }
+                }
                 ShellBusEvent::TouchpadLockWake => {
                     if lockscreen.locked
-                        && (lockscreen.phase == crate::lockscreen::LockPhase::StandbyCompanion
+                        && (lockscreen.phase == tb520fu_shell::lockscreen::LockPhase::StandbyCompanion
                             || lockscreen.auth_reveal.target < 0.5)
                     {
                         lockscreen.open_auth_stage(&mut osk.state, false);
@@ -2189,7 +1575,7 @@ fn run_shell_daemon() -> Result<(), String> {
                     }
                 }
                 ShellBusEvent::SystemResumed => {
-                    sys_local = sys_shared.lock().unwrap().clone();
+                    sys_local = sys_shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     lockscreen.on_system_resumed();
                     dirty_bar = true;
                     if curtain.is_mapped() {
@@ -2204,8 +1590,12 @@ fn run_shell_daemon() -> Result<(), String> {
 
         // Sync shared Niri & System snapshots
         {
-            let latest_niri = niri_shared.lock().unwrap().clone();
+            let latest_niri = niri_shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if !niri_local.overview && latest_niri.overview {
+                if let Some(tm) = tools.tray_menu.take() {
+                    let _ = tray_tx.send(TrayCmd::CloseMenu { item_id: tm.item_id });
+                    dirty_tools = true;
+                }
                 if tools.island_open || tools.win_menu.is_some() {
                     tools.island_open = false;
                     tools.win_menu = None;
@@ -2254,13 +1644,13 @@ fn run_shell_daemon() -> Result<(), String> {
             niri_local = latest_niri;
         }
         {
-            let mut latest_sys = sys_shared.lock().unwrap().clone();
-            if crate::sys_state::is_vol_drag_recent() {
+            let mut latest_sys = sys_shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if tb520fu_shell::sys_state::is_vol_drag_recent() {
                 latest_sys.volume_pct = sys_local.volume_pct;
                 latest_sys.muted = sys_local.muted;
                 latest_sys.mic_muted = sys_local.mic_muted;
             }
-            if crate::sys_state::is_bri_drag_recent() {
+            if tb520fu_shell::sys_state::is_bri_drag_recent() {
                 latest_sys.brightness_pct = sys_local.brightness_pct;
                 latest_sys.autobright = sys_local.autobright;
             }
@@ -2273,15 +1663,17 @@ fn run_shell_daemon() -> Result<(), String> {
                 // Lenovo Tab Pen Plus barrel/tail button actions (`601` / `612` / `613`)
                 if latest_sys.pen_action_seq != prev_pen_seq && latest_sys.pen_action_seq > 0 {
                     prev_pen_seq = latest_sys.pen_action_seq;
-                    HapticEngine::global().pulse_norm(HapticKind::Medium, 0.5);
-                    match latest_sys.pen_action_code {
-                        601 | 331 => {
-                            tools.start_screenshot_annotation();
-                            dirty_tools = true;
-                        }
-                        _ => {
-                            tools.note_open = !tools.note_open;
-                            dirty_tools = true;
+                    if !lockscreen.locked && !ext_locked {
+                        HapticEngine::global().pulse_norm(HapticKind::Medium, 0.5);
+                        match latest_sys.pen_action_code {
+                            601 | 331 => {
+                                tools.start_screenshot_annotation();
+                                dirty_tools = true;
+                            }
+                            _ => {
+                                tools.note_open = !tools.note_open;
+                                dirty_tools = true;
+                            }
                         }
                     }
                 }
@@ -2352,9 +1744,27 @@ fn run_shell_daemon() -> Result<(), String> {
                                     width as f64,
                                     height as f64,
                                 );
+                                if let Some(vk_mtx) = tb520fu_ui::vk_renderer::VkRenderer::global() {
+                                    let _ = vk_mtx
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .ensure_wallpaper_orientation(now_portrait);
+                                }
+                                dirty_wall = true;
+                                dirty_bar = true;
                             }
                         } else {
                             was_portrait = Some(now_portrait);
+                            if now_portrait {
+                                if let Some(vk_mtx) = tb520fu_ui::vk_renderer::VkRenderer::global() {
+                                    let _ = vk_mtx
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .ensure_wallpaper_orientation(true);
+                                }
+                                dirty_wall = true;
+                                dirty_bar = true;
+                            }
                         }
                     }
                     if surface == bar_id {
@@ -2479,25 +1889,43 @@ fn run_shell_daemon() -> Result<(), String> {
                     } else if surface == curtain_id && curtain.is_mapped() {
                         let eff = curtain.on_touch_down(slot, x, y, &mut sys_local);
                         sync_optimistic_sys(&sys_shared, &sys_local);
-                        handle_curtain_effect(
-                            eff,
-                            slot == -1,
-                            &mut osk,
-                            &mut text_focus,
-                            &mut curtain,
-                            &mut tools,
-                            &mut osd_banner,
-                            &mut dirty_tools,
-                            &mut dirty_osd,
-                            &mut wl,
-                            ime_id,
-                            &mut ime_popup,
-                            &mut ime_surface_mapped,
-                            &mut dirty_ime,
-                            &mut lockscreen,
-                            &mut lock_surfaces,
-                            &mut dirty_lock,
-                        );
+                        if matches!(eff, CurtainEffect::ToggleScreenRecord) {
+                            if recorder.is_recording() {
+                                let _ = recorder.stop();
+                                sys_local.screen_recording = false;
+                                bar.set_recording_label(None);
+                                bar.show_toast_osd("check", "录屏已保存至 ~/Videos");
+                            } else {
+                                match recorder.start() {
+                                    Ok(_) => {
+                                        sys_local.screen_recording = true;
+                                        bar.set_recording_label(Some("00:00".into()));
+                                    }
+                                    Err(_) => {
+                                        bar.show_toast_osd("record", "录屏启动失败");
+                                    }
+                                }
+                            }
+                            dirty_bar = true;
+                        } else {
+                            let mut act = ShellActionCtx {
+                                osk: &mut osk,
+                                text_focus: &mut text_focus,
+                                curtain: &mut curtain,
+                                tools: &mut tools,
+                                dirty_tools: &mut dirty_tools,
+                                wl: &mut wl,
+                                ime_id,
+                                ime_popup: &mut ime_popup,
+                                ime_surface_mapped: &mut ime_surface_mapped,
+                                dirty_ime: &mut dirty_ime,
+                                lockscreen: &mut lockscreen,
+                                lock_surfaces: &mut lock_surfaces,
+                                lock_child: &mut lock_child,
+                                dirty_lock: &mut dirty_lock,
+                            };
+                            act.handle_curtain_effect(eff, slot == -1);
+                        }
                         dirty_curtain = true;
                     } else if surface == tools_id {
                         if tools.on_touch_down(
@@ -2594,25 +2022,43 @@ fn run_shell_daemon() -> Result<(), String> {
                                 osk.hide_inline(true);
                             }
                         }
-                        handle_curtain_effect(
-                            eff,
-                            slot == -1,
-                            &mut osk,
-                            &mut text_focus,
-                            &mut curtain,
-                            &mut tools,
-                            &mut osd_banner,
-                            &mut dirty_tools,
-                            &mut dirty_osd,
-                            &mut wl,
-                            ime_id,
-                            &mut ime_popup,
-                            &mut ime_surface_mapped,
-                            &mut dirty_ime,
-                            &mut lockscreen,
-                            &mut lock_surfaces,
-                            &mut dirty_lock,
-                        );
+                        if matches!(eff, CurtainEffect::ToggleScreenRecord) {
+                            if recorder.is_recording() {
+                                let _ = recorder.stop();
+                                sys_local.screen_recording = false;
+                                bar.set_recording_label(None);
+                                bar.show_toast_osd("check", "录屏已保存至 ~/Videos");
+                            } else {
+                                match recorder.start() {
+                                    Ok(_) => {
+                                        sys_local.screen_recording = true;
+                                        bar.set_recording_label(Some("00:00".into()));
+                                    }
+                                    Err(_) => {
+                                        bar.show_toast_osd("record", "录屏启动失败");
+                                    }
+                                }
+                            }
+                            dirty_bar = true;
+                        } else {
+                            let mut act = ShellActionCtx {
+                                osk: &mut osk,
+                                text_focus: &mut text_focus,
+                                curtain: &mut curtain,
+                                tools: &mut tools,
+                                dirty_tools: &mut dirty_tools,
+                                wl: &mut wl,
+                                ime_id,
+                                ime_popup: &mut ime_popup,
+                                ime_surface_mapped: &mut ime_surface_mapped,
+                                dirty_ime: &mut dirty_ime,
+                                lockscreen: &mut lockscreen,
+                                lock_surfaces: &mut lock_surfaces,
+                                lock_child: &mut lock_child,
+                                dirty_lock: &mut dirty_lock,
+                            };
+                            act.handle_curtain_effect(eff, slot == -1);
+                        }
                         dirty_curtain = true;
                     } else if surface == tools_id {
                         if tools.on_touch_motion(slot, x, y) {
@@ -2654,6 +2100,27 @@ fn run_shell_daemon() -> Result<(), String> {
                         }
                     } else if surface == bar_id {
                         match bar.on_touch_up(slot, x, y) {
+                            BarAction::TrayTap { id, x, y } => {
+                                if tools.tray_menu.as_ref().is_some_and(|m| m.item_id == id) {
+                                    let _ = tray_tx.send(TrayCmd::CloseMenu { item_id: id });
+                                    tools.tray_menu = None;
+                                    dirty_tools = true;
+                                } else if tray_items
+                                    .iter()
+                                    .find(|i| i.id == id)
+                                    .is_some_and(|i| i.has_menu)
+                                {
+                                    tray_anchor = Some((x, BAR_HEIGHT as f32));
+                                    let _ = tray_tx.send(TrayCmd::OpenMenu { item_id: id });
+                                } else {
+                                    // SNI Activate takes root-window (physical) coords.
+                                    let _ = tray_tx.send(TrayCmd::Activate {
+                                        item_id: id,
+                                        x: (x * 2.0) as i32,
+                                        y: (y * 2.0) as i32,
+                                    });
+                                }
+                            }
                             BarAction::OpenConsole { wing } => {
                                 if tools.island_open {
                                     tools.island_open = false;
@@ -2695,6 +2162,24 @@ fn run_shell_daemon() -> Result<(), String> {
                                     }
                                 }
                                 dirty_curtain = true;
+                            }
+                            BarAction::ToggleTrayExpand => {
+                                dirty_bar = true;
+                            }
+                            BarAction::ToggleIme => {
+                                let _ = osk.fcitx_tx.send(FcitxCmd::ToggleIm);
+                            }
+                            BarAction::StopRecording => {
+                                if recorder.is_recording() {
+                                    let _ = recorder.stop();
+                                    sys_local.screen_recording = false;
+                                    bar.set_recording_label(None);
+                                    bar.show_toast_osd("check", "录屏已保存至 ~/Videos");
+                                    dirty_bar = true;
+                                    if curtain.is_mapped() {
+                                        dirty_curtain = true;
+                                    }
+                                }
                             }
                             BarAction::ToggleIslandPop => {
                                 let has_media =
@@ -2757,25 +2242,43 @@ fn run_shell_daemon() -> Result<(), String> {
                             dirty_tools = true;
                             dirty_bar = true;
                         }
-                        handle_curtain_effect(
-                            eff,
-                            slot == -1,
-                            &mut osk,
-                            &mut text_focus,
-                            &mut curtain,
-                            &mut tools,
-                            &mut osd_banner,
-                            &mut dirty_tools,
-                            &mut dirty_osd,
-                            &mut wl,
-                            ime_id,
-                            &mut ime_popup,
-                            &mut ime_surface_mapped,
-                            &mut dirty_ime,
-                            &mut lockscreen,
-                            &mut lock_surfaces,
-                            &mut dirty_lock,
-                        );
+                        if matches!(eff, CurtainEffect::ToggleScreenRecord) {
+                            if recorder.is_recording() {
+                                let _ = recorder.stop();
+                                sys_local.screen_recording = false;
+                                bar.set_recording_label(None);
+                                bar.show_toast_osd("check", "录屏已保存至 ~/Videos");
+                            } else {
+                                match recorder.start() {
+                                    Ok(_) => {
+                                        sys_local.screen_recording = true;
+                                        bar.set_recording_label(Some("00:00".into()));
+                                    }
+                                    Err(_) => {
+                                        bar.show_toast_osd("record", "录屏启动失败");
+                                    }
+                                }
+                            }
+                            dirty_bar = true;
+                        } else {
+                            let mut act = ShellActionCtx {
+                                osk: &mut osk,
+                                text_focus: &mut text_focus,
+                                curtain: &mut curtain,
+                                tools: &mut tools,
+                                dirty_tools: &mut dirty_tools,
+                                wl: &mut wl,
+                                ime_id,
+                                ime_popup: &mut ime_popup,
+                                ime_surface_mapped: &mut ime_surface_mapped,
+                                dirty_ime: &mut dirty_ime,
+                                lockscreen: &mut lockscreen,
+                                lock_surfaces: &mut lock_surfaces,
+                                lock_child: &mut lock_child,
+                                dirty_lock: &mut dirty_lock,
+                            };
+                            act.handle_curtain_effect(eff, slot == -1);
+                        }
                         dirty_curtain = true;
                         if curtain.open {
                             dirty_bar = true;
@@ -2803,6 +2306,71 @@ fn run_shell_daemon() -> Result<(), String> {
                             ToolEffect::SavedToast(msg) => {
                                 bar.show_toast_osd("check", msg);
                             }
+                            ToolEffect::CopyText(txt) => {
+                                clip_ctl.set_text(txt);
+                                bar.show_toast_osd("copy", "已复制到剪贴板");
+                            }
+                            ToolEffect::CopyPng(png) => {
+                                clip_ctl.set_png(png);
+                                bar.show_toast_osd("copy", "图片已复制到剪贴板");
+                            }
+                            ToolEffect::OpenConsole => {
+                                curtain.open_with_wing(PullWing::Left);
+                                dirty_curtain = true;
+                            }
+                            ToolEffect::OpenControlCenter => {
+                                curtain.open_with_wing(PullWing::Right);
+                                dirty_curtain = true;
+                            }
+                            ToolEffect::TrayMenuLeaf { item_id, menu_id } => {
+                                let _ = tray_tx.send(TrayCmd::Click { item_id, menu_id });
+                            }
+                            ToolEffect::PolkitFocusOsk => {
+                                tb520fu_shell::sys_state::request_gpu_boost(550);
+                                set_shell_text_focus(
+                                    &mut text_focus,
+                                    &mut wl,
+                                    &mut curtain,
+                                    &mut tools,
+                                    ShellTextFocus::Polkit,
+                                );
+                                osk.enter_inline(&mut wl, OskOwner::ToolsPolkit, "认证", true);
+                            }
+                            ToolEffect::PolkitCancel => {
+                                if let Some(pd) = tools.polkit.take() {
+                                    let _ = polkit_tx.send(PolkitCmd::Cancel { cookie: pd.cookie });
+                                }
+                                if text_focus == ShellTextFocus::Polkit {
+                                    set_shell_text_focus(
+                                        &mut text_focus,
+                                        &mut wl,
+                                        &mut curtain,
+                                        &mut tools,
+                                        ShellTextFocus::None,
+                                    );
+                                }
+                                if osk.owner == OskOwner::ToolsPolkit {
+                                    osk.hide_inline(false);
+                                }
+                            }
+                            ToolEffect::PolkitSubmit => {
+                                if let Some(pd) = &mut tools.polkit {
+                                    eprintln!(
+                                        "tb520fu-polkit: UI submit len={} verifying={}",
+                                        pd.buf.len(),
+                                        pd.verifying
+                                    );
+                                    if !pd.buf.is_empty() && !pd.verifying {
+                                        let pw = std::mem::take(&mut pd.buf);
+                                        pd.verifying = true;
+                                        pd.error = None;
+                                        let _ = polkit_tx.send(PolkitCmd::Submit {
+                                            cookie: pd.cookie.clone(),
+                                            password: pw,
+                                        });
+                                    }
+                                }
+                            }
                             ToolEffect::None => {
                                 if !tools.note_open {
                                     if text_focus == ShellTextFocus::QuickNote {
@@ -2827,6 +2395,12 @@ fn run_shell_daemon() -> Result<(), String> {
                             BannerAction::OpenNotifications => {
                                 curtain.open_with_wing(PullWing::Left);
                                 dirty_curtain = true;
+                                dirty_osd = true;
+                            }
+                            BannerAction::Activated(id) => {
+                                notifs.retain(|n| n.id != id);
+                                sync_optimistic_sys(&sys_shared, &sys_local);
+                                dirty_bar = true;
                                 dirty_osd = true;
                             }
                             BannerAction::Dismiss | BannerAction::None => {
@@ -2904,6 +2478,10 @@ fn run_shell_daemon() -> Result<(), String> {
                                 dirty_tools = true;
                             }
                             dirty_curtain = true;
+                        }
+                    } else if surface == tools_id {
+                        if tools.on_scroll(dy) {
+                            dirty_tools = true;
                         }
                     } else if surface == curtain_id && curtain.is_mapped() {
                         if curtain.on_scroll(x, y, dy) {
@@ -2999,6 +2577,13 @@ fn run_shell_daemon() -> Result<(), String> {
                                 curtain.wifi_pw_buf.push_str(&committed);
                                 dirty_curtain = true;
                             }
+                            ShellTextFocus::Polkit => {
+                                if let Some(pd) = &mut tools.polkit {
+                                    pd.buf.push_str(&committed);
+                                    pd.error = None;
+                                    dirty_tools = true;
+                                }
+                            }
                             ShellTextFocus::QuickNote => {
                                 tools.note_ime_preedit.clear();
                                 tools.note_text.push_str(&committed);
@@ -3015,6 +2600,7 @@ fn run_shell_daemon() -> Result<(), String> {
                         let target_buf = match text_focus {
                             ShellTextFocus::AppSearch => Some(&mut curtain.app_menu.query),
                             ShellTextFocus::WifiPassword => Some(&mut curtain.wifi_pw_buf),
+                            ShellTextFocus::Polkit => tools.polkit.as_mut().map(|p| &mut p.buf),
                             ShellTextFocus::QuickNote => Some(&mut tools.note_text),
                             ShellTextFocus::None => None,
                         };
@@ -3083,8 +2669,13 @@ fn run_shell_daemon() -> Result<(), String> {
                                     } else if tools.win_menu.is_some() {
                                         tools.win_menu = None;
                                         dirty_tools = true;
+                                    } else if tools.clip_popup.open {
+                                        tools.clip_popup.close();
+                                        dirty_tools = true;
                                     } else if tools.annot_open {
                                         tools.annot_open = false;
+                                        tools.annot_items.clear();
+                                        tools.annot_bg = None;
                                         dirty_tools = true;
                                     }
                                 } else if text_focus != ShellTextFocus::None {
@@ -3152,6 +2743,9 @@ fn run_shell_daemon() -> Result<(), String> {
             if bar.step(dt, sys_local.media_playing, &niri_local) {
                 dirty_bar = true;
             }
+            if eq_sub_id.is_some() && bar.step_eq_subsurface_at(sys_local.media_playing, now) {
+                dirty_eq_sub = true;
+            }
 
             let (c_rd, c_unmap, _) = curtain.tick(dt, &niri_local);
             dirty_curtain |= c_rd;
@@ -3168,7 +2762,10 @@ fn run_shell_daemon() -> Result<(), String> {
                     osk.needs_frame = osk_nf;
                     osk.drain_global_outbox(&mut wl);
                 }
-                OskOwner::CurtainSearch | OskOwner::CurtainWifiPw | OskOwner::ToolsQuickNote => {
+                OskOwner::CurtainSearch
+                | OskOwner::CurtainWifiPw
+                | OskOwner::ToolsQuickNote
+                | OskOwner::ToolsPolkit => {
                     let prev_owner = osk.owner;
                     let (osk_rd, _) = osk.state.tick(dt);
                     if osk_rd {
@@ -3222,12 +2819,12 @@ fn run_shell_daemon() -> Result<(), String> {
                     lockscreen.tick(&mut osk.state, dt, &sys_local, prefs.standby_companion);
                 dirty_lock |= lk_rd;
                 if unlocked {
-                    crate::sys_state::request_gpu_boost(650);
+                    tb520fu_shell::sys_state::request_gpu_boost(650);
                     wl.unlock_session(&lock_surfaces);
                     lock_surfaces.clear();
                     lockscreen.locked = false;
                     osk.leave_lock(&mut wl);
-                    crate::sys_state::unlock_logind_session();
+                    tb520fu_shell::sys_state::unlock_logind_session();
                 }
             }
 
@@ -3236,14 +2833,20 @@ fn run_shell_daemon() -> Result<(), String> {
             let shell_caret = match text_focus {
                 ShellTextFocus::AppSearch => curtain.app_menu.search_caret_rect,
                 ShellTextFocus::WifiPassword => curtain.wifi_pw_caret_rect,
+                ShellTextFocus::Polkit => tools.polkit.as_ref().and_then(|p| p.caret_rect()),
                 ShellTextFocus::QuickNote => tools.note_caret_rect,
                 ShellTextFocus::None => None,
             };
             if let Some((cx, cy, cw, ch)) = shell_caret {
                 wl.text_input_set_cursor_rect(cx, cy, cw, ch);
             }
-            if ime_popup.is_active(touch_osk_vis) || ime_popup.is_visible() || ime_popup.dirty {
-                if ime_popup.dirty {
+            if ime_popup.is_active(touch_osk_vis)
+                || ime_popup.is_visible()
+                || ime_popup.dirty
+                || ime_surface_mapped
+            {
+                let ime_active = ime_popup.is_active(touch_osk_vis);
+                if ime_active && ime_popup.dirty {
                     let sc = wl.surface_geometry(bar_id).map(|g| g.2).unwrap_or(2.0);
                     ime_popup.measure_layout(&mut text, sc, screen_logical.0);
                 }
@@ -3259,7 +2862,7 @@ fn run_shell_daemon() -> Result<(), String> {
                     shell_caret,
                     shm_caret,
                 );
-                if unmap {
+                if unmap || (!ime_active && ime_surface_mapped) {
                     wl.unmap_surface(ime_id);
                     wl.set_input_region(ime_id, Some(&[]));
                     ime_surface_mapped = false;
@@ -3351,7 +2954,7 @@ fn run_shell_daemon() -> Result<(), String> {
                 lock_canvas.clear(Rgba::TRANSPARENT);
 
                 if let Some(vk_mtx) = tb520fu_ui::vk_renderer::VkRenderer::global() {
-                    let _ = vk_mtx.lock().unwrap().flush_pending_work();
+                    let _ = vk_mtx.lock().unwrap_or_else(|e| e.into_inner()).flush_pending_work();
                 }
                 wl.prewarm_wsi_swapchain(curtain_id, pw, ph);
                 wl.set_keep_swapchain(tools_id, true);
@@ -3385,18 +2988,45 @@ fn run_shell_daemon() -> Result<(), String> {
                     &prefs,
                     notifs.len(),
                 );
-                if wl.present(
-                    bar_id,
-                    &bar_canvas,
-                    sys_local.media_playing || bar.is_animating(),
-                ) {
+                if wl.present(bar_id, &bar_canvas, bar.is_animating()) {
                     dirty_bar = false;
+                    if bar.eq_slot().is_some() {
+                        dirty_eq_sub = true;
+                    }
                 }
             }
         }
 
+        if let Some(sub_id) = eq_sub_id {
+            if let Some(slot) = bar.eq_slot() {
+                if sys_local.media_playing && curtain.progress.pos < 0.005 {
+                    wl.set_subsurface_position(sub_id, bar_id, slot.x, slot.y);
+                    if (dirty_eq_sub || !wl.is_surface_mapped(sub_id)) && wl.frame_ready(sub_id) {
+                        let sc = wl
+                            .surface_geometry(bar_id)
+                            .map(|(_, _, s)| s)
+                            .unwrap_or(2.0);
+                        let pw = ((MEDIA_EQ_SUB_W as f32) * sc).round().max(1.0) as u32;
+                        let ph = ((MEDIA_EQ_SUB_H as f32) * sc).round().max(1.0) as u32;
+                        if wl.present_shm_argb8888(sub_id, pw, ph, |buf| {
+                            bar.render_eq_subsurface_bgra(slot, pw, ph, sc, buf);
+                        }) {
+                            dirty_eq_sub = false;
+                        }
+                    }
+                } else {
+                    wl.unmap_subsurface(sub_id);
+                    dirty_eq_sub = false;
+                }
+            } else {
+                wl.unmap_subsurface(sub_id);
+                dirty_eq_sub = false;
+            }
+        }
+
         if dirty_tools && wl.frame_ready(tools_id) {
-            let show_osk_here = osk.owner == OskOwner::ToolsQuickNote
+            let show_osk_here = (osk.owner == OskOwner::ToolsQuickNote
+                || osk.owner == OskOwner::ToolsPolkit)
                 && (osk.state.shown || osk.state.slide_y.is_animating());
             if tools.has_visible_layer(&prefs, &niri_local) || show_osk_here {
                 if let Some((lw, lh, sc)) = wl.surface_geometry(tools_id) {
@@ -3415,30 +3045,41 @@ fn run_shell_daemon() -> Result<(), String> {
                         &niri_local,
                         &prefs,
                     );
-                    if show_osk_here {
-                        let (ox, oy) = inline_osk_origin(&osk.state, lw as f32, lh as f32);
-                        osk.canvas.resize(
-                            ((osk.state.metrics.surf_w as f32) * sc).round() as u32,
-                            ((osk.state.metrics.surf_h as f32) * sc).round() as u32,
-                            sc,
-                        );
-                        osk.canvas.set_screen_context(ox, oy, lw as f32, lh as f32);
-                        osk.ren.render(&mut osk.state, &mut osk.canvas);
-                        composite_subcanvas(&mut tools_canvas, &osk.canvas, ox, oy);
-                        regions.push(RectF::new(
-                            ox,
-                            oy,
-                            osk.state.metrics.surf_w as f32,
-                            osk.state.metrics.surf_h as f32,
-                        ));
+                    if let Some(png) = tools.copied_annot_png.take() {
+                        clip_ctl.set_png(png.clone());
+                        tools.clip_popup.push_png(png);
                     }
-                    wl.set_input_region(tools_id, Some(&regions));
-                    if wl.present(
-                        tools_id,
-                        &tools_canvas,
-                        (show_osk_here && osk.state.slide_y.is_animating()) || tools.is_animating(),
-                    ) {
+                    let still_vis = tools.has_visible_layer(&prefs, &niri_local) || show_osk_here;
+                    if !still_vis {
+                        wl.unmap_surface(tools_id);
+                        wl.set_input_region(tools_id, Some(&[]));
                         dirty_tools = false;
+                    } else {
+                        if show_osk_here {
+                            let (ox, oy) = inline_osk_origin(&osk.state, lw as f32, lh as f32);
+                            osk.canvas.resize(
+                                ((osk.state.metrics.surf_w as f32) * sc).round() as u32,
+                                ((osk.state.metrics.surf_h as f32) * sc).round() as u32,
+                                sc,
+                            );
+                            osk.canvas.set_screen_context(ox, oy, lw as f32, lh as f32);
+                            osk.ren.render(&mut osk.state, &mut osk.canvas);
+                            composite_subcanvas(&mut tools_canvas, &osk.canvas, ox, oy);
+                            regions.push(RectF::new(
+                                ox,
+                                oy,
+                                osk.state.metrics.surf_w as f32,
+                                osk.state.metrics.surf_h as f32,
+                            ));
+                        }
+                        wl.set_input_region(tools_id, Some(&regions));
+                        if wl.present(
+                            tools_id,
+                            &tools_canvas,
+                            (show_osk_here && osk.state.slide_y.is_animating()) || tools.is_animating(),
+                        ) {
+                            dirty_tools = false;
+                        }
                     }
                 }
             } else {
@@ -3567,7 +3208,11 @@ fn run_shell_daemon() -> Result<(), String> {
         }
 
         // Present caret-following OriginOS frosted-glass Pinyin candidate bar (`tb520fu-ime-popup`)
-        if dirty_ime && ime_popup.is_visible() && wl.frame_ready(ime_id) {
+        if dirty_ime
+            && ime_popup.is_visible()
+            && (ime_popup.has_cand_row() || ime_popup.has_preedit_row())
+            && wl.frame_ready(ime_id)
+        {
             if let Some((lw, lh, sc)) = wl.surface_geometry(ime_id) {
                 let pw = ((lw.max(1) as f32) * sc).round() as u32;
                 let ph = ((lh.max(1) as f32) * sc).round() as u32;
@@ -3647,7 +3292,7 @@ fn run_shell_daemon() -> Result<(), String> {
             || osk.needs_frame
             || ime_popup.is_animating()
             || (lockscreen.locked && lockscreen.is_animating(&osk.state));
-        let timeout_ms = if animating {
+        let mut timeout_ms = if animating {
             7
         } else if osk.pending_auto_show_until.is_some() {
             12
@@ -3656,13 +3301,18 @@ fn run_shell_daemon() -> Result<(), String> {
             16
         } else if osd_banner.is_visible()
             || bar.has_pending_osd_timeout()
-            || sys_local.media_playing
+            || recorder.is_recording()
             || (lockscreen.locked && (lockscreen.verifying || lockscreen.error_msg.is_some()))
         {
             120
         } else {
             1000
         };
+        if curtain.progress.pos < 0.005 {
+            if let Some(eq_ms) = bar.media_eq_timeout_ms(sys_local.media_playing, Instant::now()) {
+                timeout_ms = timeout_ms.min(eq_ms);
+            }
+        }
 
         let mut pfds = [
             libc::pollfd {
@@ -3949,6 +3599,9 @@ fn set_shell_text_focus(
         ShellTextFocus::QuickNote => {
             wl.text_input_enable(tools.note_caret_rect, false);
         }
+        ShellTextFocus::Polkit => {
+            wl.text_input_enable(tools.polkit.as_ref().and_then(|p| p.caret_rect()), true);
+        }
     }
 }
 
@@ -3980,6 +3633,13 @@ fn handle_shell_physical_key(
                     curtain.wifi_pw_buf.pop();
                     *dirty_curtain = true;
                 }
+                ShellTextFocus::Polkit => {
+                    if let Some(pd) = &mut tools.polkit {
+                        pd.buf.pop();
+                        pd.error = None;
+                    }
+                    *dirty_tools = true;
+                }
                 ShellTextFocus::QuickNote => {
                     tools.note_text.pop();
                     tools.save_note();
@@ -3995,7 +3655,7 @@ fn handle_shell_physical_key(
                     let indices = curtain.app_menu.filtered_indices(prefs);
                     if let Some(&first_idx) = indices.first() {
                         if let Some(app) = curtain.app_menu.apps.get(first_idx) {
-                            crate::niri_ipc::spawn_app_with_mode(
+                            tb520fu_shell::niri_ipc::spawn_app_with_mode(
                                 app.exec_argv.clone(),
                                 prefs.launch_mode,
                                 niri,
@@ -4026,6 +3686,22 @@ fn handle_shell_physical_key(
                         *dirty_curtain = true;
                     }
                 }
+                ShellTextFocus::Polkit => {
+                    if let Some(pd) = &mut tools.polkit {
+                        if !pd.buf.is_empty() && !pd.verifying {
+                            let pw = std::mem::take(&mut pd.buf);
+                            pd.verifying = true;
+                            pd.error = None;
+                            if let Some(tx) = &tools.polkit_tx {
+                                let _ = tx.send(PolkitCmd::Submit {
+                                    cookie: pd.cookie.clone(),
+                                    password: pw,
+                                });
+                            }
+                            *dirty_tools = true;
+                        }
+                    }
+                }
                 ShellTextFocus::QuickNote => {
                     tools.note_text.push('\n');
                     tools.save_note();
@@ -4046,6 +3722,13 @@ fn handle_shell_physical_key(
                         curtain.wifi_pw_buf.push(ch);
                         *dirty_curtain = true;
                     }
+                    ShellTextFocus::Polkit => {
+                        if let Some(pd) = &mut tools.polkit {
+                            pd.buf.push(ch);
+                            pd.error = None;
+                        }
+                        *dirty_tools = true;
+                    }
                     ShellTextFocus::QuickNote => {
                         tools.note_text.push(ch);
                         tools.save_note();
@@ -4059,7 +3742,7 @@ fn handle_shell_physical_key(
 }
 
 fn sync_optimistic_sys(shared: &Arc<Mutex<SysSnapshot>>, local: &SysSnapshot) {
-    let mut g = shared.lock().unwrap();
+    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
     g.volume_pct = local.volume_pct;
     g.muted = local.muted;
     g.mic_muted = local.mic_muted;
@@ -4120,6 +3803,12 @@ fn drain_inline_osk(
                 OskOwner::CurtainWifiPw => {
                     curtain.wifi_pw_buf.push_str(&s);
                 }
+                OskOwner::ToolsPolkit => {
+                    if let Some(pd) = &mut tools.polkit {
+                        pd.buf.push_str(&s);
+                        pd.error = None;
+                    }
+                }
                 OskOwner::ToolsQuickNote => {
                     tools.note_text.push_str(&s);
                     tools.save_note();
@@ -4133,6 +3822,12 @@ fn drain_inline_osk(
                 }
                 OskOwner::CurtainWifiPw => {
                     curtain.wifi_pw_buf.pop();
+                }
+                OskOwner::ToolsPolkit => {
+                    if let Some(pd) = &mut tools.polkit {
+                        pd.buf.pop();
+                        pd.error = None;
+                    }
                 }
                 OskOwner::ToolsQuickNote => {
                     tools.note_text.pop();
@@ -4148,6 +3843,12 @@ fn drain_inline_osk(
                 OskOwner::CurtainWifiPw => {
                     curtain.wifi_pw_buf.clear();
                 }
+                OskOwner::ToolsPolkit => {
+                    if let Some(pd) = &mut tools.polkit {
+                        pd.buf.clear();
+                        pd.error = None;
+                    }
+                }
                 OskOwner::ToolsQuickNote => {
                     tools.note_text.clear();
                     tools.save_note();
@@ -4159,7 +3860,7 @@ fn drain_inline_osk(
                     let indices = curtain.app_menu.filtered_indices(prefs);
                     if let Some(&first_idx) = indices.first() {
                         if let Some(app) = curtain.app_menu.apps.get(first_idx) {
-                            crate::niri_ipc::spawn_app_with_mode(
+                            tb520fu_shell::niri_ipc::spawn_app_with_mode(
                                 app.exec_argv.clone(),
                                 prefs.launch_mode,
                                 niri,
@@ -4188,6 +3889,21 @@ fn drain_inline_osk(
                         osk.hide_inline(false);
                     }
                 }
+                OskOwner::ToolsPolkit => {
+                    if let Some(pd) = &mut tools.polkit {
+                        if !pd.buf.is_empty() && !pd.verifying {
+                            let pw = std::mem::take(&mut pd.buf);
+                            pd.verifying = true;
+                            pd.error = None;
+                            if let Some(tx) = &tools.polkit_tx {
+                                let _ = tx.send(PolkitCmd::Submit {
+                                    cookie: pd.cookie.clone(),
+                                    password: pw,
+                                });
+                            }
+                        }
+                    }
+                }
                 OskOwner::ToolsQuickNote => {
                     tools.note_text.push('\n');
                     tools.save_note();
@@ -4204,114 +3920,199 @@ fn drain_inline_osk(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_curtain_effect(
-    eff: CurtainEffect,
-    is_pointer: bool,
-    osk: &mut UnifiedOsk,
-    text_focus: &mut ShellTextFocus,
-    curtain: &mut Curtain,
-    tools: &mut CompanionTools,
-    _osd: &mut BannerOsdView,
-    dirty_tools: &mut bool,
-    _dirty_osd: &mut bool,
-    wl: &mut WaylandApp,
+struct ShellActionCtx<'a> {
+    osk: &'a mut UnifiedOsk,
+    text_focus: &'a mut ShellTextFocus,
+    curtain: &'a mut Curtain,
+    tools: &'a mut CompanionTools,
+    dirty_tools: &'a mut bool,
+    wl: &'a mut WaylandApp,
     ime_id: SurfaceId,
-    ime_popup: &mut ImePopupState,
-    ime_surface_mapped: &mut bool,
-    dirty_ime: &mut bool,
-    lockscreen: &mut Lockscreen,
-    lock_surfaces: &mut Vec<SurfaceId>,
-    dirty_lock: &mut bool,
-) {
-    match eff {
-        CurtainEffect::None | CurtainEffect::PrefsVisualChanged => {}
-        CurtainEffect::OpenOskForSearch => {
-            crate::sys_state::request_gpu_boost(550);
-            set_shell_text_focus(text_focus, wl, curtain, tools, ShellTextFocus::AppSearch);
-            // Pointer click with physical keyboard attached focuses input + text-input-v3
-            // without popping the giant touch OSK; finger/pen taps pop the inline touch OSK!
-            if !is_pointer {
-                osk.enter_inline(wl, OskOwner::CurtainSearch, "打开", true);
+    ime_popup: &'a mut ImePopupState,
+    ime_surface_mapped: &'a mut bool,
+    dirty_ime: &'a mut bool,
+    lockscreen: &'a mut Lockscreen,
+    lock_surfaces: &'a mut Vec<SurfaceId>,
+    lock_child: &'a mut Option<Child>,
+    dirty_lock: &'a mut bool,
+}
+
+impl<'a> ShellActionCtx<'a> {
+    /// Enter session lock (or Standby Companion) via the isolated `tb520fu-lock` process first,
+    /// falling back to in-process `wl.lock_session()` only if `tb520fu-lock` is not installed.
+    fn enter_session_lock(&mut self, standby: bool) {
+        tb520fu_shell::sys_state::request_gpu_boost(650);
+        set_shell_text_focus(
+            self.text_focus,
+            self.wl,
+            self.curtain,
+            self.tools,
+            ShellTextFocus::None,
+        );
+        self.curtain.close();
+        if self.osk.owner.is_inline() {
+            self.osk.hide_inline(true);
+        } else if self.osk.owner == OskOwner::GlobalApp && self.osk.state.shown {
+            self.osk.hide_global(self.wl, true);
+        }
+        self.tools.win_menu = None;
+        self.tools.island_open = false;
+        self.tools.orb_expanded = false;
+        *self.dirty_tools = true;
+
+        if is_lock_child_alive(self.lock_child) {
+            if standby {
+                let _ = signal_isolated_lock_standby(self.lock_child);
             }
+            return;
         }
-        CurtainEffect::OpenOskForWifiPassword => {
-            crate::sys_state::request_gpu_boost(550);
-            set_shell_text_focus(text_focus, wl, curtain, tools, ShellTextFocus::WifiPassword);
-            if !is_pointer {
-                osk.enter_inline(wl, OskOwner::CurtainWifiPw, "连接", true);
+        if !self.lockscreen.locked {
+            if let Some(child) = spawn_isolated_lock(standby) {
+                *self.lock_child = Some(child);
+                return;
             }
-        }
-        CurtainEffect::HideInlineOsk => {
-            if *text_focus == ShellTextFocus::WifiPassword {
-                set_shell_text_focus(text_focus, wl, curtain, tools, ShellTextFocus::None);
+            // Fallback when `tb520fu-lock` is unavailable on disk.
+            if let Ok(ids) = self.wl.lock_session() {
+                *self.lock_surfaces = ids;
+                self.osk.enter_lock(
+                    self.wl,
+                    self.ime_id,
+                    self.ime_popup,
+                    self.ime_surface_mapped,
+                    self.lockscreen,
+                    standby,
+                );
+                tb520fu_shell::sys_state::set_logind_locked_hint(true);
+                *self.dirty_ime = false;
+                *self.dirty_lock = true;
             }
-            if osk.owner == OskOwner::CurtainWifiPw {
-                osk.hide_inline(false);
-            }
+        } else if standby {
+            self.lockscreen.switch_to_standby(&mut self.osk.state);
+            *self.dirty_lock = true;
         }
-        CurtainEffect::ToggleOsk => {
-            crate::sys_state::request_gpu_boost(550);
-            set_shell_text_focus(text_focus, wl, curtain, tools, ShellTextFocus::None);
-            curtain.close();
-            if osk.owner == OskOwner::GlobalApp && osk.state.shown {
-                osk.hide_global(wl, true);
-            } else {
-                osk.show_global(wl, true, false);
-            }
-        }
-        CurtainEffect::OpenOskClipboard => {
-            crate::sys_state::request_gpu_boost(550);
-            set_shell_text_focus(text_focus, wl, curtain, tools, ShellTextFocus::None);
-            curtain.close();
-            osk.show_global(wl, true, true);
-        }
-        CurtainEffect::StartScreenshotAnnot => {
-            set_shell_text_focus(text_focus, wl, curtain, tools, ShellTextFocus::None);
-            osk.hide_inline(true);
-            tools.start_screenshot_annotation();
-            *dirty_tools = true;
-        }
-        CurtainEffect::ToggleQuickNote => {
-            crate::sys_state::request_gpu_boost(550);
-            osk.hide_inline(true);
-            tools.note_open = !tools.note_open;
-            if tools.note_open {
-                set_shell_text_focus(text_focus, wl, curtain, tools, ShellTextFocus::QuickNote);
+    }
+
+    fn handle_curtain_effect(&mut self, eff: CurtainEffect, is_pointer: bool) {
+        match eff {
+            CurtainEffect::None | CurtainEffect::PrefsVisualChanged => {}
+            CurtainEffect::OpenOskForSearch => {
+                tb520fu_shell::sys_state::request_gpu_boost(550);
+                set_shell_text_focus(
+                    self.text_focus,
+                    self.wl,
+                    self.curtain,
+                    self.tools,
+                    ShellTextFocus::AppSearch,
+                );
+                // Pointer click with physical keyboard attached focuses input + text-input-v3
+                // without popping the giant touch OSK; finger/pen taps pop the inline touch OSK!
                 if !is_pointer {
-                    osk.enter_inline(wl, OskOwner::ToolsQuickNote, "换行", true);
-                }
-            } else {
-                set_shell_text_focus(text_focus, wl, curtain, tools, ShellTextFocus::None);
-            }
-            *dirty_tools = true;
-        }
-        CurtainEffect::LockScreen => {
-            crate::sys_state::request_gpu_boost(650);
-            set_shell_text_focus(text_focus, wl, curtain, tools, ShellTextFocus::None);
-            if !lockscreen.locked {
-                if let Ok(ids) = wl.lock_session() {
-                    *lock_surfaces = ids;
-                    osk.enter_lock(wl, ime_id, ime_popup, ime_surface_mapped, lockscreen, false);
-                    *dirty_ime = false;
-                    *dirty_lock = true;
+                    self.osk
+                        .enter_inline(self.wl, OskOwner::CurtainSearch, "打开", true);
                 }
             }
-        }
-        CurtainEffect::StartStandby => {
-            crate::sys_state::request_gpu_boost(650);
-            set_shell_text_focus(text_focus, wl, curtain, tools, ShellTextFocus::None);
-            if !lockscreen.locked {
-                if let Ok(ids) = wl.lock_session() {
-                    *lock_surfaces = ids;
-                    osk.enter_lock(wl, ime_id, ime_popup, ime_surface_mapped, lockscreen, true);
-                    *dirty_ime = false;
-                    *dirty_lock = true;
+            CurtainEffect::OpenOskForWifiPassword => {
+                tb520fu_shell::sys_state::request_gpu_boost(550);
+                set_shell_text_focus(
+                    self.text_focus,
+                    self.wl,
+                    self.curtain,
+                    self.tools,
+                    ShellTextFocus::WifiPassword,
+                );
+                if !is_pointer {
+                    self.osk
+                        .enter_inline(self.wl, OskOwner::CurtainWifiPw, "连接", true);
                 }
-            } else {
-                lockscreen.switch_to_standby(&mut osk.state);
-                *dirty_lock = true;
             }
+            CurtainEffect::HideInlineOsk => {
+                if *self.text_focus == ShellTextFocus::WifiPassword {
+                    set_shell_text_focus(
+                        self.text_focus,
+                        self.wl,
+                        self.curtain,
+                        self.tools,
+                        ShellTextFocus::None,
+                    );
+                }
+                if self.osk.owner == OskOwner::CurtainWifiPw {
+                    self.osk.hide_inline(false);
+                }
+            }
+            CurtainEffect::ToggleOsk => {
+                tb520fu_shell::sys_state::request_gpu_boost(550);
+                set_shell_text_focus(
+                    self.text_focus,
+                    self.wl,
+                    self.curtain,
+                    self.tools,
+                    ShellTextFocus::None,
+                );
+                self.curtain.close();
+                if self.osk.owner == OskOwner::GlobalApp && self.osk.state.shown {
+                    self.osk.hide_global(self.wl, true);
+                } else {
+                    self.osk.show_global(self.wl, true, false);
+                }
+            }
+            CurtainEffect::OpenOskClipboard => {
+                tb520fu_shell::sys_state::request_gpu_boost(550);
+                set_shell_text_focus(
+                    self.text_focus,
+                    self.wl,
+                    self.curtain,
+                    self.tools,
+                    ShellTextFocus::None,
+                );
+                self.curtain.close();
+                self.osk.hide_inline(true);
+                self.tools.island_open = false;
+                self.tools.win_menu = None;
+                self.tools.clip_popup.toggle();
+                *self.dirty_tools = true;
+            }
+            CurtainEffect::ToggleScreenRecord => {}
+            CurtainEffect::StartScreenshotAnnot => {
+                set_shell_text_focus(
+                    self.text_focus,
+                    self.wl,
+                    self.curtain,
+                    self.tools,
+                    ShellTextFocus::None,
+                );
+                self.osk.hide_inline(true);
+                self.tools.start_screenshot_annotation();
+                *self.dirty_tools = true;
+            }
+            CurtainEffect::ToggleQuickNote => {
+                tb520fu_shell::sys_state::request_gpu_boost(550);
+                self.osk.hide_inline(true);
+                self.tools.note_open = !self.tools.note_open;
+                if self.tools.note_open {
+                    set_shell_text_focus(
+                        self.text_focus,
+                        self.wl,
+                        self.curtain,
+                        self.tools,
+                        ShellTextFocus::QuickNote,
+                    );
+                    if !is_pointer {
+                        self.osk
+                            .enter_inline(self.wl, OskOwner::ToolsQuickNote, "换行", true);
+                    }
+                } else {
+                    set_shell_text_focus(
+                        self.text_focus,
+                        self.wl,
+                        self.curtain,
+                        self.tools,
+                        ShellTextFocus::None,
+                    );
+                }
+                *self.dirty_tools = true;
+            }
+            CurtainEffect::LockScreen => self.enter_session_lock(false),
+            CurtainEffect::StartStandby => self.enter_session_lock(true),
         }
     }
 }

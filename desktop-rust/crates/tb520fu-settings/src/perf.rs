@@ -38,7 +38,7 @@ impl FramePerf {
             let over9 = self.iv.iter().filter(|&&x| x > 9.0).count();
             let over17 = self.iv.iter().filter(|&&x| x > 16.7).count();
             let mut s = self.iv.clone();
-            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            s.sort_by(f32::total_cmp);
             let p50 = s[n / 2];
             let p99 = s[(n * 99 / 100).min(n - 1)];
             eprintln!(

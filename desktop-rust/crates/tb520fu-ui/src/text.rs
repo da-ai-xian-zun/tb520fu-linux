@@ -63,6 +63,9 @@ pub struct TextEngine {
     emoji_font_system: Option<FontSystem>,
     ui_sans: &'static str,
     has_mid_weights: bool,
+    /// Global font size multiplier (Wave 2 `appearance.font_scale`), applied to
+    /// every measure/draw entry point. 1.0 = unchanged.
+    pub font_scale: f32,
     pub swash_cache: SwashCache,
     emoji_swash_cache: SwashCache,
     scratch: Buffer,
@@ -153,6 +156,7 @@ impl TextEngine {
             emoji_font_system: None,
             ui_sans: chosen,
             has_mid_weights,
+            font_scale: 1.0,
             swash_cache: SwashCache::new(),
             emoji_swash_cache: SwashCache::new(),
             scratch,
@@ -213,7 +217,9 @@ impl TextEngine {
         }
         {
             let fs = if use_emoji {
-                self.emoji_font_system.as_mut().unwrap()
+                self.emoji_font_system
+                    .as_mut()
+                    .unwrap_or(&mut self.font_system)
             } else {
                 &mut self.font_system
             };
@@ -279,6 +285,7 @@ impl TextEngine {
         if text.is_empty() || px_size <= 0.0 {
             return (0.0, px_size.max(0.0));
         }
+        let px_size = px_size * self.font_scale.max(0.5);
         let scale = scale.max(0.5);
         let run = self.shape_cached(text, (px_size * scale).max(1.0), 1.28, weight, None, usize::MAX);
         (run.max_line_w / scale, (run.total_h / scale).max(px_size))
@@ -293,6 +300,7 @@ impl TextEngine {
         weight: FontWeight,
         scale: f32,
     ) -> (String, f32) {
+        let px_size = px_size * self.font_scale.max(0.5);
         let single_line: String = text
             .chars()
             .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
@@ -366,6 +374,7 @@ impl TextEngine {
         if text.is_empty() || color.a == 0 || bounds.w <= 0.0 || bounds.h <= 0.0 || px_size <= 0.0 {
             return;
         }
+        let px_size = px_size * self.font_scale.max(0.5);
         let scale = canvas.scale;
         let run = self.shape_cached(text, (px_size * scale).max(1.0), 1.25, weight, None, 1);
 
@@ -406,6 +415,7 @@ impl TextEngine {
         if text.is_empty() || color.a == 0 || bounds.w <= 0.0 || bounds.h <= 0.0 || px_size <= 0.0 {
             return;
         }
+        let px_size = px_size * self.font_scale.max(0.5);
         let scale = canvas.scale;
         let run = self.shape_cached(
             text,
@@ -432,7 +442,7 @@ impl TextEngine {
         x_bounds: Option<(f32, f32)>,
         max_y: f32,
     ) {
-        let mut bank = AtlasBank::global().lock().unwrap();
+        let mut bank = AtlasBank::global().lock().unwrap_or_else(|e| e.into_inner());
         let col_v4 = color.to_vec4();
 
         for g in &run.glyphs {
@@ -440,10 +450,10 @@ impl TextEngine {
                 cached
             } else {
                 let (fs, swash) = if run.use_emoji {
-                    (
-                        self.emoji_font_system.as_mut().unwrap(),
-                        &mut self.emoji_swash_cache,
-                    )
+                    match self.emoji_font_system.as_mut() {
+                        Some(efs) => (efs, &mut self.emoji_swash_cache),
+                        None => (&mut self.font_system, &mut self.swash_cache),
+                    }
                 } else {
                     (&mut self.font_system, &mut self.swash_cache)
                 };

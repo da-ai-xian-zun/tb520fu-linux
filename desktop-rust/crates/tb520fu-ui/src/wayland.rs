@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region,
-    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface, wl_touch,
+    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+    wl_touch,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::session_lock::v1::client::{
@@ -210,7 +210,7 @@ unsafe impl Send for ShmSlot {}
 
 impl ShmSlot {
     fn new(shm: &wl_shm::WlShm, qh: &QueueHandle<WlState>, id: SurfaceId, slot_idx: usize, cap: usize) -> std::io::Result<Self> {
-        let name = CString::new("tb520fu-shm").unwrap();
+        let name = c"tb520fu-shm";
         let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         if raw < 0 {
             return Err(std::io::Error::last_os_error());
@@ -287,7 +287,9 @@ impl ShmSlot {
             self.buf_h = phys_h;
             self.buffer = Some(b);
         }
-        Ok(self.buffer.as_ref().unwrap())
+        self.buffer.as_ref().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Other, "shm buffer not initialized")
+        })
     }
 
     fn slice_mut(&mut self, len: usize) -> &mut [u8] {
@@ -312,6 +314,10 @@ use std::os::fd::AsRawFd;
 enum RoleObj {
     Layer(zwlr_layer_surface_v1::ZwlrLayerSurfaceV1),
     Lock(ext_session_lock_surface_v1::ExtSessionLockSurfaceV1),
+    Subsurface {
+        sub: wl_subsurface::WlSubsurface,
+        pos: (i32, i32),
+    },
 }
 
 struct ManagedSurface {
@@ -356,6 +362,7 @@ pub struct OutputInfo {
 
 pub struct WlState {
     compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
@@ -411,6 +418,7 @@ impl WaylandApp {
         let qh = queue.handle();
         let mut state = WlState {
             compositor: None,
+            subcompositor: None,
             shm: None,
             layer_shell: None,
             viewporter: None,
@@ -496,7 +504,7 @@ impl WaylandApp {
         }
         if !idle.is_empty() {
             if let Some(vk_mtx) = VkRenderer::global() {
-                let mut vk = vk_mtx.lock().unwrap();
+                let mut vk = vk_mtx.lock().unwrap_or_else(|e| e.into_inner());
                 for id in idle {
                     vk.destroy_wsi_surface(id);
                 }
@@ -818,7 +826,7 @@ impl WaylandApp {
         if let Some(vk_mtx) = VkRenderer::global() {
             let wl_display_ptr = self.conn.backend().display_ptr() as *mut std::ffi::c_void;
             let wl_surface_ptr = ms.wl_surface.id().as_ptr() as *mut std::ffi::c_void;
-            let mut vk = vk_mtx.lock().unwrap();
+            let mut vk = vk_mtx.lock().unwrap_or_else(|e| e.into_inner());
             let _ = vk.prewarm_wsi_swapchain(
                 id,
                 wl_display_ptr,
@@ -923,7 +931,7 @@ impl WaylandApp {
 
         if allow_wsi {
             if let Some(vk_mtx) = VkRenderer::global() {
-                let is_hw = vk_mtx.lock().unwrap().is_hardware_gpu;
+                let is_hw = vk_mtx.lock().unwrap_or_else(|e| e.into_inner()).is_hardware_gpu;
                 if is_hw {
                     if let Some(vp) = &ms.viewport {
                         vp.set_destination(ms.logical_w as i32, ms.logical_h as i32);
@@ -940,7 +948,7 @@ impl WaylandApp {
                     let wl_surface_ptr =
                         ms.wl_surface.id().as_ptr() as *mut std::ffi::c_void;
 
-                    let mut vk = vk_mtx.lock().unwrap();
+                    let mut vk = vk_mtx.lock().unwrap_or_else(|e| e.into_inner());
                     match vk.present_wayland_wsi(
                         id,
                         wl_display_ptr,
@@ -993,7 +1001,9 @@ impl WaylandApp {
         if !canvas.render_to_wayland_argb8888(ms.slots[slot_idx].slice_mut(byte_len)) {
             return false;
         }
-        let buf = ms.slots[slot_idx].buffer.as_ref().unwrap();
+        let Some(buf) = ms.slots[slot_idx].buffer.as_ref() else {
+            return false;
+        };
         ms.slots[slot_idx].busy = true;
 
         if let Some(vp) = &ms.viewport {
@@ -1042,7 +1052,9 @@ impl WaylandApp {
             return false;
         }
         fill_bgra(ms.slots[slot_idx].slice_mut(byte_len));
-        let buf = ms.slots[slot_idx].buffer.as_ref().unwrap();
+        let Some(buf) = ms.slots[slot_idx].buffer.as_ref() else {
+            return false;
+        };
         ms.slots[slot_idx].busy = true;
         if let Some(vp) = &ms.viewport {
             vp.set_destination(ms.logical_w as i32, ms.logical_h as i32);
@@ -1058,6 +1070,133 @@ impl WaylandApp {
         ms.mapped = true;
         let _ = self.conn.flush();
         true
+    }
+
+    /// Create a lightweight desynchronized, click-through `wl_subsurface` parented to `parent_id`.
+    /// Intended for tiny CPU-rendered `wl_shm` indicators (e.g. topbar media equalizer) that update
+    /// smoothly without invoking Vulkan or dirtying the full-width parent layer surface.
+    pub fn create_subsurface(
+        &mut self,
+        parent_id: SurfaceId,
+        logical_w: u32,
+        logical_h: u32,
+    ) -> Result<SurfaceId, String> {
+        let comp = self
+            .state
+            .compositor
+            .as_ref()
+            .ok_or("missing wl_compositor")?;
+        let subcomp = self
+            .state
+            .subcompositor
+            .as_ref()
+            .ok_or("missing wl_subcompositor")?;
+        let shm = self.state.shm.as_ref().ok_or("missing wl_shm")?;
+        let parent_wl = self
+            .state
+            .surfaces
+            .get(&parent_id)
+            .ok_or("missing parent surface")?
+            .wl_surface
+            .clone();
+
+        let id = self.state.next_id;
+        self.state.next_id += 1;
+
+        let wl_surface = comp.create_surface(&self.qh, id);
+        let wl_obj_id = wl_surface.id().protocol_id();
+        self.state.wl_id_to_surf.insert(wl_obj_id, id);
+
+        let sub = subcomp.get_subsurface(&wl_surface, &parent_wl, &self.qh, ());
+        sub.set_desync();
+        sub.set_position(0, 0);
+
+        let empty_input = comp.create_region(&self.qh, ());
+        wl_surface.set_input_region(Some(&empty_input));
+        empty_input.destroy();
+
+        let viewport = self
+            .state
+            .viewporter
+            .as_ref()
+            .map(|vp| vp.get_viewport(&wl_surface, &self.qh, ()));
+
+        let s0 = ShmSlot::new(shm, &self.qh, id, 0, 16 * 1024).map_err(|e| e.to_string())?;
+        let s1 = ShmSlot::new(shm, &self.qh, id, 1, 16 * 1024).map_err(|e| e.to_string())?;
+
+        self.state.surfaces.insert(
+            id,
+            ManagedSurface {
+                wl_surface,
+                role: RoleObj::Subsurface { sub, pos: (0, 0) },
+                layer_cfg: None,
+                viewport,
+                frac_scale: None,
+                bg_effect: None,
+                blur_sig: 0,
+                input_sig: 1,
+                logical_w: logical_w.max(1),
+                logical_h: logical_h.max(1),
+                scale_120: 240,
+                configured: true,
+                mapped: false,
+                frame_pending: false,
+                frame_sent_at: None,
+                unmapped_at: None,
+                wsi_failed: true,
+                keep_swapchain: false,
+                slots: [s0, s1],
+            },
+        );
+        let _ = self.conn.flush();
+        Ok(id)
+    }
+
+    pub fn set_subsurface_position(
+        &mut self,
+        id: SurfaceId,
+        parent_id: SurfaceId,
+        x: i32,
+        y: i32,
+    ) {
+        let changed = if let Some(ms) = self.state.surfaces.get_mut(&id) {
+            if let RoleObj::Subsurface { sub, pos } = &mut ms.role {
+                if *pos != (x, y) {
+                    sub.set_position(x, y);
+                    *pos = (x, y);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            if let Some(parent) = self.state.surfaces.get(&parent_id) {
+                parent.wl_surface.commit();
+            }
+            let _ = self.conn.flush();
+        }
+    }
+
+    pub fn is_surface_mapped(&self, id: SurfaceId) -> bool {
+        self.state.surfaces.get(&id).is_some_and(|ms| ms.mapped)
+    }
+
+    pub fn unmap_subsurface(&mut self, id: SurfaceId) {
+        if let Some(ms) = self.state.surfaces.get_mut(&id) {
+            if !ms.mapped {
+                return;
+            }
+            ms.mapped = false;
+            ms.frame_pending = false;
+            ms.wl_surface.attach(None, 0, 0);
+            ms.wl_surface.commit();
+            let _ = self.conn.flush();
+        }
     }
 
     /// Unmap a layer surface cleanly without destroying its D-Bus/Wayland state (`attach(None)`),
@@ -1193,7 +1332,7 @@ impl WaylandApp {
         };
         let vk = mgr.create_virtual_keyboard(seat, &self.qh, ());
         let keymap_bytes = MINIMAL_US_XKB_KEYMAP.as_bytes();
-        let cname = CString::new("tb520fu-vk-keymap").unwrap();
+        let cname = c"tb520fu-vk-keymap";
         let raw = unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC) };
         if raw < 0 {
             return false;
@@ -1307,6 +1446,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
                 "wl_compositor" => {
                     state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
                 }
+                "wl_subcompositor" => {
+                    state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
+                }
                 "wl_shm" => {
                     state.shm = Some(registry.bind(name, version.min(1), qh, ()));
                 }
@@ -1400,7 +1542,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
 impl WlState {
     fn destroy_surface_inner(&mut self, id: SurfaceId) -> bool {
         if let Some(vk_mtx) = VkRenderer::global() {
-            vk_mtx.lock().unwrap().destroy_wsi_surface(id);
+            vk_mtx.lock().unwrap_or_else(|e| e.into_inner()).destroy_wsi_surface(id);
         }
         if let Some(ms) = self.surfaces.remove(&id) {
             self.wl_id_to_surf.remove(&ms.wl_surface.id().protocol_id());
@@ -1416,6 +1558,7 @@ impl WlState {
             match ms.role {
                 RoleObj::Layer(ls) => ls.destroy(),
                 RoleObj::Lock(ls) => ls.destroy(),
+                RoleObj::Subsurface { sub, .. } => sub.destroy(),
             }
             ms.wl_surface.destroy();
             true
@@ -2076,6 +2219,8 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WlState {
     }
 }
 
+noop_dispatch!(wl_subcompositor::WlSubcompositor, ());
+noop_dispatch!(wl_subsurface::WlSubsurface, ());
 noop_dispatch!(zwp_text_input_manager_v3::ZwpTextInputManagerV3, ());
 noop_dispatch!(zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, ());
 noop_dispatch!(zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1, ());

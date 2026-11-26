@@ -191,7 +191,7 @@ pub fn update_fcitx_trigger_ini(raw: &str, trigger_idx: usize) -> String {
     }
 
     if !found_trigger {
-        if !out.is_empty() && !out.last().unwrap().is_empty() {
+        if out.last().is_some_and(|l| !l.is_empty()) {
             out.push(String::new());
         }
         out.push("[Hotkey/TriggerKeys]".into());

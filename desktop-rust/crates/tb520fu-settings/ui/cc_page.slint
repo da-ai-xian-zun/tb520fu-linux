@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import { Theme, Icons } from "theme.slint";
+import { SectionTitle, Card, CardGap, Divider, PillButton } from "widgets.slint";
+
+export component CcPage inherits VerticalLayout {
+    in property <[string]> active-ids: [];
+    in property <[string]> active-labels: [];
+    in property <[string]> inactive-ids: [];
+    in property <[string]> inactive-labels: [];
+    in property <string> pulse-tag: "";
+
+    callback cc-move-up(int);
+    callback cc-move-down(int);
+    callback cc-remove(int);
+    callback cc-add(int);
+    callback cc-reset();
+
+    spacing: 0px;
+
+    SectionTitle { text: "已启用磁贴（按顺序排列）"; first: true; }
+    Card {
+        pulse: root.pulse-tag == "cc";
+        VerticalLayout {
+            for label[i] in root.active-labels : VerticalLayout {
+                if i > 0 : Divider {}
+                HorizontalLayout {
+                    padding-left: 16px; padding-right: 12px;
+                    padding-top: 8px; padding-bottom: 8px;
+                    spacing: 6px;
+                    Text { horizontal-stretch: 1; text: label; font-size: 13.5px; color: Theme.ink; vertical-alignment: center; }
+                    PillButton { text: "上移"; enabled: i > 0; clicked => { root.cc-move-up(i); } }
+                    PillButton { text: "下移"; enabled: i < root.active-labels.length - 1; clicked => { root.cc-move-down(i); } }
+                    PillButton { text: "移除"; danger: true; enabled: root.active-labels.length > 1; clicked => { root.cc-remove(i); } }
+                }
+            }
+        }
+    }
+    CardGap {}
+
+    SectionTitle { text: "可添加磁贴"; }
+    Card {
+        VerticalLayout {
+            if root.inactive-labels.length == 0 : Rectangle {
+                min-height: 44px;
+                Text { text: "全部磁贴已启用"; font-size: 12.5px; color: Theme.sub; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            for label[i] in root.inactive-labels : VerticalLayout {
+                if i > 0 : Divider {}
+                HorizontalLayout {
+                    padding-left: 16px; padding-right: 12px;
+                    padding-top: 8px; padding-bottom: 8px;
+                    spacing: 6px;
+                    Text { horizontal-stretch: 1; text: label; font-size: 13.5px; color: Theme.sub; vertical-alignment: center; }
+                    PillButton { text: "添加"; primary: true; clicked => { root.cc-add(i); } }
+                }
+            }
+        }
+    }
+    CardGap {}
+    HorizontalLayout {
+        padding-left: 16px; padding-right: 16px;
+        PillButton { text: "恢复默认磁贴"; clicked => { root.cc-reset(); } }
+    }
+    CardGap {}
+}

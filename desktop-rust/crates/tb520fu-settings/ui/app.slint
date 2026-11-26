@@ -9,6 +9,10 @@ import { NotifPage } from "notif_page.slint";
 import { PowerPage } from "power_page.slint";
 import { PenPage } from "pen_page.slint";
 import { SysPage } from "sys_page.slint";
+import { CcPage } from "cc_page.slint";
+import { ShortcutsPage } from "shortcuts_page.slint";
+import { LinkPage } from "link_page.slint";
+import { AutostartPage } from "autostart_page.slint";
 
 export { WifiRow, BtRow, AudioRow, SuspendRow, NotifAppRow, SearchHit }
 
@@ -130,6 +134,10 @@ export component MainWindow inherits Window {
     property <length> scroll-power: 0px;
     property <length> scroll-pen: 0px;
     property <length> scroll-sys: 0px;
+    property <length> scroll-cc: 0px;
+    property <length> scroll-shortcuts: 0px;
+    property <length> scroll-link: 0px;
+    property <length> scroll-autostart: 0px;
 
     // Search state
     in-out property <string> search-query: "";
@@ -191,6 +199,18 @@ export component MainWindow inherits Window {
     in property <int> ext-mode-idx: 0;
     in property <string> ext-mode-label: "";
     in property <int> ext-pos-idx: 2;
+    in property <int> gaps: 12;
+    in property <int> corner-radius: 8;
+    in property <bool> focus-ring: true;
+    in property <int> border-width: 2;
+    in property <int> border-color-idx: 0;
+    in property <int> animation-pct: 100;
+    in property <int> font-pct: 100;
+    in property <bool> show-power-w: true;
+    in property <bool> show-netspeed: false;
+    in property <bool> show-seconds: false;
+    in property <bool> show-battery-pct: true;
+    in property <bool> tray-collapse: false;
 
     // Page properties — Sound
     in-out property <int> out-vol: 55;
@@ -219,6 +239,9 @@ export component MainWindow inherits Window {
     in property <string> battery-detail: "";
     in property <bool> bypass-enabled: true;
     in property <bool> bypass-active: true;
+    in property <int> charge-limit-idx: 2;
+    in property <string> skin-temp: "—";
+    in property <string> cpu-temp: "—";
     in property <int> profile-idx: 1;
     in property <string> profile-detail: "";
     in property <bool> profile-throttled: false;
@@ -235,6 +258,10 @@ export component MainWindow inherits Window {
     in property <string> pen-badge-text: "就绪";
     in property <bool> pen-corners: false;
     in property <bool> pen-orb: false;
+    in property <string> corner-left-label: "快速便签";
+    in property <string> corner-right-label: "截屏批注";
+    in property <int> corner-left-idx: 1;
+    in property <int> corner-right-idx: 2;
     in property <bool> tp-tap: true;
     in property <bool> tp-natural: true;
     in-out property <int> tp-speed: 55;
@@ -276,6 +303,40 @@ export component MainWindow inherits Window {
     in property <string> storage-summary: "—";
     in property <string> storage-tool-label: "";
     in property <bool> boot-switch-ready: false;
+
+    // Page properties — Control Center tiles
+    in property <[string]> cc-active-ids: [];
+    in property <[string]> cc-active-labels: [];
+    in property <[string]> cc-inactive-ids: [];
+    in property <[string]> cc-inactive-labels: [];
+
+    // Page properties — Shortcuts
+    in property <[string]> sc-ids: [];
+    in property <[string]> sc-labels: [];
+    in property <[string]> sc-combos: [];
+    in property <[bool]> sc-hardware: [];
+    in-out property <int> sc-edit-idx: -1;
+
+    // Page properties — Link & Containers
+    in property <bool> lan-active: false;
+    in property <bool> clip-active: false;
+    in property <bool> zui-active: false;
+    in property <bool> lan-enabled: false;
+    in property <bool> clip-enabled: false;
+    in property <bool> zui-busy: false;
+    in property <bool> link-peer-online: false;
+    in-out property <int> link-side-idx: 1;
+    in property <[string]> link-output-labels: ["全部外侧"];
+    in-out property <int> link-output-idx: 0;
+    in property <bool> link-layout-busy: false;
+    in property <string> link-layout-summary: "电脑右边缘 ⇄ 平板左边缘";
+    in property <string> link-laptop-screen-tag: "全部外侧";
+
+    // Page properties — Autostart
+    in property <[string]> as-desktop-names: [];
+    in property <[bool]> as-desktop-enabled: [];
+    in property <[string]> as-service-names: [];
+    in property <[bool]> as-service-enabled: [];
 
     // Dropdown Picker overlay state
     in-out property <string> picker-kind: "";
@@ -332,6 +393,18 @@ export component MainWindow inherits Window {
     callback toggle-ext-enabled(bool);
     callback change-ext-mode(int);
     callback change-ext-pos(int);
+    callback change-gaps(int);
+    callback change-corner-radius(int);
+    callback toggle-focus-ring(bool);
+    callback change-border-width(int);
+    callback change-border-color(int);
+    callback change-animation-pct(int);
+    callback change-font-pct(int);
+    callback toggle-show-power-w(bool);
+    callback toggle-show-netspeed(bool);
+    callback toggle-show-seconds(bool);
+    callback toggle-show-battery-pct(bool);
+    callback toggle-tray-collapse(bool);
 
     callback change-out-vol(int);
     callback toggle-out-mute(bool);
@@ -350,6 +423,7 @@ export component MainWindow inherits Window {
     callback toggle-app-notif(string, bool);
 
     callback toggle-bypass(bool);
+    callback change-charge-limit(int);
     callback change-profile(int);
     callback toggle-keep-awake(bool);
     callback toggle-keep-awake-persist(bool);
@@ -358,6 +432,8 @@ export component MainWindow inherits Window {
 
     callback toggle-pen-corners(bool);
     callback toggle-pen-orb(bool);
+    callback change-corner-left(int);
+    callback change-corner-right(int);
     callback toggle-tp-tap(bool);
     callback toggle-tp-natural(bool);
     callback change-tp-speed(int);
@@ -381,6 +457,24 @@ export component MainWindow inherits Window {
     callback open-storage-analyzer();
     callback confirm-reboot-android();
 
+    callback cc-move-up(int);
+    callback cc-move-down(int);
+    callback cc-remove(int);
+    callback cc-add(int);
+    callback cc-reset();
+    callback sc-edit(int);
+    callback sc-reset(int);
+    callback submit-shortcut(int, string);
+    callback link-start(string);
+    callback link-stop(string);
+    callback toggle-lan-enabled(bool);
+    callback toggle-clip-enabled(bool);
+    callback change-link-side(int);
+    callback change-link-output(int);
+    callback refresh-link-layout();
+    callback toggle-desktop-autostart(int, bool);
+    callback toggle-service-autostart(int, bool);
+
     pure function page-title(id: string) -> string {
         if (id == "wifi") { return "无线局域网"; }
         if (id == "bt") { return "蓝牙"; }
@@ -389,6 +483,10 @@ export component MainWindow inherits Window {
         if (id == "notif") { return "通知与专注"; }
         if (id == "power") { return "电池与电源"; }
         if (id == "pen") { return "手写笔与键鼠"; }
+        if (id == "cc") { return "控制中心磁贴"; }
+        if (id == "shortcuts") { return "快捷键"; }
+        if (id == "link") { return "互联与容器"; }
+        if (id == "autostart") { return "开机自启"; }
         return "系统与关于";
     }
 
@@ -409,6 +507,10 @@ export component MainWindow inherits Window {
         if (root.active-page == "power") { root.scroll-power = detail-flick.content-y; }
         if (root.active-page == "pen") { root.scroll-pen = detail-flick.content-y; }
         if (root.active-page == "sys") { root.scroll-sys = detail-flick.content-y; }
+        if (root.active-page == "cc") { root.scroll-cc = detail-flick.content-y; }
+        if (root.active-page == "shortcuts") { root.scroll-shortcuts = detail-flick.content-y; }
+        if (root.active-page == "link") { root.scroll-link = detail-flick.content-y; }
+        if (root.active-page == "autostart") { root.scroll-autostart = detail-flick.content-y; }
     }
 
     function restore-current-scroll() {
@@ -420,6 +522,10 @@ export component MainWindow inherits Window {
         if (root.active-page == "power") { detail-flick.content-y = root.scroll-power; }
         if (root.active-page == "pen") { detail-flick.content-y = root.scroll-pen; }
         if (root.active-page == "sys") { detail-flick.content-y = root.scroll-sys; }
+        if (root.active-page == "cc") { detail-flick.content-y = root.scroll-cc; }
+        if (root.active-page == "shortcuts") { detail-flick.content-y = root.scroll-shortcuts; }
+        if (root.active-page == "link") { detail-flick.content-y = root.scroll-link; }
+        if (root.active-page == "autostart") { detail-flick.content-y = root.scroll-autostart; }
     }
 
     function commit-picker(idx: int) {
@@ -434,6 +540,8 @@ export component MainWindow inherits Window {
         else if (k == "lock") { root.change-lock-timeout(idx); }
         else if (k == "suspend") { root.change-suspend-timeout(idx); }
         else if (k == "ime-trigger") { root.change-ime-trigger(idx); }
+        else if (k == "corner-left") { root.change-corner-left(idx); }
+        else if (k == "corner-right") { root.change-corner-right(idx); }
         else if (k == "tz") { root.change-tz(idx); }
         else if (k == "lang") { root.change-lang(idx); }
         else if (k == "def-browser") { root.change-default-browser(idx); }
@@ -685,6 +793,22 @@ export component MainWindow inherits Window {
                                 clicked => { root.switch-to-page("display"); }
                             }
                             NavItem {
+                                icon: Icons.apps;
+                                label: "控制中心磁贴";
+                                summary: "布局";
+                                active: root.active-page == "cc";
+                                single-mode: root.is-single;
+                                clicked => { root.switch-to-page("cc"); }
+                            }
+                            NavItem {
+                                icon: Icons.keyboard;
+                                label: "快捷键";
+                                summary: "自定义";
+                                active: root.active-page == "shortcuts";
+                                single-mode: root.is-single;
+                                clicked => { root.switch-to-page("shortcuts"); }
+                            }
+                            NavItem {
                                 icon: Icons.sound;
                                 label: "声音";
                                 summary: root.sum-sound;
@@ -715,6 +839,22 @@ export component MainWindow inherits Window {
                                 active: root.active-page == "pen";
                                 single-mode: root.is-single;
                                 clicked => { root.switch-to-page("pen"); }
+                            }
+                            NavItem {
+                                icon: Icons.globe;
+                                label: "互联与容器";
+                                summary: "并肩 / ZUI";
+                                active: root.active-page == "link";
+                                single-mode: root.is-single;
+                                clicked => { root.switch-to-page("link"); }
+                            }
+                            NavItem {
+                                icon: Icons.clock;
+                                label: "开机自启";
+                                summary: "管理";
+                                active: root.active-page == "autostart";
+                                single-mode: root.is-single;
+                                clicked => { root.switch-to-page("autostart"); }
                             }
                             NavItem {
                                 icon: Icons.gear;
@@ -854,7 +994,31 @@ export component MainWindow inherits Window {
                                     ext-enabled: root.ext-enabled;
                                     ext-mode-label: root.ext-mode-label;
                                     ext-pos-idx: root.ext-pos-idx;
+                                    gaps: root.gaps;
+                                    corner-radius: root.corner-radius;
+                                    focus-ring: root.focus-ring;
+                                    border-width: root.border-width;
+                                    border-color-idx: root.border-color-idx;
+                                    animation-pct: root.animation-pct;
+                                    font-pct: root.font-pct;
+                                    show-power-w: root.show-power-w;
+                                    show-netspeed: root.show-netspeed;
+                                    show-seconds: root.show-seconds;
+                                    show-battery-pct: root.show-battery-pct;
+                                    tray-collapse: root.tray-collapse;
                                     pulse-tag: root.pulse-tag;
+                                    change-gaps(v) => { root.change-gaps(v); }
+                                    change-corner-radius(v) => { root.change-corner-radius(v); }
+                                    toggle-focus-ring(v) => { root.toggle-focus-ring(v); }
+                                    change-border-width(v) => { root.change-border-width(v); }
+                                    change-border-color(i) => { root.change-border-color(i); }
+                                    change-animation-pct(v) => { root.change-animation-pct(v); }
+                                    change-font-pct(v) => { root.change-font-pct(v); }
+                                    toggle-show-power-w(v) => { root.toggle-show-power-w(v); }
+                                    toggle-show-netspeed(v) => { root.toggle-show-netspeed(v); }
+                                    toggle-show-seconds(v) => { root.toggle-show-seconds(v); }
+                                    toggle-show-battery-pct(v) => { root.toggle-show-battery-pct(v); }
+                                    toggle-tray-collapse(v) => { root.toggle-tray-collapse(v); }
                                     change-skin(i) => { root.change-skin(i); }
                                     change-accent(i) => { root.change-accent(i); }
                                     select-wallpaper-preset(i) => { root.select-wallpaper-preset(i); }
@@ -964,6 +1128,9 @@ export component MainWindow inherits Window {
                                     battery-detail: root.battery-detail;
                                     bypass-enabled: root.bypass-enabled;
                                     bypass-active: root.bypass-active;
+                                    charge-limit-idx: root.charge-limit-idx;
+                                    skin-temp: root.skin-temp;
+                                    cpu-temp: root.cpu-temp;
                                     profile-idx: root.profile-idx;
                                     profile-detail: root.profile-detail;
                                     profile-throttled: root.profile-throttled;
@@ -974,6 +1141,7 @@ export component MainWindow inherits Window {
                                     suspend-logs: root.suspend-logs;
                                     pulse-tag: root.pulse-tag;
                                     toggle-bypass(v) => { root.toggle-bypass(v); }
+                                    change-charge-limit(i) => { root.change-charge-limit(i); }
                                     change-profile(i) => { root.change-profile(i); }
                                     toggle-keep-awake(v) => { root.toggle-keep-awake(v); }
                                     toggle-keep-awake-persist(v) => { root.toggle-keep-awake-persist(v); }
@@ -997,6 +1165,8 @@ export component MainWindow inherits Window {
                                     pen-badge-text: root.pen-badge-text;
                                     pen-corners: root.pen-corners;
                                     pen-orb: root.pen-orb;
+                                    corner-left-label: root.corner-left-label;
+                                    corner-right-label: root.corner-right-label;
                                     tp-tap: root.tp-tap;
                                     tp-natural: root.tp-natural;
                                     tp-speed <=> root.tp-speed;
@@ -1009,6 +1179,18 @@ export component MainWindow inherits Window {
                                     pulse-tag: root.pulse-tag;
                                     toggle-pen-corners(v) => { root.toggle-pen-corners(v); }
                                     toggle-pen-orb(v) => { root.toggle-pen-orb(v); }
+                                    open-corner-left-picker => {
+                                        root.picker-kind = "corner-left";
+                                        root.picker-title = "左下角动作";
+                                        root.picker-items = ["无动作", "快速便签", "截屏批注", "三列控制台", "控制中心"];
+                                        root.picker-selected = root.corner-left-idx;
+                                    }
+                                    open-corner-right-picker => {
+                                        root.picker-kind = "corner-right";
+                                        root.picker-title = "右下角动作";
+                                        root.picker-items = ["无动作", "快速便签", "截屏批注", "三列控制台", "控制中心"];
+                                        root.picker-selected = root.corner-right-idx;
+                                    }
                                     toggle-tp-tap(v) => { root.toggle-tp-tap(v); }
                                     toggle-tp-natural(v) => { root.toggle-tp-natural(v); }
                                     change-tp-speed(v) => { root.change-tp-speed(v); }
@@ -1028,6 +1210,69 @@ export component MainWindow inherits Window {
                                         root.picker-selected = root.ime-trigger-idx;
                                     }
                                     show-hotkey-overlay => { root.show-hotkey-overlay(); }
+                                }
+
+                                if root.active-page == "cc" : CcPage {
+                                    active-ids: root.cc-active-ids;
+                                    active-labels: root.cc-active-labels;
+                                    inactive-ids: root.cc-inactive-ids;
+                                    inactive-labels: root.cc-inactive-labels;
+                                    pulse-tag: root.pulse-tag;
+                                    cc-move-up(i) => { root.cc-move-up(i); }
+                                    cc-move-down(i) => { root.cc-move-down(i); }
+                                    cc-remove(i) => { root.cc-remove(i); }
+                                    cc-add(i) => { root.cc-add(i); }
+                                    cc-reset => { root.cc-reset(); }
+                                }
+
+                                if root.active-page == "shortcuts" : ShortcutsPage {
+                                    sc-ids: root.sc-ids;
+                                    sc-labels: root.sc-labels;
+                                    sc-combos: root.sc-combos;
+                                    sc-hardware: root.sc-hardware;
+                                    pulse-tag: root.pulse-tag;
+                                    sc-edit(i) => {
+                                        root.sc-edit-idx = i;
+                                        root.modal-kind = "shortcut";
+                                        root.modal-title = "修改快捷键";
+                                        root.modal-subtitle = root.sc-labels[i];
+                                        root.modal-input = root.sc-combos[i] == "已禁用" ? "" : root.sc-combos[i];
+                                    }
+                                    sc-reset(i) => { root.sc-reset(i); }
+                                }
+
+                                if root.active-page == "link" : LinkPage {
+                                    lan-active: root.lan-active;
+                                    clip-active: root.clip-active;
+                                    zui-active: root.zui-active;
+                                    lan-enabled: root.lan-enabled;
+                                    clip-enabled: root.clip-enabled;
+                                    zui-busy: root.zui-busy;
+                                    pulse-tag: root.pulse-tag;
+                                    link-peer-online: root.link-peer-online;
+                                    link-side-idx: root.link-side-idx;
+                                    link-output-labels: root.link-output-labels;
+                                    link-output-idx: root.link-output-idx;
+                                    link-layout-busy: root.link-layout-busy;
+                                    link-layout-summary: root.link-layout-summary;
+                                    link-laptop-screen-tag: root.link-laptop-screen-tag;
+                                    link-start(u) => { root.link-start(u); }
+                                    link-stop(u) => { root.link-stop(u); }
+                                    toggle-lan-enabled(v) => { root.toggle-lan-enabled(v); }
+                                    toggle-clip-enabled(v) => { root.toggle-clip-enabled(v); }
+                                    change-link-side(i) => { root.change-link-side(i); }
+                                    change-link-output(i) => { root.change-link-output(i); }
+                                    refresh-link-layout() => { root.refresh-link-layout(); }
+                                }
+
+                                if root.active-page == "autostart" : AutostartPage {
+                                    desktop-names: root.as-desktop-names;
+                                    desktop-enabled: root.as-desktop-enabled;
+                                    service-names: root.as-service-names;
+                                    service-enabled: root.as-service-enabled;
+                                    pulse-tag: root.pulse-tag;
+                                    toggle-desktop(i, v) => { root.toggle-desktop-autostart(i, v); }
+                                    toggle-service(i, v) => { root.toggle-service-autostart(i, v); }
                                 }
 
                                 if root.active-page == "sys" : SysPage {
@@ -1322,10 +1567,11 @@ export component MainWindow inherits Window {
                         wrap: word-wrap;
                     }
 
-                    if root.modal-kind == "wifi-pw" || root.modal-kind == "hostname" || root.modal-kind == "custom-wall" : ModalField {
+                    if root.modal-kind == "wifi-pw" || root.modal-kind == "hostname" || root.modal-kind == "custom-wall" || root.modal-kind == "shortcut" : ModalField {
                         password: root.modal-kind == "wifi-pw";
                         placeholder: root.modal-kind == "wifi-pw" ? "输入无线网络密码"
-                            : (root.modal-kind == "custom-wall" ? "例如 ~/Pictures/wall.jpg" : "输入主机名");
+                            : (root.modal-kind == "custom-wall" ? "例如 ~/Pictures/wall.jpg"
+                            : (root.modal-kind == "shortcut" ? "例如 Mod+X（留空禁用）" : "输入主机名"));
                         text <=> root.modal-input;
                         accepted => {
                             if (root.modal-kind == "wifi-pw" && root.modal-input != "") {
@@ -1341,6 +1587,10 @@ export component MainWindow inherits Window {
                                 let wp = root.modal-input;
                                 root.modal-kind = "";
                                 root.submit-custom-wallpaper(wp);
+                            } else if (root.modal-kind == "shortcut") {
+                                let c = root.modal-input;
+                                root.modal-kind = "";
+                                root.submit-shortcut(root.sc-edit-idx, c);
                             }
                         }
                     }
@@ -1419,6 +1669,10 @@ export component MainWindow inherits Window {
                                     let wp = root.modal-input;
                                     root.modal-kind = "";
                                     root.submit-custom-wallpaper(wp);
+                                } else if (root.modal-kind == "shortcut") {
+                                    let c = root.modal-input;
+                                    root.modal-kind = "";
+                                    root.submit-shortcut(root.sc-edit-idx, c);
                                 } else if (root.modal-kind == "passwd") {
                                     let cur = root.modal-input;
                                     let np1 = root.modal-input2;

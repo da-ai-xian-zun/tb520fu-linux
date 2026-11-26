@@ -1,19 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: TB520FU Port <tb520fu@local>
-Date: Sun, 22 Nov 2026 07:15:49 -0500
-Subject: [PATCH 02/11] drm/msm: display, panel NT36532, DP DSC quadpipe,
- seamless VFP and KTZ8866 HBM
+From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:00:00 +0000
+Subject: [PATCH] drm/msm: display, panel NT36532, DP DSC quadpipe, seamless
+ VFP and KTZ8866 HBM
 
-Dual-DSI NT36532 2944x1840 (30/60/120/144 Hz) panel support with optional
-VDD/VCI rails, seamless VFP refresh-rate switching, DP DSC SST quadpipe
-4HS merge, DSI PHY iface clock S3 fix, and KTZ8866 high-brightness mode.
+Add NT36532 2944x1840 (30/60/120/144 Hz) panel support with optional
+VDD/VCI supplies, dual-DSI seamless VFP refresh switching, DP DSC
+quadpipe support, DSI PHY S3 fixes and KTZ8866 backlight HBM.
 ---
  drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c      |  194 +-
  drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.h      |    7 +-
  drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c   |  211 +-
  drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.h   |   10 +
  .../gpu/drm/msm/disp/dpu1/dpu_encoder_phys.h  |    8 +-
- .../drm/msm/disp/dpu1/dpu_encoder_phys_vid.c  |   52 +-
+ .../drm/msm/disp/dpu1/dpu_encoder_phys_vid.c  |   50 +-
  .../gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h    |    2 +-
  drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc.h    |    2 +
  .../gpu/drm/msm/disp/dpu1/dpu_hw_dsc_1_2.c    |   53 +
@@ -22,7 +22,6 @@ VDD/VCI rails, seamless VFP refresh-rate switching, DP DSC SST quadpipe
  drivers/gpu/drm/msm/disp/dpu1/dpu_hw_mdss.h   |    2 +-
  drivers/gpu/drm/msm/disp/dpu1/dpu_plane.c     |   22 +
  drivers/gpu/drm/msm/dp/dp_ctrl.c              |   80 +-
- drivers/gpu/drm/msm/dp/dp_debug.c             |    1 +
  drivers/gpu/drm/msm/dp/dp_display.c           |  125 +-
  drivers/gpu/drm/msm/dp/dp_panel.c             |  357 +++
  drivers/gpu/drm/msm/dp/dp_panel.h             |   39 +
@@ -40,7 +39,7 @@ VDD/VCI rails, seamless VFP refresh-rate switching, DP DSC SST quadpipe
  drivers/gpu/drm/panel/panel-novatek-nt36523.c | 2829 ++++++++++++-----
  drivers/video/backlight/ktz8866.c             |  504 ++-
  include/drm/drm_mipi_dsi.h                    |    2 +
- 32 files changed, 4178 insertions(+), 968 deletions(-)
+ 31 files changed, 4176 insertions(+), 967 deletions(-)
 
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
 index 42d0a529b..1f49999f2 100644
@@ -360,7 +359,7 @@ index 6eaba5696..f306c64bc 100644
  	enum dpu_crtc_crc_source crc_source;
  	int crc_frame_skip_count;
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
-index 1f20695f8..1a221ad22 100644
+index 0a6be69a3..b09c829fd 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
 +++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
 @@ -10,6 +10,7 @@
@@ -589,7 +588,7 @@ index 1f20695f8..1a221ad22 100644
  static void _dpu_encoder_update_vsync_source(struct dpu_encoder_virt *dpu_enc,
  			struct msm_display_info *disp_info)
  {
-@@ -1962,6 +2083,10 @@ int dpu_encoder_vsync_time(struct drm_encoder *drm_enc, ktime_t *wakeup_time)
+@@ -1960,6 +2081,10 @@ int dpu_encoder_vsync_time(struct drm_encoder *drm_enc, ktime_t *wakeup_time)
  	return 0;
  }
  
@@ -600,7 +599,7 @@ index 1f20695f8..1a221ad22 100644
  static u32
  dpu_encoder_dsc_initial_line_calc(struct drm_dsc_config *dsc,
  				  u32 enc_ip_width)
-@@ -2052,7 +2177,26 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
+@@ -2050,7 +2175,26 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
  	intf_ip_w = this_frame_slices * dsc->slice_width;
  
  	enc_ip_w = intf_ip_w / num_dsc;
@@ -627,7 +626,7 @@ index 1f20695f8..1a221ad22 100644
  
  	for (i = 0; i < num_dsc; i++)
  		dpu_encoder_dsc_pipe_cfg(ctl, hw_dsc[i], hw_pp[i],
-@@ -2179,8 +2323,8 @@ static void dpu_encoder_helper_reset_mixers(struct dpu_encoder_phys *phys_enc)
+@@ -2177,8 +2321,8 @@ static void dpu_encoder_helper_reset_mixers(struct dpu_encoder_phys *phys_enc)
  {
  	int i, num_lm;
  	struct dpu_global_state *global_state;
@@ -638,7 +637,7 @@ index 1f20695f8..1a221ad22 100644
  	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
  
  	/* reset all mixers for this encoder */
-@@ -2339,8 +2483,11 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
+@@ -2337,8 +2481,11 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
  	if (ctl->ops.reset_intf_cfg)
  		ctl->ops.reset_intf_cfg(ctl, &intf_cfg);
  
@@ -712,7 +711,7 @@ index 61b22d949..532f0d093 100644
  u32 dpu_encoder_get_drm_fmt(struct dpu_encoder_phys *phys_enc);
  
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
-index ba810f26e..6065c59e0 100644
+index 2ac517db5..6065c59e0 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
 +++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
 @@ -122,6 +122,26 @@ static void drm_mode_to_intf_timing_params(
@@ -742,18 +741,16 @@ index ba810f26e..6065c59e0 100644
  	/*
  	 * for DSI, if compression is enabled, then divide the horizonal active
  	 * timing parameters by compression ratio. bits of 3 components(R/G/B)
-@@ -134,8 +154,9 @@ static void drm_mode_to_intf_timing_params(
+@@ -134,7 +154,8 @@ static void drm_mode_to_intf_timing_params(
  		 * TODO: replace drm_dsc_get_bpp_int with logic to handle
  		 * fractional part if there is fraction
  		 */
--		timing->width = timing->width * drm_dsc_get_bpp_int(dsc) /
--				(dsc->bits_per_component * 3);
+-		timing->width = DIV_ROUND_UP(timing->width * drm_dsc_get_bpp_int(dsc),
 +		timing->width = DIV_ROUND_UP(timing->width *
 +					     drm_dsc_get_bpp_int(dsc),
-+					     dsc->bits_per_component * 3);
+ 					     dsc->bits_per_component * 3);
  		timing->xres = timing->width;
  		timing->dce_bytes_per_line = msm_dsc_get_bytes_per_line(dsc);
- 	}
 @@ -502,6 +523,27 @@ static void dpu_encoder_phys_vid_enable(struct dpu_encoder_phys *phys_enc)
  		phys_enc->enable_state = DPU_ENC_ENABLING;
  }
@@ -1036,7 +1033,7 @@ index 7b92082d3..4eae44c12 100644
  		dpu_plane_sspp_atomic_update(plane, new_state);
  	}
 diff --git a/drivers/gpu/drm/msm/dp/dp_ctrl.c b/drivers/gpu/drm/msm/dp/dp_ctrl.c
-index 59070f399..c954d9ffa 100644
+index fd4f75384..317ef32b9 100644
 --- a/drivers/gpu/drm/msm/dp/dp_ctrl.c
 +++ b/drivers/gpu/drm/msm/dp/dp_ctrl.c
 @@ -139,6 +139,7 @@ struct msm_dp_ctrl_private {
@@ -1078,7 +1075,7 @@ index 59070f399..c954d9ffa 100644
  	ret = msm_dp_ctrl_link_train(ctrl, panel, training_step);
  
  	return ret;
-@@ -2530,6 +2548,45 @@ static void msm_dp_ctrl_config_msa(struct msm_dp_ctrl_private *ctrl,
+@@ -2533,6 +2551,45 @@ static void msm_dp_ctrl_config_msa(struct msm_dp_ctrl_private *ctrl,
  	msm_dp_write_link(ctrl, REG_DP_SOFTWARE_NVID, nvid);
  }
  
@@ -1124,7 +1121,7 @@ index 59070f399..c954d9ffa 100644
  int msm_dp_ctrl_prepare_stream_on(struct msm_dp_ctrl *msm_dp_ctrl,
  				  struct msm_dp_panel *panel,
  				  bool force_link_train)
-@@ -2609,7 +2666,10 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
+@@ -2612,7 +2669,10 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
  		pixel_rate_orig,
  		panel->msm_dp_mode.out_fmt_is_yuv_420);
  
@@ -1136,7 +1133,7 @@ index 59070f399..c954d9ffa 100644
  
  	msm_dp_ctrl_setup_tr_unit(ctrl, panel);
  
-@@ -2623,6 +2683,13 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
+@@ -2626,6 +2686,13 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
  	drm_dbg_dp(ctrl->drm_dev,
  		"mainlink %s\n", mainlink_ready ? "READY" : "NOT READY");
  
@@ -1150,7 +1147,7 @@ index 59070f399..c954d9ffa 100644
  	return ret;
  }
  
-@@ -2650,6 +2717,17 @@ void msm_dp_ctrl_off_link(struct msm_dp_ctrl *msm_dp_ctrl,
+@@ -2653,6 +2720,17 @@ void msm_dp_ctrl_off_link(struct msm_dp_ctrl *msm_dp_ctrl,
  
  	msm_dp_panel_disable_vsc_sdp(panel);
  
@@ -1168,18 +1165,6 @@ index 59070f399..c954d9ffa 100644
  	msm_dp_ctrl_mainlink_disable(ctrl);
  
  	msm_dp_ctrl_reset(&ctrl->msm_dp_ctrl, panel);
-diff --git a/drivers/gpu/drm/msm/dp/dp_debug.c b/drivers/gpu/drm/msm/dp/dp_debug.c
-index cf3838fcd..00fb1a7ba 100644
---- a/drivers/gpu/drm/msm/dp/dp_debug.c
-+++ b/drivers/gpu/drm/msm/dp/dp_debug.c
-@@ -216,6 +216,7 @@ int msm_dp_debug_init(struct device *dev, struct msm_dp_panel *panel,
- 
- 	debug->link = link;
- 	debug->panel = panel;
-+	debug->connector = connector;
- 
- 	debugfs_create_file("dp_debug", 0444, root,
- 			debug, &msm_dp_debug_fops);
 diff --git a/drivers/gpu/drm/msm/dp/dp_display.c b/drivers/gpu/drm/msm/dp/dp_display.c
 index 4dcbd9b99..af7c5111d 100644
 --- a/drivers/gpu/drm/msm/dp/dp_display.c
@@ -1904,7 +1889,7 @@ index 93c028a12..406ac658c 100644
  					    const struct drm_display_mode *mode);
  unsigned long msm_dsi_host_get_mode_flags(struct mipi_dsi_host *host);
 diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
-index b292dfd26..f4c2fbc08 100644
+index d92659d80..308922a9b 100644
 --- a/drivers/gpu/drm/msm/dsi/dsi_host.c
 +++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
 @@ -85,6 +85,26 @@ static int dsi_get_version(const void __iomem *base, u32 *major, u32 *minor)
@@ -2009,7 +1994,7 @@ index b292dfd26..f4c2fbc08 100644
  }
  
  static void dsi_update_dsc_timing(struct msm_dsi_host *msm_host, bool is_cmd_mode)
-@@ -1573,7 +1625,7 @@ static void dsi_err_worker(struct work_struct *work)
+@@ -1575,7 +1627,7 @@ static void dsi_err_worker(struct work_struct *work)
  	u32 status = msm_host->err_work_state;
  
  	pr_err_ratelimited("%s: status=%x\n", __func__, status);
@@ -2018,7 +2003,7 @@ index b292dfd26..f4c2fbc08 100644
  		dsi_sw_reset(msm_host);
  
  	/* It is safe to clear here because error irq is disabled. */
-@@ -1877,6 +1929,11 @@ static int dsi_host_parse_lane_data(struct msm_dsi_host *msm_host,
+@@ -1879,6 +1931,11 @@ static int dsi_host_parse_lane_data(struct msm_dsi_host *msm_host,
  
  static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc_config *dsc)
  {
@@ -2030,7 +2015,7 @@ index b292dfd26..f4c2fbc08 100644
  	int ret;
  
  	if (dsc->bits_per_pixel & 0xf) {
-@@ -1908,13 +1965,16 @@ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc
+@@ -1910,13 +1967,16 @@ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc
  	drm_dsc_set_const_params(dsc);
  	drm_dsc_set_rc_buf_thresh(dsc);
  
@@ -2049,7 +2034,7 @@ index b292dfd26..f4c2fbc08 100644
  	dsc->initial_scale_value = drm_dsc_initial_scale_value(dsc);
  	dsc->line_buf_depth = dsc->bits_per_component + 1;
  
-@@ -2002,6 +2062,8 @@ static int dsi_host_get_id(struct msm_dsi_host *msm_host)
+@@ -2004,6 +2064,8 @@ static int dsi_host_get_id(struct msm_dsi_host *msm_host)
  	return -EINVAL;
  }
  
@@ -2058,7 +2043,7 @@ index b292dfd26..f4c2fbc08 100644
  int msm_dsi_host_init(struct msm_dsi *msm_dsi)
  {
  	struct msm_dsi_host *msm_host = NULL;
-@@ -2090,6 +2152,7 @@ int msm_dsi_host_init(struct msm_dsi *msm_dsi)
+@@ -2092,6 +2154,7 @@ int msm_dsi_host_init(struct msm_dsi *msm_dsi)
  		return -ENOMEM;
  
  	INIT_WORK(&msm_host->err_work, dsi_err_worker);
@@ -2066,7 +2051,7 @@ index b292dfd26..f4c2fbc08 100644
  
  	msm_dsi->id = msm_host->id;
  
-@@ -2250,6 +2313,14 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
+@@ -2252,6 +2315,14 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
  
  	buf = msm_host->rx_buf;
  	end = 0;
@@ -2081,7 +2066,7 @@ index b292dfd26..f4c2fbc08 100644
  	while (!end) {
  		u8 tx[2] = {pkt_size & 0xff, pkt_size >> 8};
  		struct mipi_dsi_msg max_pkt_size_msg = {
-@@ -2295,6 +2366,20 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
+@@ -2297,6 +2368,20 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
  		 * since rx fifo is 16 bytes, dcs header is kept at first loop,
  		 * after that dcs header lost during shift into registers
  		 */
@@ -2102,7 +2087,7 @@ index b292dfd26..f4c2fbc08 100644
  		dlen = dsi_cmd_dma_rx(msm_host, buf, rx_byte, pkt_size);
  
  		if (dlen <= 0)
-@@ -2336,6 +2421,8 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
+@@ -2338,6 +2423,8 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
  		buf = msm_host->rx_buf;
  
  	cmd = buf[0];
@@ -2111,7 +2096,7 @@ index b292dfd26..f4c2fbc08 100644
  	switch (cmd) {
  	case MIPI_DSI_RX_ACKNOWLEDGE_AND_ERROR_REPORT:
  		pr_err("%s: rx ACK_ERR_PACLAGE\n", __func__);
-@@ -2434,6 +2521,45 @@ void msm_dsi_host_disable_irq(struct mipi_dsi_host *host)
+@@ -2436,6 +2523,45 @@ void msm_dsi_host_disable_irq(struct mipi_dsi_host *host)
  	disable_irq(msm_host->irq);
  }
  
@@ -2157,7 +2142,7 @@ index b292dfd26..f4c2fbc08 100644
  int msm_dsi_host_enable(struct mipi_dsi_host *host)
  {
  	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
-@@ -2441,6 +2567,8 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
+@@ -2443,6 +2569,8 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
  	dsi_op_mode_config(msm_host,
  		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), true);
  
@@ -2166,7 +2151,7 @@ index b292dfd26..f4c2fbc08 100644
  	/* TODO: clock should be turned off for command mode,
  	 * and only turned on before MDP START.
  	 * This part of code should be enabled once mdp driver support it.
-@@ -2451,6 +2579,7 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
+@@ -2453,6 +2581,7 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
  	 * }
  	 */
  	msm_host->enabled = true;
@@ -2174,7 +2159,7 @@ index b292dfd26..f4c2fbc08 100644
  	return 0;
  }
  
-@@ -2459,6 +2588,7 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
+@@ -2461,6 +2590,7 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
  	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
  
  	msm_host->enabled = false;
@@ -2182,7 +2167,7 @@ index b292dfd26..f4c2fbc08 100644
  	dsi_op_mode_config(msm_host,
  		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), false);
  
-@@ -2599,6 +2729,70 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
+@@ -2601,6 +2731,70 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
  	return 0;
  }
  

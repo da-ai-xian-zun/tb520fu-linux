@@ -242,6 +242,16 @@
 
 			cpu {
 				sound-dai = <&q6apmbedai SECONDARY_TDM_RX_0>;
+
+				/*
+				 * 8 x 32-bit slots per frame as on the stock
+				 * firmware; the stereo stream goes out in slots
+				 * 0 and 1 and each PA's ACF profile picks its
+				 * channel.
+				 */
+				dai-tdm-slot-num = <8>;
+				dai-tdm-slot-width = <32>;
+				dai-tdm-slot-rx-mask = <1 1 0 0 0 0 0 0>;
 			};
 
 			codec {
@@ -312,6 +322,9 @@
 		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
 		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
 		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
+		/* stock DT: qcom,msm-mbhc-hphl-swh = <0>, qcom,msm-mbhc-gnd-swh = <0> */
+		qcom,hphl-jack-type-normally-closed;
+		qcom,ground-jack-type-normally-closed;
 		qcom,rx-device = <&wcd_rx>;
 		qcom,tx-device = <&wcd_tx>;
 
@@ -2859,18 +2872,19 @@
 };
 
 &q6apmbedai {
-	clocks = <&q6prmcc LPASS_CLK_ID_SEC_TDM_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
-		 <&q6prmcc LPASS_CLK_ID_SEC_TDM_EBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
-		 <&q6prmcc LPASS_CLK_ID_SEC_MI2S_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
-		 <&q6prmcc LPASS_CLK_ID_SEC_MI2S_EBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
-		 <&q6prmcc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
-		 <&q6prmcc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
-	clock-names = "sec-tdm-ibit",
-		      "sec-tdm-ebit",
-		      "sec-mi2s-ibit",
-		      "sec-mi2s-ebit",
-		      "lpass-macro",
-		      "lpass-dcodec";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	/*
+	 * Speaker TDM bus; the SoC drives the bit clock for the six PAs. On
+	 * AudioReach the TDM and MI2S modes of an LPAIF share one bit clock,
+	 * which PRM exposes as the MI2S one.
+	 */
+	dai@28 {
+		reg = <SECONDARY_TDM_RX_0>;
+		clocks = <&q6prmcc LPASS_CLK_ID_SEC_MI2S_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+		clock-names = "bclk";
+	};
 };
 
 &uart15 {

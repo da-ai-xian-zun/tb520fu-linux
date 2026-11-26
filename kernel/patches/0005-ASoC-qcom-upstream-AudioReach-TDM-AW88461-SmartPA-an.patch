@@ -1,0 +1,1449 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:00:00 +0000
+Subject: [PATCH] ASoC: qcom: upstream AudioReach TDM, AW88461 SmartPA and S3
+ suspend/resume
+
+Keep the upstream v7.3.6 Q6APM/APR/WCD audio stack intact and add minimal
+topical patches: AudioReach TDM sink/source module support, mainline-style
+AW88461 SmartPA driver (reusing aw88395_lib, ACF parsed once at I2C probe,
+hardware attenuation ceiling min_atten_reg=128), and clean S3 system
+suspend/resume across sc8280xp, q6apm-dai and q6apm-lpass-dais.
+---
+ drivers/soc/qcom/Kconfig                |  10 +-
+ drivers/soc/qcom/smp2p.c                |  10 +-
+ sound/soc/codecs/Kconfig                |  11 +
+ sound/soc/codecs/Makefile               |   2 +
+ sound/soc/codecs/aw88461.c              | 904 ++++++++++++++++++++++++
+ sound/soc/qcom/qdsp6/audioreach.c       |  79 +++
+ sound/soc/qcom/qdsp6/audioreach.h       |  34 +
+ sound/soc/qcom/qdsp6/q6apm-dai.c        |  50 +-
+ sound/soc/qcom/qdsp6/q6apm-lpass-dais.c |  67 ++
+ sound/soc/qcom/qdsp6/topology.c         |   3 +
+ sound/soc/qcom/sc8280xp.c               |  22 +
+ 11 files changed, 1184 insertions(+), 8 deletions(-)
+ create mode 100644 sound/soc/codecs/aw88461.c
+
+diff --git a/drivers/soc/qcom/Kconfig b/drivers/soc/qcom/Kconfig
+index 2b524154d..fe1358657 100644
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -303,8 +303,16 @@ config QCOM_KRYO_L2_ACCESSORS
+ 	depends on ARM64
+ 
+ config QCOM_MDT_LOADER
+-	tristate
++	tristate "Qualcomm MDT firmware loader"
++	depends on ARCH_QCOM || COMPILE_TEST
+ 	select QCOM_SCM
++	help
++	  Say y here to enable support for loading firmware in the Qualcomm
++	  MDT format: an ELF-like metadata file describing segments that are
++	  either carried in the same file or split out into .bNN files beside
++	  it. Drivers that load firmware into a Qualcomm remote processor or
++	  secure environment select this; it is also user-selectable so that
++	  it can be built for a consumer that only needs the parsing.
+ 
+ config QCOM_PDR_HELPERS
+ 	tristate
+diff --git a/drivers/soc/qcom/smp2p.c b/drivers/soc/qcom/smp2p.c
+index af0ceeaf6..d7360b276 100644
+--- a/drivers/soc/qcom/smp2p.c
++++ b/drivers/soc/qcom/smp2p.c
+@@ -194,10 +194,12 @@ static bool qcom_smp2p_check_ssr(struct qcom_smp2p *smp2p)
+ 
+ 	restart_done = in->flags & BIT(SMP2P_FLAGS_RESTART_DONE_BIT);
+ 	restart = restart_done != smp2p->ssr_ack;
+-	list_for_each_entry(entry, &smp2p->inbound, node) {
+-		if (!entry->value)
+-			continue;
+-		entry->last_value = 0;
++	if (restart) {
++		list_for_each_entry(entry, &smp2p->inbound, node) {
++			if (!entry->value)
++				continue;
++			entry->last_value = 0;
++		}
+ 	}
+ 
+ 	return restart;
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+index 8e251e1d8..39d77375d 100644
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -664,6 +664,17 @@ config SND_SOC_AW8738
+ 	  SND_SOC_SIMPLE_AMPLIFIER, but additionally allows setting the
+ 	  operation mode using the Awinic-specific one-wire pulse control.
+ 
++config SND_SOC_AW88461
++	tristate "ASoC support for Awinic AW88461 Smart PA"
++	depends on I2C
++	select REGMAP_I2C
++	select SND_SOC_AW88395_LIB
++	help
++	  Enable support for the Awinic AW88461 (PID 0x2308) Smart PA
++	  audio amplifier using mainline aw88395_lib ACF parsing.
++	  This is used by Lenovo Y700 TB321FU speaker PAs described by
++	  awinic,aw882xx_smartpa nodes in the stock Android device tree.
++
+ config SND_SOC_AW88395_LIB
+ 	select CRC8
+ 	tristate
+diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
+index 3d122ace7..134b7fb98 100644
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -47,6 +47,7 @@ snd-soc-ak5558-y := ak5558.o
+ snd-soc-arizona-y := arizona.o arizona-jack.o
+ snd-soc-audio-iio-aux-y := audio-iio-aux.o
+ snd-soc-aw8738-y := aw8738.o
++snd-soc-aw88461-y := aw88461.o
+ snd-soc-aw87390-y := aw87390.o
+ snd-soc-aw88081-y := aw88081.o
+ snd-soc-aw88395-lib-y := aw88395/aw88395_lib.o \
+@@ -492,6 +493,7 @@ obj-$(CONFIG_SND_SOC_ALC5632)	+= snd-soc-alc5632.o
+ obj-$(CONFIG_SND_SOC_ARIZONA)	+= snd-soc-arizona.o
+ obj-$(CONFIG_SND_SOC_AUDIO_IIO_AUX)	+= snd-soc-audio-iio-aux.o
+ obj-$(CONFIG_SND_SOC_AW8738)	+= snd-soc-aw8738.o
++obj-$(CONFIG_SND_SOC_AW88461)	+= snd-soc-aw88461.o
+ obj-$(CONFIG_SND_SOC_AW87390)	+= snd-soc-aw87390.o
+ obj-$(CONFIG_SND_SOC_AW88081)	+= snd-soc-aw88081.o
+ obj-$(CONFIG_SND_SOC_AW88395_LIB) += snd-soc-aw88395-lib.o
+diff --git a/sound/soc/codecs/aw88461.c b/sound/soc/codecs/aw88461.c
+new file mode 100644
+index 000000000..d103485df
+--- /dev/null
++++ b/sound/soc/codecs/aw88461.c
+@@ -0,0 +1,904 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ASoC driver for Awinic AW88461 (PID 0x2308) Smart PA
++ *
++ * Uses mainline aw88395_lib for ACF firmware parsing, standard regmap_i2c,
++ * hardware attenuation ceiling protection, and native ASoC S3 suspend/resume.
++ */
++
++#include <linux/bitops.h>
++#include <linux/cleanup.h>
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/workqueue.h>
++#include <sound/core.h>
++#include <sound/pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++#include <sound/tlv.h>
++
++#include "aw88395/aw88395_data_type.h"
++#include "aw88395/aw88395_device.h"
++
++#define AW88461_ACF_FILE		"aw882xx_acf.bin"
++#define AW88461_CHIP_ID			0x2308
++#define AW88461_SOFT_RESET_VAL		0x55aa
++
++#define AW88461_ID_REG			0x00
++#define AW88461_SYSST_REG		0x01
++#define AW88461_SYSINT_REG		0x02
++#define AW88461_SYSINTM_REG		0x03
++#define AW88461_SYSCTRL_REG		0x04
++#define AW88461_SYSCTRL2_REG		0x05
++#define AW88461_DBGCTRL_REG		0x1f
++#define AW88461_NGCTRL3_REG		0x5e
++#define AW88461_REG_MAX			0xff
++
++/* SYSST (0x01) bits */
++#define AW88461_SYSST_UVLS		BIT(14)
++#define AW88461_SYSST_BSTOCS		BIT(11)
++#define AW88461_SYSST_BSTS		BIT(9)
++#define AW88461_SYSST_SWS		BIT(8)
++#define AW88461_SYSST_NOCLKS		BIT(5)
++#define AW88461_SYSST_CLKS		BIT(4)
++#define AW88461_SYSST_OCDS		BIT(3)
++#define AW88461_SYSST_OTHS		BIT(1)
++#define AW88461_SYSST_PLLS		BIT(0)
++
++#define AW88461_SYSST_CHECK_MASK	(AW88461_SYSST_UVLS | AW88461_SYSST_BSTOCS | \
++					 AW88461_SYSST_BSTS | AW88461_SYSST_SWS | \
++					 AW88461_SYSST_NOCLKS | AW88461_SYSST_CLKS | \
++					 AW88461_SYSST_OCDS | AW88461_SYSST_OTHS | \
++					 AW88461_SYSST_PLLS)
++#define AW88461_SYSST_NO_SWS_CHECK	(AW88461_SYSST_BSTS | AW88461_SYSST_CLKS | \
++					 AW88461_SYSST_PLLS)
++#define AW88461_SYSST_SWS_CHECK		(AW88461_SYSST_BSTS | AW88461_SYSST_SWS | \
++					 AW88461_SYSST_CLKS | AW88461_SYSST_PLLS)
++#define AW88461_SYSST_IIS_CHECK		(AW88461_SYSST_CLKS | AW88461_SYSST_PLLS)
++
++/* SYSINTM (0x03) */
++#define AW88461_SYSINTM_MASK_ALL	0xffff
++
++/* SYSCTRL (0x04) bits */
++#define AW88461_SYSCTRL_ULS_HMUTE	BIT(15)
++#define AW88461_SYSCTRL_I2STXEN		BIT(13)
++#define AW88461_SYSCTRL_HMUTE		BIT(8)
++#define AW88461_SYSCTRL_AMPPD		BIT(1)
++#define AW88461_SYSCTRL_PWDN		BIT(0)
++
++/* SYSCTRL2 (0x05): [9:0] volume attenuation, -0.0940625 dB/step */
++#define AW88461_VOL_MASK		GENMASK(9, 0)
++#define AW88461_MUTE_VOL		1023
++#define AW88461_DEFAULT_ATTEN		200	/* ~-18.8 dB safe power-on default */
++
++/* DBGCTRL (0x1f) */
++#define AW88461_DBGCTRL_CCO_MUX		BIT(13)	/* 0 = divided, 1 = bypass */
++
++/* NGCTRL3 (0x5e) */
++#define AW88461_NGCTRL3_NOISE_GATE_EN	BIT(0)
++
++#define AW88461_READ_CHIPID_RETRIES	5
++#define AW88461_SYSST_CHECK_MAX		10
++#define AW88461_START_RETRIES		3
++#define AW88461_START_DELAY_MS		50
++
++#define AW88461_RATES	(SNDRV_PCM_RATE_8000_48000 | SNDRV_PCM_RATE_96000)
++#define AW88461_FORMATS	(SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE | \
++			 SNDRV_PCM_FMTBIT_S32_LE)
++
++/*
++ * Hardware speaker-protection attenuation floor (register units, -0.094 dB/step).
++ * 128 enforces a ~-12.0 dB ceiling even if userspace requests maximum volume.
++ */
++static unsigned int min_atten_reg = 128;
++module_param(min_atten_reg, uint, 0644);
++MODULE_PARM_DESC(min_atten_reg,
++		 "Minimum hardware attenuation register value (0..1023, default 128 ~ -12 dB)");
++
++enum aw88461_pw_status {
++	AW88461_PW_OFF = 0,
++	AW88461_PW_ON,
++};
++
++struct aw88461 {
++	struct aw_device *aw_pa;
++	struct aw_container *aw_cfg;
++	struct regmap *regmap;
++	struct mutex lock;
++	struct delayed_work start_work;
++	unsigned int ctl_atten;
++	unsigned int intmask_val;
++	bool amppd_st;
++	bool txen_st;
++	bool sw_enable;
++	bool pstream;
++};
++
++static const struct regmap_config aw88461_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 16,
++	.max_register = AW88461_REG_MAX,
++	.reg_format_endian = REGMAP_ENDIAN_LITTLE,
++	.val_format_endian = REGMAP_ENDIAN_BIG,
++};
++
++static unsigned int aw88461_clamp_atten(unsigned int atten)
++{
++	unsigned int floor = min(min_atten_reg, (unsigned int)AW88461_MUTE_VOL);
++
++	if (atten < floor)
++		atten = floor;
++	if (atten > AW88461_MUTE_VOL)
++		atten = AW88461_MUTE_VOL;
++	return atten;
++}
++
++static void aw88461_dev_set_atten(struct aw88461 *aw, unsigned int atten)
++{
++	unsigned int reg_val = aw88461_clamp_atten(atten);
++
++	regmap_update_bits(aw->regmap, AW88461_SYSCTRL2_REG,
++			   AW88461_VOL_MASK, reg_val);
++}
++
++static void aw88461_dev_pwd(struct aw88461 *aw, bool pwd)
++{
++	regmap_update_bits(aw->regmap, AW88461_SYSCTRL_REG,
++			   AW88461_SYSCTRL_PWDN,
++			   pwd ? AW88461_SYSCTRL_PWDN : 0);
++}
++
++static void aw88461_dev_amppd(struct aw88461 *aw, bool amppd)
++{
++	regmap_update_bits(aw->regmap, AW88461_SYSCTRL_REG,
++			   AW88461_SYSCTRL_AMPPD,
++			   amppd ? AW88461_SYSCTRL_AMPPD : 0);
++}
++
++static void aw88461_dev_i2s_tx(struct aw88461 *aw, bool enable)
++{
++	regmap_update_bits(aw->regmap, AW88461_SYSCTRL_REG,
++			   AW88461_SYSCTRL_I2STXEN,
++			   enable ? AW88461_SYSCTRL_I2STXEN : 0);
++}
++
++static void aw88461_dev_uls_hmute(struct aw88461 *aw, bool mute)
++{
++	regmap_update_bits(aw->regmap, AW88461_SYSCTRL_REG,
++			   AW88461_SYSCTRL_ULS_HMUTE,
++			   mute ? AW88461_SYSCTRL_ULS_HMUTE : 0);
++}
++
++static void aw88461_dev_mute(struct aw88461 *aw, bool mute)
++{
++	if (mute) {
++		aw88461_dev_set_atten(aw, AW88461_MUTE_VOL);
++		regmap_update_bits(aw->regmap, AW88461_SYSCTRL_REG,
++				   AW88461_SYSCTRL_HMUTE,
++				   AW88461_SYSCTRL_HMUTE);
++		usleep_range(5000, 5100);
++	} else {
++		regmap_update_bits(aw->regmap, AW88461_SYSCTRL_REG,
++				   AW88461_SYSCTRL_HMUTE, 0);
++		aw88461_dev_set_atten(aw, aw->ctl_atten);
++	}
++}
++
++static void aw88461_clear_int_status(struct aw88461 *aw)
++{
++	unsigned int val;
++
++	/* Hardware requires two reads to clear latched interrupt status. */
++	regmap_read(aw->regmap, AW88461_SYSINT_REG, &val);
++	regmap_read(aw->regmap, AW88461_SYSINT_REG, &val);
++}
++
++static int aw88461_mode1_pll_check(struct aw88461 *aw)
++{
++	unsigned int val;
++	int i, ret;
++
++	for (i = 0; i < AW88461_SYSST_CHECK_MAX; i++) {
++		ret = regmap_read(aw->regmap, AW88461_SYSST_REG, &val);
++		if (!ret && (val & AW88461_SYSST_IIS_CHECK) == AW88461_SYSST_IIS_CHECK)
++			return 0;
++		usleep_range(2000, 2050);
++	}
++
++	return -ETIMEDOUT;
++}
++
++static int aw88461_check_syspll(struct aw88461 *aw)
++{
++	unsigned int val;
++	int ret;
++
++	ret = aw88461_mode1_pll_check(aw);
++	if (!ret)
++		return 0;
++
++	/* Fallback mode2: temporarily switch CCO_MUX to divided if currently bypass. */
++	ret = regmap_read(aw->regmap, AW88461_DBGCTRL_REG, &val);
++	if (ret || !(val & AW88461_DBGCTRL_CCO_MUX))
++		return -ETIMEDOUT;
++
++	regmap_update_bits(aw->regmap, AW88461_DBGCTRL_REG,
++			   AW88461_DBGCTRL_CCO_MUX, 0);
++	ret = aw88461_mode1_pll_check(aw);
++	regmap_update_bits(aw->regmap, AW88461_DBGCTRL_REG,
++			   AW88461_DBGCTRL_CCO_MUX, AW88461_DBGCTRL_CCO_MUX);
++	if (ret)
++		return ret;
++
++	return aw88461_mode1_pll_check(aw);
++}
++
++static int aw88461_check_sysst(struct aw88461 *aw)
++{
++	unsigned int ng_val = 0, val = 0, expected;
++	int i, ret;
++
++	regmap_read(aw->regmap, AW88461_NGCTRL3_REG, &ng_val);
++	if (ng_val & AW88461_NGCTRL3_NOISE_GATE_EN)
++		expected = AW88461_SYSST_NO_SWS_CHECK;
++	else
++		expected = AW88461_SYSST_SWS_CHECK;
++
++	for (i = 0; i < AW88461_SYSST_CHECK_MAX; i++) {
++		ret = regmap_read(aw->regmap, AW88461_SYSST_REG, &val);
++		if (!ret && ((val & AW88461_SYSST_CHECK_MASK) & expected) == expected)
++			return 0;
++		usleep_range(2000, 2050);
++	}
++
++	dev_err(aw->aw_pa->dev, "sysst check failed: reg=0x%04x expected=0x%04x\n",
++		val, expected);
++	return -ETIMEDOUT;
++}
++
++static int aw88461_dev_reg_update(struct aw88461 *aw,
++				  const unsigned char *data, unsigned int len)
++{
++	struct aw_device *aw_dev = aw->aw_pa;
++	const __le16 *reg_data;
++	unsigned int pairs, i, read_val;
++	int ret = 0;
++
++	if (!data || !len || (len & 0x3)) {
++		dev_err(aw_dev->dev, "invalid ACF reg section len=%u\n", len);
++		return -EINVAL;
++	}
++
++	reg_data = (const __le16 *)data;
++	pairs = len / 4;
++
++	for (i = 0; i < pairs; i++) {
++		u16 reg_addr = le16_to_cpu(reg_data[i * 2]);
++		u16 reg_val = le16_to_cpu(reg_data[i * 2 + 1]);
++
++		if (reg_addr == AW88461_SYSCTRL_REG) {
++			aw->amppd_st = !!(reg_val & AW88461_SYSCTRL_AMPPD);
++			aw->txen_st = !!(reg_val & AW88461_SYSCTRL_I2STXEN);
++
++			ret = regmap_read(aw->regmap, reg_addr, &read_val);
++			if (ret)
++				return ret;
++
++			/* Preserve live PWDN/AMPPD/HMUTE state during update. */
++			read_val &= AW88461_SYSCTRL_PWDN | AW88461_SYSCTRL_AMPPD |
++				    AW88461_SYSCTRL_HMUTE;
++			reg_val &= ~(AW88461_SYSCTRL_PWDN | AW88461_SYSCTRL_AMPPD |
++				     AW88461_SYSCTRL_HMUTE | AW88461_SYSCTRL_I2STXEN);
++			reg_val |= read_val | AW88461_SYSCTRL_ULS_HMUTE;
++		} else if (reg_addr == AW88461_SYSCTRL2_REG) {
++			/* Keep muted while updating registers; never apply raw 0 dB. */
++			reg_val = (reg_val & ~AW88461_VOL_MASK) | AW88461_MUTE_VOL;
++		} else if (reg_addr == AW88461_SYSINTM_REG) {
++			aw->intmask_val = reg_val;
++			reg_val = AW88461_SYSINTM_MASK_ALL;
++		}
++
++		ret = regmap_write(aw->regmap, reg_addr, reg_val);
++		if (ret) {
++			dev_err(aw_dev->dev, "reg write 0x%02x=0x%04x failed (%d)\n",
++				reg_addr, reg_val, ret);
++			return ret;
++		}
++	}
++
++	aw88461_dev_set_atten(aw, AW88461_MUTE_VOL);
++	return 0;
++}
++
++static int aw88461_dev_fw_update(struct aw88461 *aw)
++{
++	struct aw_device *aw_dev = aw->aw_pa;
++	struct aw_prof_desc *prof_desc;
++	struct aw_sec_data_desc *sec_desc;
++	int ret;
++
++	if (aw_dev->prof_index < 0 || aw_dev->prof_index >= aw_dev->prof_info.count)
++		return -EINVAL;
++
++	prof_desc = &aw_dev->prof_info.prof_desc[aw_dev->prof_index];
++	sec_desc = prof_desc->sec_desc;
++
++	ret = aw88461_dev_reg_update(aw, sec_desc[AW88395_DATA_TYPE_REG].data,
++				     sec_desc[AW88395_DATA_TYPE_REG].len);
++	if (ret)
++		return ret;
++
++	aw_dev->prof_cur = aw_dev->prof_index;
++	return 0;
++}
++
++static int aw88461_dev_start_locked(struct aw88461 *aw)
++{
++	struct aw_device *aw_dev = aw->aw_pa;
++	int ret;
++
++	if (aw_dev->status == AW88461_PW_ON)
++		return 0;
++
++	aw88461_dev_pwd(aw, false);
++	usleep_range(2000, 2100);
++
++	ret = aw88461_check_syspll(aw);
++	if (ret) {
++		dev_err(aw_dev->dev, "PLL lock failed (%d)\n", ret);
++		goto err_pwd;
++	}
++
++	aw88461_dev_amppd(aw, false);
++	usleep_range(1000, 1100);
++
++	ret = aw88461_check_sysst(aw);
++	if (ret)
++		goto err_sysst;
++
++	if (aw->txen_st)
++		aw88461_dev_i2s_tx(aw, true);
++	if (aw->amppd_st)
++		aw88461_dev_amppd(aw, true);
++
++	aw88461_dev_uls_hmute(aw, false);
++	aw88461_dev_mute(aw, false);
++	aw88461_clear_int_status(aw);
++	regmap_write(aw->regmap, AW88461_SYSINTM_REG, aw->intmask_val);
++
++	aw_dev->status = AW88461_PW_ON;
++	return 0;
++
++err_sysst:
++	aw88461_dev_i2s_tx(aw, false);
++	aw88461_clear_int_status(aw);
++	aw88461_dev_amppd(aw, true);
++err_pwd:
++	aw88461_dev_pwd(aw, true);
++	aw_dev->status = AW88461_PW_OFF;
++	return ret;
++}
++
++static void aw88461_dev_stop_locked(struct aw88461 *aw)
++{
++	struct aw_device *aw_dev = aw->aw_pa;
++
++	if (aw_dev->status == AW88461_PW_OFF)
++		return;
++
++	aw_dev->status = AW88461_PW_OFF;
++
++	aw88461_clear_int_status(aw);
++	regmap_write(aw->regmap, AW88461_SYSINTM_REG, AW88461_SYSINTM_MASK_ALL);
++	aw88461_dev_uls_hmute(aw, true);
++	aw88461_dev_mute(aw, true);
++	aw88461_dev_i2s_tx(aw, false);
++	usleep_range(1000, 1100);
++	aw88461_dev_amppd(aw, true);
++	aw88461_dev_pwd(aw, true);
++}
++
++static void aw88461_start_pa_locked(struct aw88461 *aw)
++{
++	struct aw_device *aw_dev = aw->aw_pa;
++	int i, ret = 0;
++
++	if (aw_dev->fw_status != AW88395_DEV_FW_OK ||
++	    aw_dev->status == AW88461_PW_ON)
++		return;
++
++	for (i = 0; i < AW88461_START_RETRIES; i++) {
++		if (aw_dev->prof_cur != aw_dev->prof_index) {
++			ret = aw88461_dev_fw_update(aw);
++			if (ret)
++				continue;
++		}
++		ret = aw88461_dev_start_locked(aw);
++		if (!ret)
++			return;
++	}
++
++	dev_err(aw_dev->dev, "failed to start PA after %d retries (%d)\n",
++		AW88461_START_RETRIES, ret);
++}
++
++static void aw88461_start_work_fn(struct work_struct *work)
++{
++	struct aw88461 *aw = container_of(work, struct aw88461, start_work.work);
++
++	guard(mutex)(&aw->lock);
++	if (aw->pstream && aw->sw_enable)
++		aw88461_start_pa_locked(aw);
++}
++
++/* ---------- DAI ops ---------- */
++
++static int aw88461_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
++{
++	struct aw88461 *aw = snd_soc_component_get_drvdata(dai->component);
++
++	if (stream != SNDRV_PCM_STREAM_PLAYBACK)
++		return 0;
++
++	if (mute) {
++		scoped_guard(mutex, &aw->lock)
++			aw->pstream = false;
++		cancel_delayed_work_sync(&aw->start_work);
++		guard(mutex)(&aw->lock);
++		aw88461_dev_stop_locked(aw);
++		return 0;
++	}
++
++	if (snd_power_get_state(dai->component->card->snd_card) != SNDRV_CTL_POWER_D0) {
++		/*
++		 * soc_resume_deferred() unmutes active DAIs while card power
++		 * state is SNDRV_CTL_POWER_D2, before userspace calls
++		 * snd_pcm_prepare() to re-enable the TDM bit clock. Defer PA
++		 * startup until prepare() runs in D0.
++		 */
++		return 0;
++	}
++
++	guard(mutex)(&aw->lock);
++	if (aw->aw_pa->fw_status != AW88395_DEV_FW_OK)
++		return 0;
++
++	aw->pstream = true;
++	if (aw->sw_enable)
++		queue_delayed_work(system_wq, &aw->start_work,
++				   msecs_to_jiffies(AW88461_START_DELAY_MS));
++
++	return 0;
++}
++
++/*
++ * The TDM frame layout (slot count, slot width, which slot this PA plays) is
++ * part of the register profile loaded from the ACF firmware, so there is
++ * nothing to program here. Accept the configuration the machine driver
++ * passes for the shared link, and reject only what the PA cannot receive.
++ */
++static int aw88461_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
++				unsigned int rx_mask, int slots, int slot_width)
++{
++	if (slot_width != 16 && slot_width != 24 && slot_width != 32)
++		return -EINVAL;
++
++	return 0;
++}
++
++static const struct snd_soc_dai_ops aw88461_dai_ops = {
++	.mute_stream = aw88461_mute_stream,
++	.set_tdm_slot = aw88461_set_tdm_slot,
++};
++
++static struct snd_soc_dai_driver aw88461_dai[] = {
++	{
++		.name = "aw88461-aif",
++		.id = 1,
++		.playback = {
++			.stream_name = "Speaker_Playback",
++			.channels_min = 1,
++			.channels_max = 8,
++			.rates = AW88461_RATES,
++			.formats = AW88461_FORMATS,
++		},
++		.capture = {
++			.stream_name = "Speaker_Capture",
++			.channels_min = 1,
++			.channels_max = 8,
++			.rates = AW88461_RATES,
++			.formats = AW88461_FORMATS,
++		},
++		.ops = &aw88461_dai_ops,
++	},
++};
++
++/* ---------- Mixer kcontrols ---------- */
++
++static int aw88461_profile_info(struct snd_kcontrol *kcontrol,
++				struct snd_ctl_elem_info *uinfo)
++{
++	struct snd_soc_component *codec = snd_kcontrol_chip(kcontrol);
++	struct aw88461 *aw = snd_soc_component_get_drvdata(codec);
++	struct aw_device *aw_dev = aw->aw_pa;
++	int count = aw_dev->prof_info.count;
++
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_ENUMERATED;
++	uinfo->count = 1;
++	if (count <= 0) {
++		uinfo->value.enumerated.items = 0;
++		return 0;
++	}
++
++	uinfo->value.enumerated.items = count;
++	if (uinfo->value.enumerated.item >= count)
++		uinfo->value.enumerated.item = count - 1;
++
++	strscpy(uinfo->value.enumerated.name,
++		aw_dev->prof_info.prof_name_list[aw_dev->prof_info.prof_desc[uinfo->value.enumerated.item].id],
++		sizeof(uinfo->value.enumerated.name));
++	return 0;
++}
++
++static int aw88461_profile_get(struct snd_kcontrol *kcontrol,
++			       struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *codec = snd_kcontrol_chip(kcontrol);
++	struct aw88461 *aw = snd_soc_component_get_drvdata(codec);
++
++	ucontrol->value.integer.value[0] = aw->aw_pa->prof_index;
++	return 0;
++}
++
++static int aw88461_profile_set(struct snd_kcontrol *kcontrol,
++			       struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *codec = snd_kcontrol_chip(kcontrol);
++	struct aw88461 *aw = snd_soc_component_get_drvdata(codec);
++	struct aw_device *aw_dev = aw->aw_pa;
++	int idx = ucontrol->value.integer.value[0];
++
++	if (idx < 0 || idx >= aw_dev->prof_info.count)
++		return -EINVAL;
++
++	guard(mutex)(&aw->lock);
++	if (aw_dev->prof_index == idx)
++		return 0;
++
++	aw_dev->prof_index = idx;
++	if (aw_dev->status == AW88461_PW_ON) {
++		aw88461_dev_stop_locked(aw);
++		aw88461_start_pa_locked(aw);
++	}
++	return 1;
++}
++
++static int aw88461_volume_get(struct snd_kcontrol *kcontrol,
++			      struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *codec = snd_kcontrol_chip(kcontrol);
++	struct aw88461 *aw = snd_soc_component_get_drvdata(codec);
++
++	guard(mutex)(&aw->lock);
++	ucontrol->value.integer.value[0] = AW88461_MUTE_VOL - aw->ctl_atten;
++	return 0;
++}
++
++static int aw88461_volume_set(struct snd_kcontrol *kcontrol,
++			      struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *codec = snd_kcontrol_chip(kcontrol);
++	struct aw88461 *aw = snd_soc_component_get_drvdata(codec);
++	long val = ucontrol->value.integer.value[0];
++	unsigned int atten;
++
++	if (val < 0 || val > AW88461_MUTE_VOL)
++		return -EINVAL;
++
++	atten = aw88461_clamp_atten(AW88461_MUTE_VOL - (unsigned int)val);
++
++	guard(mutex)(&aw->lock);
++	if (aw->ctl_atten == atten)
++		return 0;
++
++	aw->ctl_atten = atten;
++	if (aw->aw_pa->status == AW88461_PW_ON)
++		aw88461_dev_set_atten(aw, aw->ctl_atten);
++	return 1;
++}
++
++static int aw88461_switch_get(struct snd_kcontrol *kcontrol,
++			      struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *codec = snd_kcontrol_chip(kcontrol);
++	struct aw88461 *aw = snd_soc_component_get_drvdata(codec);
++
++	guard(mutex)(&aw->lock);
++	ucontrol->value.integer.value[0] = aw->sw_enable ? 1 : 0;
++	return 0;
++}
++
++static int aw88461_switch_set(struct snd_kcontrol *kcontrol,
++			      struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *codec = snd_kcontrol_chip(kcontrol);
++	struct aw88461 *aw = snd_soc_component_get_drvdata(codec);
++	bool enable = !!ucontrol->value.integer.value[0];
++
++	if (!enable)
++		cancel_delayed_work_sync(&aw->start_work);
++
++	guard(mutex)(&aw->lock);
++	if (aw->sw_enable == enable)
++		return 0;
++
++	aw->sw_enable = enable;
++	if (!enable) {
++		aw88461_dev_stop_locked(aw);
++	} else if (aw->pstream && aw->aw_pa->fw_status == AW88395_DEV_FW_OK) {
++		queue_delayed_work(system_wq, &aw->start_work,
++				   msecs_to_jiffies(AW88461_START_DELAY_MS));
++	}
++	return 1;
++}
++
++/* 10-bit attenuation: 0 = -96.23 dB (mute), 1023 = 0 dB (clamped by min_atten_reg) */
++static const DECLARE_TLV_DB_SCALE(aw88461_vol_tlv, -9623, 9, 1);
++
++static const struct snd_kcontrol_new aw88461_controls[] = {
++	SOC_SINGLE_EXT_TLV("Playback Volume", AW88461_SYSCTRL2_REG,
++			   0, AW88461_MUTE_VOL, 0,
++			   aw88461_volume_get, aw88461_volume_set, aw88461_vol_tlv),
++	SOC_SINGLE_BOOL_EXT("Playback Switch", 0,
++			    aw88461_switch_get, aw88461_switch_set),
++	{
++		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name = "Profile Set",
++		.info = aw88461_profile_info,
++		.get = aw88461_profile_get,
++		.put = aw88461_profile_set,
++	},
++};
++
++static const struct snd_soc_dapm_widget aw88461_dapm_widgets[] = {
++	SND_SOC_DAPM_AIF_IN("AIF_RX", "Speaker_Playback", 0, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_OUTPUT("DAC Output"),
++	SND_SOC_DAPM_AIF_OUT("AIF_TX", "Speaker_Capture", 0, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_INPUT("ADC Input"),
++};
++
++static const struct snd_soc_dapm_route aw88461_audio_map[] = {
++	{ "DAC Output", NULL, "AIF_RX" },
++	{ "AIF_TX", NULL, "ADC Input" },
++};
++
++/* ---------- Component lifecycle & S3 PM ---------- */
++
++/* Read and parse the ACF once per device; the profiles live as long as it. */
++static int aw88461_load_firmware(struct aw88461 *aw)
++{
++	const struct firmware *cont __free(firmware) = NULL;
++	struct aw_device *aw_dev = aw->aw_pa;
++	struct aw_container *aw_cfg;
++	const char *fw_name = AW88461_ACF_FILE;
++	int ret;
++
++	aw_dev->fw_status = AW88395_DEV_FW_FAILED;
++	device_property_read_string(aw_dev->dev, "firmware-name", &fw_name);
++
++	ret = request_firmware(&cont, fw_name, aw_dev->dev);
++	if (ret)
++		return dev_err_probe(aw_dev->dev, ret,
++				     "failed to load %s\n", fw_name);
++
++	aw_cfg = devm_kzalloc(aw_dev->dev,
++			      struct_size(aw_cfg, data, cont->size), GFP_KERNEL);
++	if (!aw_cfg)
++		return -ENOMEM;
++
++	aw_cfg->len = cont->size;
++	memcpy(aw_cfg->data, cont->data, cont->size);
++	aw->aw_cfg = aw_cfg;
++
++	ret = aw88395_dev_load_acf_check(aw_dev, aw_cfg);
++	if (ret) {
++		dev_err(aw_dev->dev, "ACF check failed for %s (%d)\n", fw_name, ret);
++		return ret;
++	}
++
++	ret = aw88395_dev_cfg_load(aw_dev, aw_cfg);
++	if (ret) {
++		dev_err(aw_dev->dev, "ACF parse failed (%d)\n", ret);
++		return ret;
++	}
++
++	dev_info(aw_dev->dev, "ch%u loaded %s (%d profiles)\n",
++		 aw_dev->channel, fw_name, aw_dev->prof_info.count);
++	return 0;
++}
++
++/* Bring the PA to a known, powered-down state with profile 0 loaded. */
++static int aw88461_init_chip(struct aw88461 *aw)
++{
++	struct aw_device *aw_dev = aw->aw_pa;
++	int ret;
++
++	guard(mutex)(&aw->lock);
++	ret = regmap_write(aw->regmap, AW88461_ID_REG, AW88461_SOFT_RESET_VAL);
++	if (ret) {
++		dev_err(aw_dev->dev, "soft reset failed (%d)\n", ret);
++		return ret;
++	}
++	usleep_range(2000, 2500);
++
++	aw_dev->prof_cur = 0;
++	aw_dev->prof_index = 0;
++	ret = aw88461_dev_fw_update(aw);
++	if (ret)
++		return ret;
++
++	/* Force clean powered-down initial state. */
++	aw_dev->status = AW88461_PW_ON;
++	aw88461_dev_stop_locked(aw);
++
++	return 0;
++}
++
++static int aw88461_codec_probe(struct snd_soc_component *component)
++{
++	struct aw88461 *aw = snd_soc_component_get_drvdata(component);
++
++	return aw88461_init_chip(aw);
++}
++
++static void aw88461_codec_remove(struct snd_soc_component *component)
++{
++	struct aw88461 *aw = snd_soc_component_get_drvdata(component);
++
++	cancel_delayed_work_sync(&aw->start_work);
++	guard(mutex)(&aw->lock);
++	aw88461_dev_stop_locked(aw);
++}
++
++static int aw88461_codec_suspend(struct snd_soc_component *component)
++{
++	struct aw88461 *aw = snd_soc_component_get_drvdata(component);
++
++	cancel_delayed_work_sync(&aw->start_work);
++	guard(mutex)(&aw->lock);
++	aw88461_dev_stop_locked(aw);
++	return 0;
++}
++
++static int aw88461_codec_resume(struct snd_soc_component *component)
++{
++	/* Stay muted until snd_pcm_prepare() restarts the TDM bit clock. */
++	return 0;
++}
++
++static const struct snd_soc_component_driver soc_component_dev_aw88461 = {
++	.probe = aw88461_codec_probe,
++	.remove = aw88461_codec_remove,
++	.suspend = aw88461_codec_suspend,
++	.resume = aw88461_codec_resume,
++	.controls = aw88461_controls,
++	.num_controls = ARRAY_SIZE(aw88461_controls),
++	.dapm_widgets = aw88461_dapm_widgets,
++	.num_dapm_widgets = ARRAY_SIZE(aw88461_dapm_widgets),
++	.dapm_routes = aw88461_audio_map,
++	.num_dapm_routes = ARRAY_SIZE(aw88461_audio_map),
++};
++
++/* ---------- I2C driver ---------- */
++
++static int aw88461_read_chip_id(struct i2c_client *i2c, struct regmap *regmap)
++{
++	unsigned int chip_id = 0;
++	int i, ret = -ENXIO;
++
++	for (i = 0; i < AW88461_READ_CHIPID_RETRIES; i++) {
++		ret = regmap_read(regmap, AW88461_ID_REG, &chip_id);
++		if (!ret) {
++			if (chip_id == AW88461_CHIP_ID)
++				return 0;
++			dev_err(&i2c->dev, "unexpected chip id 0x%04x\n", chip_id);
++			return -ENXIO;
++		}
++		usleep_range(2000, 2500);
++	}
++
++	return dev_err_probe(&i2c->dev, ret, "failed to read chip id\n");
++}
++
++static int aw88461_i2c_probe(struct i2c_client *i2c)
++{
++	struct aw88461 *aw;
++	struct aw_device *aw_dev;
++	u32 ch = 0;
++	int ret;
++
++	if (!i2c_check_functionality(i2c->adapter, I2C_FUNC_I2C))
++		return -ENXIO;
++
++	ret = devm_regulator_get_enable_optional(&i2c->dev, "dvdd");
++	if (ret && ret != -ENODEV)
++		return dev_err_probe(&i2c->dev, ret, "failed to enable dvdd\n");
++
++	aw = devm_kzalloc(&i2c->dev, sizeof(*aw), GFP_KERNEL);
++	if (!aw)
++		return -ENOMEM;
++
++	aw_dev = devm_kzalloc(&i2c->dev, sizeof(*aw_dev), GFP_KERNEL);
++	if (!aw_dev)
++		return -ENOMEM;
++
++	mutex_init(&aw->lock);
++	INIT_DELAYED_WORK(&aw->start_work, aw88461_start_work_fn);
++	aw->ctl_atten = aw88461_clamp_atten(AW88461_DEFAULT_ATTEN);
++	aw->intmask_val = AW88461_SYSINTM_MASK_ALL;
++	aw->sw_enable = true;
++
++	aw->regmap = devm_regmap_init_i2c(i2c, &aw88461_regmap_config);
++	if (IS_ERR(aw->regmap))
++		return dev_err_probe(&i2c->dev, PTR_ERR(aw->regmap),
++				     "failed to init regmap\n");
++
++	ret = aw88461_read_chip_id(i2c, aw->regmap);
++	if (ret)
++		return ret;
++
++	of_property_read_u32(i2c->dev.of_node, "awinic,audio-channel", &ch);
++
++	aw_dev->i2c = i2c;
++	aw_dev->regmap = aw->regmap;
++	aw_dev->dev = &i2c->dev;
++	aw_dev->chip_id = AW88461_CHIP_ID;
++	aw_dev->channel = ch;
++	aw_dev->prof_info.prof_type = AW88395_DEV_NONE_TYPE_ID;
++	aw_dev->fw_status = AW88395_DEV_FW_FAILED;
++	aw_dev->status = AW88461_PW_OFF;
++	aw->aw_pa = aw_dev;
++
++	i2c_set_clientdata(i2c, aw);
++
++	ret = aw88461_load_firmware(aw);
++	if (ret)
++		return ret;
++
++	return devm_snd_soc_register_component(&i2c->dev,
++					       &soc_component_dev_aw88461,
++					       aw88461_dai,
++					       ARRAY_SIZE(aw88461_dai));
++}
++
++static const struct i2c_device_id aw88461_i2c_id[] = {
++	{ "aw88461" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, aw88461_i2c_id);
++
++static const struct of_device_id aw88461_of_match[] = {
++	{ .compatible = "awinic,aw88461" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, aw88461_of_match);
++
++static struct i2c_driver aw88461_i2c_driver = {
++	.driver = {
++		.name = "aw88461",
++		.of_match_table = aw88461_of_match,
++	},
++	.probe = aw88461_i2c_probe,
++	.id_table = aw88461_i2c_id,
++};
++module_i2c_driver(aw88461_i2c_driver);
++
++MODULE_DESCRIPTION("ASoC Awinic AW88461 Smart PA Driver");
++MODULE_LICENSE("GPL");
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index cce0ad31f..3d496504a 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -152,6 +152,13 @@ struct apm_i2s_module_intf_cfg {
+ 
+ #define APM_I2S_INTF_CFG_PSIZE ALIGN(sizeof(struct apm_i2s_module_intf_cfg), 8)
+ 
++struct apm_tdm_module_intf_cfg {
++	struct apm_module_param_data param_data;
++	struct param_id_tdm_intf_cfg cfg;
++} __packed;
++
++#define APM_TDM_INTF_CFG_PSIZE ALIGN(sizeof(struct apm_tdm_module_intf_cfg), 8)
++
+ struct apm_audio_if_module_intf_cfg {
+ 	struct apm_module_param_data param_data;
+ 	struct param_id_audio_if_intf_cfg cfg;
+@@ -1066,6 +1073,74 @@ static int audioreach_i2s_set_media_format(struct q6apm_graph *graph,
+ 	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
+ }
+ 
++/*
++ * TDM ports on platforms whose topology uses the dedicated TDM sink/source
++ * modules (SM8650 and older) rather than the generic audio interface module.
++ * The slot layout comes from the DAI's set_tdm_slot(), the frame sync source
++ * from its clock provider format, and the remaining fields from the topology.
++ */
++static int audioreach_tdm_set_media_format(struct q6apm_graph *graph,
++					   const struct audioreach_module *module,
++					   const struct audioreach_module_config *cfg)
++{
++	struct apm_module_param_data *param_data;
++	struct apm_tdm_module_intf_cfg *intf_cfg;
++	struct apm_module_hw_ep_mf_cfg *hw_cfg;
++	int ic_sz = APM_TDM_INTF_CFG_PSIZE;
++	int ep_sz = APM_HW_EP_CFG_PSIZE;
++	int size = ic_sz + ep_sz;
++	void *p;
++
++	if (!cfg->nslots_per_frame || !cfg->slot_width || !cfg->slot_mask)
++		return -EINVAL;
++
++	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(size, APM_CMD_SET_CFG, 0);
++	if (IS_ERR(pkt))
++		return PTR_ERR(pkt);
++
++	p = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
++	intf_cfg = p;
++
++	param_data = &intf_cfg->param_data;
++	param_data->module_instance_id = module->instance_id;
++	param_data->error_code = 0;
++	param_data->param_id = PARAM_ID_TDM_INTF_CFG;
++	param_data->param_size = ic_sz - APM_MODULE_PARAM_DATA_SIZE;
++
++	intf_cfg->cfg.lpaif_type = module->hw_interface_type;
++	intf_cfg->cfg.intf_idx = module->hw_interface_idx;
++	switch (cfg->fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
++	case SND_SOC_DAIFMT_BC_FC:
++		intf_cfg->cfg.sync_src = TDM_SYNC_SRC_EXTERNAL;
++		break;
++	default:
++		intf_cfg->cfg.sync_src = TDM_SYNC_SRC_INTERNAL;
++		break;
++	}
++	intf_cfg->cfg.ctrl_data_out_enable = module->ctrl_data_out_enable;
++	intf_cfg->cfg.slot_mask = cfg->slot_mask;
++	intf_cfg->cfg.nslots_per_frame = cfg->nslots_per_frame;
++	intf_cfg->cfg.slot_width = cfg->slot_width;
++	intf_cfg->cfg.sync_mode = module->sync_mode;
++	intf_cfg->cfg.ctrl_invert_sync_pulse = module->ctrl_invert_sync_pulse;
++	intf_cfg->cfg.ctrl_sync_data_delay = module->ctrl_sync_data_delay;
++
++	p += ic_sz;
++	hw_cfg = p;
++	param_data = &hw_cfg->param_data;
++	param_data->module_instance_id = module->instance_id;
++	param_data->error_code = 0;
++	param_data->param_id = PARAM_ID_HW_EP_MF_CFG;
++	param_data->param_size = ep_sz - APM_MODULE_PARAM_DATA_SIZE;
++
++	hw_cfg->mf.sample_rate = cfg->sample_rate;
++	hw_cfg->mf.bit_width = cfg->bit_width;
++	hw_cfg->mf.num_channels = cfg->num_channels;
++	hw_cfg->mf.data_format = module->data_format;
++
++	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
++}
++
+ static int audioreach_audio_if_set_media_format(struct q6apm_graph *graph,
+ 						const struct audioreach_module *module,
+ 						const struct audioreach_module_config *cfg)
+@@ -1531,6 +1606,10 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
+ 	case MODULE_ID_AUDIO_IF_SINK:
+ 		rc = audioreach_audio_if_set_media_format(graph, module, cfg);
+ 		break;
++	case MODULE_ID_TDM_SOURCE:
++	case MODULE_ID_TDM_SINK:
++		rc = audioreach_tdm_set_media_format(graph, module, cfg);
++		break;
+ 
+ 	default:
+ 		rc = 0;
+diff --git a/sound/soc/qcom/qdsp6/audioreach.h b/sound/soc/qcom/qdsp6/audioreach.h
+index 35541b2d8..a2621626e 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.h
++++ b/sound/soc/qcom/qdsp6/audioreach.h
+@@ -22,6 +22,8 @@ struct q6apm_graph;
+ #define MODULE_ID_PLACEHOLDER_DECODER	0x07001009
+ #define MODULE_ID_I2S_SINK		0x0700100A
+ #define MODULE_ID_I2S_SOURCE		0x0700100B
++#define MODULE_ID_TDM_SINK		0x0700100E
++#define MODULE_ID_TDM_SOURCE		0x0700100F
+ #define MODULE_ID_SAL			0x07001010
+ #define MODULE_ID_MFC			0x07001015
+ #define MODULE_ID_DATA_LOGGING		0x0700101A
+@@ -524,6 +526,38 @@ struct apm_cont_prop_id_domain  {
+ #define CONFIG_I2S_WS_SRC_EXTERNAL		0x0
+ #define CONFIG_I2S_WS_SRC_INTERNAL		0x1
+ 
++#define PARAM_ID_TDM_INTF_CFG			0x0800101B
++
++#define TDM_SYNC_SRC_EXTERNAL			0
++#define TDM_SYNC_SRC_INTERNAL			1
++
++/*
++ * struct param_id_tdm_intf_cfg - TDM interface configuration
++ * @lpaif_type: LPAIF type (LPAIF, RXTX, WSA, ...)
++ * @intf_idx: interface instance (primary, secondary, ...)
++ * @sync_src: frame sync generated internally or taken from outside
++ * @ctrl_data_out_enable: share the data-out line with other masters
++ * @slot_mask: active slots
++ * @nslots_per_frame: slots per frame
++ * @slot_width: slot width in bits
++ * @sync_mode: short (bit or slot wide) or long frame sync
++ * @ctrl_invert_sync_pulse: invert the frame sync
++ * @ctrl_sync_data_delay: data delay from frame sync, in bit clocks
++ */
++struct param_id_tdm_intf_cfg {
++	uint32_t lpaif_type;
++	uint32_t intf_idx;
++	uint16_t sync_src;
++	uint16_t ctrl_data_out_enable;
++	uint32_t slot_mask;
++	uint16_t nslots_per_frame;
++	uint16_t slot_width;
++	uint16_t sync_mode;
++	uint16_t ctrl_invert_sync_pulse;
++	uint16_t ctrl_sync_data_delay;
++	uint16_t reserved;
++} __packed;
++
+ #define PARAM_ID_I2S_INTF_CFG			0x08001019
+ struct param_id_i2s_intf_cfg {
+ 	uint32_t lpaif_type;
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+index cac59c101..98cd1c934 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -90,7 +90,7 @@ struct q6apm_dai_data {
+ static const struct snd_pcm_hardware q6apm_dai_hardware_capture = {
+ 	.info =                 (SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_BLOCK_TRANSFER |
+ 				 SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_INTERLEAVED |
+-				 SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME |
++				 SNDRV_PCM_INFO_PAUSE |
+ 				 SNDRV_PCM_INFO_NO_REWINDS | SNDRV_PCM_INFO_SYNC_APPLPTR |
+ 				 SNDRV_PCM_INFO_BATCH),
+ 	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE),
+@@ -110,7 +110,7 @@ static const struct snd_pcm_hardware q6apm_dai_hardware_capture = {
+ static const struct snd_pcm_hardware q6apm_dai_hardware_playback = {
+ 	.info =                 (SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_BLOCK_TRANSFER |
+ 				 SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_INTERLEAVED |
+-				 SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME |
++				 SNDRV_PCM_INFO_PAUSE |
+ 				 SNDRV_PCM_INFO_NO_REWINDS | SNDRV_PCM_INFO_SYNC_APPLPTR |
+ 				 SNDRV_PCM_INFO_BATCH),
+ 	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE),
+@@ -348,12 +348,12 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
+ 		/* TODO support be handled via SoftPause Module */
+ 		prtd->state = Q6APM_STREAM_STOPPED;
+ 		prtd->queue_ptr = 0;
+ 		prtd->last_pos_index = 0;
+ 		break;
+-	case SNDRV_PCM_TRIGGER_SUSPEND:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+ 		break;
+ 	default:
+@@ -1005,8 +1005,52 @@ static const struct snd_compress_ops q6apm_dai_compress_ops = {
+ 	.copy		= q6apm_compr_copy,
+ };
+ 
++/*
++ * System suspend: the PCM core has suspended the streams, which only marks
++ * them stopped. Stop their graphs too, so the DSP has nothing to run while
++ * the system sleeps; prepare() rebuilds them when userspace recovers the
++ * stream. Done here rather than in trigger() for the same reason as the
++ * back-end ports: waiting for the DSP under the stream lock blocks the GPR
++ * receive path that delivers this stream's own buffer events.
++ */
++static int q6apm_dai_suspend(struct snd_soc_component *component)
++{
++	struct snd_soc_pcm_runtime *rtd;
++	struct snd_soc_component *c;
++	int i, dir, ret;
++
++	for_each_card_rtds(component->card, rtd) {
++		bool ours = false;
++
++		for_each_rtd_components(rtd, i, c)
++			ours |= c == component;
++		if (!ours || !rtd->pcm)
++			continue;
++
++		for_each_pcm_streams(dir) {
++			struct snd_pcm_substream *substream = rtd->pcm->streams[dir].substream;
++			struct q6apm_dai_rtd *prtd;
++
++			if (!substream || !substream->runtime)
++				continue;
++
++			prtd = substream->runtime->private_data;
++			if (!prtd || !prtd->graph || prtd->state == Q6APM_STREAM_IDLE)
++				continue;
++
++			ret = q6apm_graph_stop(prtd->graph);
++			if (ret)
++				dev_warn(component->dev, "failed to stop graph: %d\n", ret);
++			prtd->state = Q6APM_STREAM_STOPPED;
++		}
++	}
++
++	return 0;
++}
++
+ static const struct snd_soc_component_driver q6apm_fe_dai_component = {
+ 	.name		= DRV_NAME,
++	.suspend	= q6apm_dai_suspend,
+ 	.open		= q6apm_dai_open,
+ 	.close		= q6apm_dai_close,
+ 	.prepare	= q6apm_dai_prepare,
+diff --git a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
+index e204fd59e..be1786775 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
++++ b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
+@@ -25,6 +25,8 @@ struct q6apm_dai_priv_data {
+ 	struct clk *mclk;
+ 	struct clk *bclk;
+ 	bool mclk_enabled, bclk_enabled;
++	/* clocks released for system suspend, to be taken again on prepare */
++	bool mclk_suspended, bclk_suspended;
+ };
+ 
+ struct q6apm_lpass_dai_data {
+@@ -47,6 +49,30 @@ static void q6apm_lpass_dai_disable_clocks(struct q6apm_lpass_dai_data *dai_data
+ 	}
+ }
+ 
++static int q6apm_lpass_dai_restore_clocks(struct q6apm_lpass_dai_data *dai_data, int id)
++{
++	struct q6apm_dai_priv_data *priv = &dai_data->priv[id];
++	int ret;
++
++	if (priv->mclk_suspended) {
++		ret = clk_prepare_enable(priv->mclk);
++		if (ret)
++			return ret;
++		priv->mclk_enabled = true;
++		priv->mclk_suspended = false;
++	}
++
++	if (priv->bclk_suspended) {
++		ret = clk_prepare_enable(priv->bclk);
++		if (ret)
++			return ret;
++		priv->bclk_enabled = true;
++		priv->bclk_suspended = false;
++	}
++
++	return 0;
++}
++
+ static void q6apm_lpass_dai_put_clocks(struct q6apm_lpass_dai_data *dai_data)
+ {
+ 	int i;
+@@ -239,6 +265,12 @@ static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct s
+ 
+ 	}
+ 
++	rc = q6apm_lpass_dai_restore_clocks(dai_data, dai->id);
++	if (rc) {
++		dev_err(dai->dev, "Failed to restore port clocks %d\n", rc);
++		return rc;
++	}
++
+ 	/**
+ 	 * It is recommend to load DSP with source graph first and then sink
+ 	 * graph, so sequence for playback and capture will be different
+@@ -303,6 +335,8 @@ static void q6i2s_lpass_dai_shutdown(struct snd_pcm_substream *substream, struct
+ 
+ 	q6apm_lpass_dai_shutdown(substream, dai);
+ 	q6apm_lpass_dai_disable_clocks(dai_data, dai->id);
++	dai_data->priv[dai->id].mclk_suspended = false;
++	dai_data->priv[dai->id].bclk_suspended = false;
+ }
+ 
+ static int q6i2s_set_sysclk(struct snd_soc_dai *dai, int clk_id, unsigned int freq, int dir)
+@@ -445,8 +479,41 @@ static const struct snd_soc_dai_ops q6tdm_ops = {
+ 	.trigger	= q6apm_lpass_dai_trigger,
+ };
+ 
++/*
++ * System suspend: the PCM core has already suspended the streams. Stop the
++ * port graphs that are still running and drop the bit/master clock votes so
++ * that LPASS can power down; prepare() restarts both when the stream is
++ * prepared again after resume. This runs outside the PCM stream lock, unlike
++ * the trigger callback, where waiting for the DSP would block the GPR receive
++ * path that delivers the front end's buffer events.
++ */
++static int q6apm_lpass_dai_suspend(struct snd_soc_component *component)
++{
++	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(component->dev);
++	struct q6apm_dai_priv_data *priv;
++	int id, rc;
++
++	for (id = 0; id < APM_PORT_MAX; id++) {
++		if (dai_data->is_port_started[id]) {
++			rc = q6apm_graph_stop(dai_data->graph[id]);
++			dai_data->is_port_started[id] = false;
++			if (rc < 0)
++				dev_warn(component->dev, "failed to stop APM port %d: %d\n",
++					 id, rc);
++		}
++
++		priv = &dai_data->priv[id];
++		priv->mclk_suspended |= priv->mclk_enabled;
++		priv->bclk_suspended |= priv->bclk_enabled;
++		q6apm_lpass_dai_disable_clocks(dai_data, id);
++	}
++
++	return 0;
++}
++
+ static const struct snd_soc_component_driver q6apm_lpass_dai_component = {
+ 	.name = "q6apm-be-dai-component",
++	.suspend = q6apm_lpass_dai_suspend,
+ 	.of_xlate_dai_name = q6dsp_audio_ports_of_xlate_dai_name,
+ 	.be_pcm_base = AUDIOREACH_BE_PCM_BASE,
+ 	.use_dai_pcm_id = true,
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+index 612d8f03e..6f493c371 100644
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -922,6 +922,9 @@ static int audioreach_widget_load_buffer(struct snd_soc_component *component,
+ 		break;
+ 	case MODULE_ID_I2S_SINK:
+ 	case MODULE_ID_I2S_SOURCE:
++	/* TDM ports carry the same interface tokens (index, type, data format) */
++	case MODULE_ID_TDM_SINK:
++	case MODULE_ID_TDM_SOURCE:
+ 		audioreach_widget_i2s_module_load(mod, mod_array);
+ 		break;
+ 	case MODULE_ID_AUDIO_IF_SINK:
+diff --git a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
+index 4d48e1012..e782d3e63 100644
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
+@@ -3,6 +3,7 @@
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <linux/module.h>
++#include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+@@ -382,6 +383,13 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
+ 	int i;
+ 
+ 	for_each_card_prelinks(card, i, link) {
++		/*
++		 * q6apm suspends DPCM streams cleanly (back-end ports are
++		 * stopped and unclocked, front ends recover via prepare), so
++		 * let system suspend reach them instead of keeping LPASS and
++		 * the codecs running while the system sleeps.
++		 */
++		link->ignore_suspend = 0;
+ 		if (link->no_pcm == 1) {
+ 			link->init = sc8280xp_snd_init;
+ 			link->be_hw_params_fixup = sc8280xp_be_hw_params_fixup;
+@@ -390,6 +398,17 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
+ 	}
+ }
+ 
++/* Park the I2S/TDM pins the card owns while the system sleeps. */
++static int sc8280xp_suspend_post(struct snd_soc_card *card)
++{
++	return pinctrl_pm_select_sleep_state(card->dev);
++}
++
++static int sc8280xp_resume_pre(struct snd_soc_card *card)
++{
++	return pinctrl_pm_select_default_state(card->dev);
++}
++
+ static int sc8280xp_platform_probe(struct platform_device *pdev)
+ {
+ 	struct snd_soc_card *card;
+@@ -412,6 +431,8 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
+ 
+ 	card->owner = THIS_MODULE;
+ 	card->dev = dev;
++	card->suspend_post = sc8280xp_suspend_post;
++	card->resume_pre = sc8280xp_resume_pre;
+ 	dev_set_drvdata(dev, card);
+ 	snd_soc_card_set_drvdata(card, data);
+ 	card->dapm_widgets = data->priv->dapm_widgets;
+@@ -586,6 +607,7 @@ static struct platform_driver snd_sc8280xp_driver = {
+ 	.driver = {
+ 		.name = "snd-sc8280xp",
+ 		.of_match_table = snd_sc8280xp_dt_match,
++		.pm = &snd_soc_pm_ops,
+ 	},
+ };
+ module_platform_driver(snd_sc8280xp_driver);

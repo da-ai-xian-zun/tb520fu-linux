@@ -57,6 +57,9 @@ pub enum FcitxEvent {
         cursor: i32,
     },
     LangChanged(Lang),
+    /// Short top-bar IME indicator label (e.g. `"拼"`, `"EN"`, `"あ"`) from `kimpanel`
+    /// `RegisterProperties`/`UpdateProperty` or `CurrentInputMethod`.
+    ImeBadgeChanged(String),
     /// Physical-keyboard IME candidate/preedit updates delivered via `org.kde.impanel2` / `kimpanel`.
     Kimpanel(KimpanelEvent),
     /// D-Bus `fyi.tb520fu.Osk.prime` caller asks to (re-)prime fcitx5 on-screen mode.
@@ -77,6 +80,8 @@ pub enum FcitxCmd {
     /// Touch/pointer pagination on the floating physical-keyboard `kimpanel` candidate bar.
     KimpanelPage { next: bool },
     SetLang(Lang),
+    /// Toggle active input method (`org.fcitx.Fcitx.Controller1.Toggle`, same as Ctrl+Space).
+    ToggleIm,
     EnterOnScreenMode,
     RequestHide,
     ClearComposition,
@@ -218,6 +223,7 @@ impl ImPanelIface {
     fn notify_im_activated(&self, unique_name: String) {
         let lang = im_to_lang(&unique_name);
         self.ui.send(FcitxEvent::LangChanged(lang));
+        self.ui.send(FcitxEvent::ImeBadgeChanged(im_to_badge(&unique_name)));
     }
 
     #[zbus(name = "NotifyIMDeactivated")]
@@ -338,6 +344,99 @@ fn im_to_lang(im: &str) -> Lang {
     } else {
         Lang::Zh
     }
+}
+
+fn normalize_badge_text(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.is_ascii() {
+        let up: String = s
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(2)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        if up.is_empty() { None } else { Some(up) }
+    } else {
+        let ch: String = s.chars().take(1).collect();
+        if ch.is_empty() { None } else { Some(ch) }
+    }
+}
+
+/// Derive a concise status-bar IME badge from an fcitx5 IM unique name (`pinyin`, `keyboard-us`, ...).
+pub fn im_to_badge(im: &str) -> String {
+    let lower = im.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("keyboard-") {
+        let code = rest.split('-').next().unwrap_or("en");
+        if code == "us" || code == "gb" || code.is_empty() {
+            return "EN".into();
+        }
+        return normalize_badge_text(code).unwrap_or_else(|| "EN".into());
+    }
+    if lower.contains("pinyin") || lower.contains("shuangpin") {
+        "拼".into()
+    } else if lower.contains("rime") {
+        "中".into()
+    } else if lower.contains("wubi") {
+        "五".into()
+    } else if lower.contains("mozc") || lower.contains("anthy") || lower.contains("kkc") {
+        "あ".into()
+    } else {
+        "中".into()
+    }
+}
+
+/// Parse an fcitx5 kimpanel property descriptor (`"/Fcitx/im:Pinyin:fcitx-pinyin::menu,label=拼"`).
+/// Returns `Some((badge, inferred_lang))` only for the primary `/Fcitx/im` status item.
+pub fn parse_kimpanel_im_badge(prop: &str) -> Option<(String, Option<Lang>)> {
+    let mut parts = prop.splitn(5, ':');
+    let key = parts.next()?;
+    if key != "/Fcitx/im" {
+        return None;
+    }
+    let title = parts.next().unwrap_or("");
+    let icon = parts.next().unwrap_or("");
+    let _tip = parts.next().unwrap_or("");
+    let hints = parts.next().unwrap_or("");
+
+    let mut label: Option<&str> = None;
+    for tok in hints.split(',') {
+        if let Some(v) = tok.strip_prefix("label=") {
+            if !v.trim().is_empty() {
+                label = Some(v.trim());
+                break;
+            }
+        }
+    }
+
+    let badge = label.and_then(normalize_badge_text).unwrap_or_else(|| {
+        let icon_l = icon.to_ascii_lowercase();
+        let title_l = title.to_ascii_lowercase();
+        if icon_l.contains("keyboard") || title_l.starts_with("keyboard") {
+            "EN".into()
+        } else if icon_l.contains("pinyin") || title_l.contains("pinyin") || title.contains("拼音") {
+            "拼".into()
+        } else if icon_l.contains("rime") || title_l.contains("rime") {
+            "中".into()
+        } else if icon_l.contains("mozc") || icon_l.contains("anthy") || title_l.contains("mozc") {
+            "あ".into()
+        } else {
+            normalize_badge_text(title).unwrap_or_else(|| "中".into())
+        }
+    });
+
+    let icon_l = icon.to_ascii_lowercase();
+    let title_l = title.to_ascii_lowercase();
+    let lang = if icon_l.contains("keyboard") || title_l.starts_with("keyboard") || badge == "EN" {
+        Some(Lang::En)
+    } else if badge == "あ" || icon_l.contains("mozc") || icon_l.contains("anthy") {
+        Some(Lang::Ja)
+    } else {
+        Some(Lang::Zh)
+    };
+    Some((badge, lang))
 }
 
 pub fn spawn_fcitx_bridge(
@@ -496,6 +595,31 @@ pub fn spawn_fcitx_bridge(
                                         ui_k.send(FcitxEvent::Kimpanel(KimpanelEvent::Enable(v)));
                                     }
                                 }
+                                "UpdateProperty" => {
+                                    if let Ok(prop) = msg.body().deserialize::<String>() {
+                                        if let Some((badge, lang)) = parse_kimpanel_im_badge(&prop) {
+                                            ui_k.send(FcitxEvent::ImeBadgeChanged(badge));
+                                            if let Some(l) = lang {
+                                                ui_k.send(FcitxEvent::LangChanged(l));
+                                            }
+                                        }
+                                    }
+                                }
+                                "RegisterProperties" => {
+                                    if let Ok(props) = msg.body().deserialize::<Vec<String>>() {
+                                        for prop in &props {
+                                            if let Some((badge, lang)) =
+                                                parse_kimpanel_im_badge(prop)
+                                            {
+                                                ui_k.send(FcitxEvent::ImeBadgeChanged(badge));
+                                                if let Some(l) = lang {
+                                                    ui_k.send(FcitxEvent::LangChanged(l));
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -520,6 +644,7 @@ pub fn spawn_fcitx_bridge(
                                 zh_im = cur.clone();
                             }
                             ui.send(FcitxEvent::LangChanged(im_to_lang(&cur)));
+                            ui.send(FcitxEvent::ImeBadgeChanged(im_to_badge(&cur)));
                         }
                     }
                 }
@@ -528,6 +653,7 @@ pub fn spawn_fcitx_bridge(
                 // Watch its bus name, re-announce kimpanel, and re-prime OSK mode if detached/folded.
                 {
                     let conn_w = conn.clone();
+                    let ui_w = ui.clone();
                     tokio::spawn(async move {
                         let Ok(rule) = zbus::MatchRule::builder()
                             .msg_type(zbus::message::Type::Signal)
@@ -549,6 +675,25 @@ pub fn spawn_fcitx_bridge(
                                 if name == "org.fcitx.Fcitx5" && !new.is_empty() {
                                     tokio::time::sleep(Duration::from_millis(800)).await;
                                     announce_kimpanel_created(&conn_w).await;
+                                    if let Ok(reply) = conn_w
+                                        .call_method(
+                                            Some("org.fcitx.Fcitx5"),
+                                            "/controller",
+                                            Some("org.fcitx.Fcitx.Controller1"),
+                                            "CurrentInputMethod",
+                                            &(),
+                                        )
+                                        .await
+                                    {
+                                        if let Ok(cur) = reply.body().deserialize::<String>() {
+                                            if !cur.is_empty() {
+                                                ui_w.send(FcitxEvent::LangChanged(im_to_lang(&cur)));
+                                                ui_w.send(FcitxEvent::ImeBadgeChanged(im_to_badge(
+                                                    &cur,
+                                                )));
+                                            }
+                                        }
+                                    }
                                     let _ = watcher_tx.send(FcitxCmd::PrimeOnScreenMode);
                                 }
                             }
@@ -692,6 +837,17 @@ pub fn spawn_fcitx_bridge(
                                     "/org/kde/impanel",
                                     "org.kde.impanel",
                                     member,
+                                    &(),
+                                )
+                                .await;
+                        }
+                        FcitxCmd::ToggleIm => {
+                            let _ = conn
+                                .call_method(
+                                    Some("org.fcitx.Fcitx5"),
+                                    "/controller",
+                                    Some("org.fcitx.Fcitx.Controller1"),
+                                    "Toggle",
                                     &(),
                                 )
                                 .await;
@@ -878,4 +1034,30 @@ async fn detect_chinese_im(conn: &Connection) -> String {
         }
     }
     "pinyin".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_kimpanel_im_property_badges() {
+        assert_eq!(
+            parse_kimpanel_im_badge("/Fcitx/im:Pinyin:fcitx-pinyin::menu,label=拼"),
+            Some(("拼".into(), Some(Lang::Zh)))
+        );
+        assert_eq!(
+            parse_kimpanel_im_badge(
+                "/Fcitx/im:Keyboard - English (US):input-keyboard-symbolic::menu,label=en"
+            ),
+            Some(("EN".into(), Some(Lang::En)))
+        );
+        assert_eq!(
+            parse_kimpanel_im_badge("/Fcitx/punctuation:Full width punctuation:fcitx-punc::"),
+            None
+        );
+        assert_eq!(im_to_badge("pinyin"), "拼");
+        assert_eq!(im_to_badge("keyboard-us"), "EN");
+        assert_eq!(im_to_badge("mozc"), "あ");
+    }
 }

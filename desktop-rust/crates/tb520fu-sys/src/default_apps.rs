@@ -276,7 +276,7 @@ pub fn update_mimeapps_text(raw: &str, mimes: &[&str], desktop_id: &str) -> Stri
     }
 
     if !found_section {
-        if !out_lines.is_empty() && !out_lines.last().unwrap().is_empty() {
+        if out_lines.last().is_some_and(|l| !l.is_empty()) {
             out_lines.push(String::new());
         }
         out_lines.push("[Default Applications]".into());

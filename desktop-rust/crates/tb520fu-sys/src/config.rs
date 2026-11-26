@@ -26,7 +26,7 @@ use crate::power_idle::{self, IdleConfig};
 pub const TOPBAR_EXCLUSIVE_PX: f64 = 36.0;
 pub const NIRI_GAPS_PX: f64 = 12.0;
 
-pub const ALL_CC_TILE_IDS: [&str; 21] = [
+pub const ALL_CC_TILE_IDS: [&str; 22] = [
     "auto_rotate",
     "auto_brightness",
     "keep_awake",
@@ -43,6 +43,7 @@ pub const ALL_CC_TILE_IDS: [&str; 21] = [
     "aspect_scale",
     "mute",
     "screenshot_annot",
+    "screen_record",
     "quick_note",
     "pen_orb",
     "pen_corners",
@@ -230,6 +231,32 @@ fn default_center_col() -> String {
 fn default_launch_mode() -> String {
     "new-col".into()
 }
+/// `#RGB`, `#RRGGBB` or `#RRGGBBAA` (niri color syntax).
+pub fn is_hex_color(s: &str) -> bool {
+    let Some(hex) = s.strip_prefix('#') else {
+        return false;
+    };
+    matches!(hex.len(), 3 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn default_gaps() -> u16 {
+    12
+}
+fn default_corner_radius() -> u16 {
+    8
+}
+fn default_border_width() -> u16 {
+    2
+}
+fn default_border_color() -> String {
+    "#3b82f6".into()
+}
+fn default_animation_speed() -> f32 {
+    1.0
+}
+fn default_font_scale() -> f32 {
+    1.0
+}
 fn default_cc_tiles() -> Vec<String> {
     DEFAULT_CC_TILES.iter().map(|&s| s.to_string()).collect()
 }
@@ -301,6 +328,9 @@ pub struct AppearanceSection {
     pub accent: String,
     #[serde(default = "default_wallpaper")]
     pub wallpaper: String,
+    /// Shell-wide font scale multiplier (0.8..=1.4).
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f32,
 }
 
 impl Default for AppearanceSection {
@@ -309,6 +339,7 @@ impl Default for AppearanceSection {
             skin: default_skin(),
             accent: default_accent(),
             wallpaper: default_wallpaper(),
+            font_scale: default_font_scale(),
         }
     }
 }
@@ -367,6 +398,24 @@ pub struct WindowSection {
     pub center_focused_column: String,
     #[serde(default = "default_launch_mode")]
     pub launch_mode: String,
+    /// Tiling gap in logical px (`layout { gaps }`), 0..=64.
+    #[serde(default = "default_gaps")]
+    pub gaps: u16,
+    /// Global window corner radius (`window-rule { geometry-corner-radius }`), 0..=48.
+    #[serde(default = "default_corner_radius")]
+    pub corner_radius: u16,
+    /// Focus ring on/off (off renders `focus-ring { width 0 }`).
+    #[serde(default = "default_true")]
+    pub focus_ring: bool,
+    /// Focus ring width in logical px, 0..=12.
+    #[serde(default = "default_border_width")]
+    pub border_width: u16,
+    /// Focus ring active color, `#RGB` / `#RRGGBB` / `#RRGGBBAA`.
+    #[serde(default = "default_border_color")]
+    pub border_color: String,
+    /// Animation speed multiplier (0.25..=3.0); rendered as `animations { slowdown 1/x }`.
+    #[serde(default = "default_animation_speed")]
+    pub animation_speed: f32,
 }
 
 impl Default for WindowSection {
@@ -376,6 +425,120 @@ impl Default for WindowSection {
             aspect_locked_presets: true,
             center_focused_column: default_center_col(),
             launch_mode: default_launch_mode(),
+            gaps: default_gaps(),
+            corner_radius: default_corner_radius(),
+            focus_ring: true,
+            border_width: default_border_width(),
+            border_color: default_border_color(),
+            animation_speed: default_animation_speed(),
+        }
+    }
+}
+
+/// One managed Niri key binding. The whole `binds {}` block is rendered into the
+/// managed fragment from this catalog; `config.toml [shortcuts]` stores only overrides.
+#[derive(Debug, Clone, Copy)]
+pub struct ShortcutDef {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub default_combo: &'static str,
+    /// KDL bind properties prefix, e.g. `"repeat=false "` / `"allow-when-locked=true "`.
+    pub props: &'static str,
+    /// `hotkey-overlay-title` (empty = none).
+    pub overlay_title: &'static str,
+    /// KDL action body, e.g. `spawn "foot";`.
+    pub body: &'static str,
+}
+
+pub const SHORTCUT_CATALOG: &[ShortcutDef] = &[
+    ShortcutDef { id: "hotkey_overlay", label: "快捷键总览", default_combo: "Mod+Shift+Slash", props: "", overlay_title: "", body: "show-hotkey-overlay;" },
+    ShortcutDef { id: "terminal", label: "打开终端 (foot)", default_combo: "Mod+T", props: "", overlay_title: "打开终端 (foot)", body: "spawn \"foot\";" },
+    ShortcutDef { id: "terminal_alt", label: "打开终端（回车键）", default_combo: "Mod+Return", props: "", overlay_title: "打开终端 (foot)", body: "spawn \"foot\";" },
+    ShortcutDef { id: "overview", label: "切换总览", default_combo: "Mod+O", props: "repeat=false ", overlay_title: "切换总览", body: "toggle-overview;" },
+    ShortcutDef { id: "console", label: "三列控制台与应用菜单", default_combo: "Mod+D", props: "", overlay_title: "打开三列控制台与应用菜单", body: "spawn \"tb520fu-shell\" \"console\";" },
+    ShortcutDef { id: "control_center", label: "控制中心", default_combo: "Mod+A", props: "", overlay_title: "打开控制中心", body: "spawn \"tb520fu-shell\" \"control-center\";" },
+    ShortcutDef { id: "notifications", label: "通知中心", default_combo: "Mod+N", props: "", overlay_title: "打开通知中心", body: "spawn \"tb520fu-shell\" \"notifications\";" },
+    ShortcutDef { id: "annot", label: "截屏手写批注", default_combo: "Mod+Shift+S", props: "", overlay_title: "截屏手写批注", body: "spawn \"tb520fu-shell\" \"annot\";" },
+    ShortcutDef { id: "quicknote", label: "快速便签", default_combo: "Mod+Shift+N", props: "", overlay_title: "快速便签", body: "spawn \"tb520fu-shell\" \"quicknote\";" },
+    ShortcutDef { id: "osk_toggle", label: "切换屏幕键盘", default_combo: "Mod+K", props: "", overlay_title: "切换屏幕键盘", body: "spawn \"tb520fu-osk\" \"toggle\";" },
+    ShortcutDef { id: "settings", label: "打开系统设置", default_combo: "Mod+I", props: "", overlay_title: "打开系统设置", body: "spawn \"tb520fu-settings\";" },
+    ShortcutDef { id: "settings_alt", label: "打开系统设置（逗号键）", default_combo: "Mod+Comma", props: "", overlay_title: "打开系统设置", body: "spawn \"tb520fu-settings\";" },
+    ShortcutDef { id: "lock", label: "锁定屏幕", default_combo: "Super+L", props: "", overlay_title: "锁定屏幕", body: "spawn \"tb520fu-shell\" \"lock\";" },
+    ShortcutDef { id: "lock_alt", label: "锁定屏幕（Alt 组合）", default_combo: "Super+Alt+L", props: "", overlay_title: "锁定屏幕", body: "spawn \"tb520fu-shell\" \"lock\";" },
+    ShortcutDef { id: "lock_key", label: "键盘锁屏键", default_combo: "XF86ScreenSaver", props: "", overlay_title: "键盘锁屏键", body: "spawn \"tb520fu-shell\" \"lock\";" },
+    ShortcutDef { id: "vol_up", label: "音量 +", default_combo: "XF86AudioRaiseVolume", props: "allow-when-locked=true ", overlay_title: "", body: "spawn \"tb520fu-shell\" \"vol\" \"+5\";" },
+    ShortcutDef { id: "vol_down", label: "音量 -", default_combo: "XF86AudioLowerVolume", props: "allow-when-locked=true ", overlay_title: "", body: "spawn \"tb520fu-shell\" \"vol\" \"-5\";" },
+    ShortcutDef { id: "mute", label: "静音", default_combo: "XF86AudioMute", props: "allow-when-locked=true ", overlay_title: "", body: "spawn \"tb520fu-shell\" \"mute\";" },
+    ShortcutDef { id: "mic_mute", label: "麦克风静音", default_combo: "XF86AudioMicMute", props: "allow-when-locked=true ", overlay_title: "", body: "spawn \"tb520fu-shell\" \"mic-mute\";" },
+    ShortcutDef { id: "media_play", label: "播放 / 暂停", default_combo: "XF86AudioPlay", props: "allow-when-locked=true ", overlay_title: "", body: "spawn \"playerctl\" \"play-pause\";" },
+    ShortcutDef { id: "media_stop", label: "停止播放", default_combo: "XF86AudioStop", props: "allow-when-locked=true ", overlay_title: "", body: "spawn \"playerctl\" \"stop\";" },
+    ShortcutDef { id: "media_prev", label: "上一曲", default_combo: "XF86AudioPrev", props: "allow-when-locked=true ", overlay_title: "", body: "spawn \"playerctl\" \"previous\";" },
+    ShortcutDef { id: "media_next", label: "下一曲", default_combo: "XF86AudioNext", props: "allow-when-locked=true ", overlay_title: "", body: "spawn \"playerctl\" \"next\";" },
+    ShortcutDef { id: "bri_up", label: "亮度 +", default_combo: "XF86MonBrightnessUp", props: "allow-when-locked=true ", overlay_title: "", body: "spawn \"tb520fu-shell\" \"bri\" \"+6\";" },
+    ShortcutDef { id: "bri_down", label: "亮度 -", default_combo: "XF86MonBrightnessDown", props: "allow-when-locked=true ", overlay_title: "", body: "spawn \"tb520fu-shell\" \"bri\" \"-6\";" },
+    ShortcutDef { id: "close_window", label: "关闭窗口", default_combo: "Mod+Q", props: "repeat=false ", overlay_title: "", body: "close-window;" },
+    ShortcutDef { id: "maximize", label: "最大化列", default_combo: "Mod+F", props: "", overlay_title: "", body: "maximize-column;" },
+    ShortcutDef { id: "fullscreen", label: "窗口全屏", default_combo: "Mod+Shift+F", props: "", overlay_title: "", body: "fullscreen-window;" },
+    ShortcutDef { id: "preset_width", label: "切换列宽预设", default_combo: "Mod+R", props: "", overlay_title: "", body: "switch-preset-column-width;" },
+    ShortcutDef { id: "center_col", label: "居中列", default_combo: "Mod+C", props: "", overlay_title: "", body: "center-column;" },
+    ShortcutDef { id: "floating", label: "切换浮动窗口", default_combo: "Mod+V", props: "", overlay_title: "", body: "toggle-window-floating;" },
+    ShortcutDef { id: "consume_left", label: "并入 / 移出左侧", default_combo: "Mod+BracketLeft", props: "", overlay_title: "", body: "consume-or-expel-window-left;" },
+    ShortcutDef { id: "consume_right", label: "并入 / 移出右侧", default_combo: "Mod+BracketRight", props: "", overlay_title: "", body: "consume-or-expel-window-right;" },
+    ShortcutDef { id: "focus_left", label: "聚焦左列", default_combo: "Mod+Left", props: "", overlay_title: "", body: "focus-column-left;" },
+    ShortcutDef { id: "focus_right", label: "聚焦右列", default_combo: "Mod+Right", props: "", overlay_title: "", body: "focus-column-right;" },
+    ShortcutDef { id: "focus_down", label: "聚焦下方窗口 / 工作区", default_combo: "Mod+Down", props: "", overlay_title: "", body: "focus-window-or-workspace-down;" },
+    ShortcutDef { id: "focus_up", label: "聚焦上方窗口 / 工作区", default_combo: "Mod+Up", props: "", overlay_title: "", body: "focus-window-or-workspace-up;" },
+    ShortcutDef { id: "move_left", label: "左移列", default_combo: "Mod+Ctrl+Left", props: "", overlay_title: "", body: "move-column-left;" },
+    ShortcutDef { id: "move_right", label: "右移列", default_combo: "Mod+Ctrl+Right", props: "", overlay_title: "", body: "move-column-right;" },
+    ShortcutDef { id: "move_ws_down", label: "移到下方工作区", default_combo: "Mod+Ctrl+Down", props: "", overlay_title: "", body: "move-window-to-workspace-down;" },
+    ShortcutDef { id: "move_ws_up", label: "移到上方工作区", default_combo: "Mod+Ctrl+Up", props: "", overlay_title: "", body: "move-window-to-workspace-up;" },
+    ShortcutDef { id: "ws1", label: "工作区 1", default_combo: "Mod+1", props: "", overlay_title: "", body: "focus-workspace 1;" },
+    ShortcutDef { id: "ws2", label: "工作区 2", default_combo: "Mod+2", props: "", overlay_title: "", body: "focus-workspace 2;" },
+    ShortcutDef { id: "ws3", label: "工作区 3", default_combo: "Mod+3", props: "", overlay_title: "", body: "focus-workspace 3;" },
+    ShortcutDef { id: "ws4", label: "工作区 4", default_combo: "Mod+4", props: "", overlay_title: "", body: "focus-workspace 4;" },
+    ShortcutDef { id: "ws5", label: "工作区 5", default_combo: "Mod+5", props: "", overlay_title: "", body: "focus-workspace 5;" },
+    ShortcutDef { id: "screenshot", label: "截屏", default_combo: "Print", props: "", overlay_title: "", body: "screenshot;" },
+    ShortcutDef { id: "screenshot_screen", label: "全屏截图", default_combo: "Ctrl+Print", props: "", overlay_title: "", body: "screenshot-screen;" },
+    ShortcutDef { id: "screenshot_window", label: "窗口截图", default_combo: "Alt+Print", props: "", overlay_title: "", body: "screenshot-window;" },
+    ShortcutDef { id: "quit", label: "退出 Niri", default_combo: "Mod+Shift+E", props: "", overlay_title: "", body: "quit;" },
+];
+
+/// `[shortcuts]` — bind id → custom combo overrides (empty string disables a bind).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutsSection {
+    pub overrides: std::collections::HashMap<String, String>,
+}
+
+/// Light combo grammar check; `niri validate` is the final gate.
+pub fn is_valid_combo(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && s.split('+').all(|tok| {
+            !tok.is_empty() && tok.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+}
+
+/// Top-bar status cluster visibility switches (Wave 2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TopbarSection {
+    pub show_power_w: bool,
+    pub show_netspeed: bool,
+    pub show_seconds: bool,
+    pub show_battery_pct: bool,
+    /// Collapse SNI tray icons behind a single expander chip.
+    pub tray_collapse: bool,
+}
+
+impl Default for TopbarSection {
+    fn default() -> Self {
+        Self {
+            show_power_w: true,
+            show_netspeed: false,
+            show_seconds: false,
+            show_battery_pct: true,
+            tray_collapse: false,
         }
     }
 }
@@ -501,7 +664,29 @@ pub struct InputSection {
     pub pen_corners: bool,
     #[serde(default)]
     pub pen_orb: bool,
+    /// Bottom-left corner swipe-up action id (see `CORNER_ACTIONS`).
+    #[serde(default = "default_corner_left")]
+    pub corner_left: String,
+    /// Bottom-right corner swipe-up action id.
+    #[serde(default = "default_corner_right")]
+    pub corner_right: String,
 }
+
+fn default_corner_left() -> String {
+    "quick_note".into()
+}
+fn default_corner_right() -> String {
+    "screenshot_annot".into()
+}
+
+/// Selectable bottom-corner gesture actions (id, 中文标签).
+pub const CORNER_ACTIONS: &[(&str, &str)] = &[
+    ("none", "无动作"),
+    ("quick_note", "快速便签"),
+    ("screenshot_annot", "截屏批注"),
+    ("console", "三列控制台"),
+    ("control_center", "控制中心"),
+];
 
 impl Default for InputSection {
     fn default() -> Self {
@@ -513,6 +698,8 @@ impl Default for InputSection {
             ime_trigger: default_ime_trigger(),
             pen_corners: false,
             pen_orb: false,
+            corner_left: default_corner_left(),
+            corner_right: default_corner_right(),
         }
     }
 }
@@ -596,6 +783,10 @@ pub struct UnifiedConfig {
     pub input: InputSection,
     #[serde(default)]
     pub osk: OskSection,
+    #[serde(default)]
+    pub topbar: TopbarSection,
+    #[serde(default)]
+    pub shortcuts: ShortcutsSection,
 }
 
 impl UnifiedConfig {
@@ -627,6 +818,23 @@ impl UnifiedConfig {
             "new-col" | "stack" | "new-ws"
         ) {
             self.window.launch_mode = default_launch_mode();
+        }
+        self.window.gaps = self.window.gaps.min(64);
+        self.window.corner_radius = self.window.corner_radius.min(48);
+        self.window.border_width = self.window.border_width.min(12);
+        self.window.animation_speed = self.window.animation_speed.clamp(0.25, 3.0);
+        if !is_hex_color(&self.window.border_color) {
+            self.window.border_color = default_border_color();
+        }
+        self.appearance.font_scale = self.appearance.font_scale.clamp(0.8, 1.4);
+        self.shortcuts.overrides.retain(|k, v| {
+            SHORTCUT_CATALOG.iter().any(|d| d.id == k) && (v.is_empty() || is_valid_combo(v))
+        });
+        if !CORNER_ACTIONS.iter().any(|&(id, _)| id == self.input.corner_left) {
+            self.input.corner_left = default_corner_left();
+        }
+        if !CORNER_ACTIONS.iter().any(|&(id, _)| id == self.input.corner_right) {
+            self.input.corner_right = default_corner_right();
         }
 
         self.control_center.tiles = normalize_cc_tiles(&self.control_center.tiles);
@@ -694,6 +902,13 @@ impl UnifiedConfig {
             width_presets: self.window.width_presets.clone(),
             aspect_locked_presets: self.window.aspect_locked_presets,
             center_focused_column: self.window.center_focused_column.clone(),
+            gaps: self.window.gaps,
+            corner_radius: self.window.corner_radius,
+            focus_ring: self.window.focus_ring,
+            border_width: self.window.border_width,
+            border_color: self.window.border_color.clone(),
+            animation_speed: self.window.animation_speed,
+            shortcut_overrides: self.shortcuts.overrides.clone(),
         }
     }
 
@@ -1123,7 +1338,9 @@ fn ensure_table<'a>(doc: &'a mut DocumentMut, section: &str) -> &'a mut Table {
     if !doc.contains_table(section) {
         doc[section] = Item::Table(Table::new());
     }
-    doc[section].as_table_mut().unwrap()
+    doc[section]
+        .as_table_mut()
+        .expect("section was just inserted as Table")
 }
 
 fn set_str_arr(tbl: &mut Table, key: &str, items: &[String]) {
@@ -1292,7 +1509,8 @@ pub fn mutate_at(path: &Path, f: impl FnOnce(&mut UnifiedConfig)) -> Result<Unif
     let mut doc: DocumentMut = raw_existing
         .as_deref()
         .and_then(|r| r.parse::<DocumentMut>().ok())
-        .unwrap_or_else(|| DEFAULT_COMMENTED_TOML.parse::<DocumentMut>().unwrap());
+        .or_else(|| DEFAULT_COMMENTED_TOML.parse::<DocumentMut>().ok())
+        .unwrap_or_default();
     sync_struct_to_doc(&cfg, &mut doc);
     atomic_write_str(path, &doc.to_string())?;
     Ok(cfg)

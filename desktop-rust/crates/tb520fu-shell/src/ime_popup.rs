@@ -137,7 +137,8 @@ impl ImePopupState {
         self.cursor = 0;
         self.pos_inited = false;
         self.placed_above = false;
-        self.reveal.set_target(0.0);
+        self.last_cfg_key = None;
+        self.reveal.snap(0.0);
         self.dirty = true;
     }
 
@@ -352,9 +353,23 @@ impl ImePopupState {
         shm_caret: Option<ImeCaretRect>,
     ) -> (bool, bool, bool) {
         let active = self.is_active(touch_osk_shown);
-        let want_target = if active { 1.0 } else { 0.0 };
-        if (self.reveal.target - want_target).abs() > 0.01 {
-            self.reveal.set_target(want_target);
+        if !active {
+            // Dismiss immediately on candidate commit / focus loss instead of fading out an empty
+            // 168x48 glass card + full-strength compositor blur region for ~170ms.
+            let was_shown = self.reveal.pos > 0.0
+                || self.reveal.target > 0.0
+                || self.last_cfg_key.is_some()
+                || self.dirty;
+            self.reveal.snap(0.0);
+            self.pos_inited = false;
+            self.placed_above = false;
+            self.last_cfg_key = None;
+            self.dirty = false;
+            return (false, false, was_shown);
+        }
+
+        if (self.reveal.target - 1.0).abs() > 0.01 {
+            self.reveal.set_target(1.0);
             self.dirty = true;
         }
 
@@ -363,46 +378,37 @@ impl ImePopupState {
         let mut redraw = self.dirty || was_anim || still_anim;
         let mut reconfig = false;
 
-        if active {
-            let (tx, ty) =
-                self.compute_target_card_pos(screen_w, screen_h, shell_caret, shm_caret);
-            let jump = if self.pos_inited {
-                (tx - self.pos_x).hypot(ty - self.pos_y)
-            } else {
-                f32::MAX
-            };
-            if !self.pos_inited || jump > 220.0 {
+        let (tx, ty) =
+            self.compute_target_card_pos(screen_w, screen_h, shell_caret, shm_caret);
+        let jump = if self.pos_inited {
+            (tx - self.pos_x).hypot(ty - self.pos_y)
+        } else {
+            f32::MAX
+        };
+        if !self.pos_inited || jump > 220.0 {
+            self.pos_x = tx;
+            self.pos_y = ty;
+            self.pos_inited = true;
+        } else if jump > 0.5 {
+            let k = 1.0 - (-26.0 * dt).exp();
+            self.pos_x += (tx - self.pos_x) * k;
+            self.pos_y += (ty - self.pos_y) * k;
+            if (tx - self.pos_x).hypot(ty - self.pos_y) <= 0.6 {
                 self.pos_x = tx;
                 self.pos_y = ty;
-                self.pos_inited = true;
-            } else if jump > 0.5 {
-                let k = 1.0 - (-26.0 * dt).exp();
-                self.pos_x += (tx - self.pos_x) * k;
-                self.pos_y += (ty - self.pos_y) * k;
-                if (tx - self.pos_x).hypot(ty - self.pos_y) <= 0.6 {
-                    self.pos_x = tx;
-                    self.pos_y = ty;
-                }
-                redraw = true;
             }
+            redraw = true;
+        }
 
-            let next_ml = (self.pos_x - SHADOW_PAD).round().max(0.0) as i32;
-            let next_mt = (self.pos_y - SHADOW_PAD).round().max(0.0) as i32;
-            let key = (next_ml, next_mt, self.surf_w, self.surf_h);
-            if self.last_cfg_key != Some(key) {
-                self.margin_left = next_ml;
-                self.margin_top = next_mt;
-                self.last_cfg_key = Some(key);
-                reconfig = true;
-                redraw = true;
-            }
-        } else if !self.is_visible() {
-            self.pos_inited = false;
-            self.placed_above = false;
-            self.last_cfg_key = None;
-            let unmap = was_anim || self.dirty;
-            self.dirty = false;
-            return (false, false, unmap);
+        let next_ml = (self.pos_x - SHADOW_PAD).round().max(0.0) as i32;
+        let next_mt = (self.pos_y - SHADOW_PAD).round().max(0.0) as i32;
+        let key = (next_ml, next_mt, self.surf_w, self.surf_h);
+        if self.last_cfg_key != Some(key) {
+            self.margin_left = next_ml;
+            self.margin_top = next_mt;
+            self.last_cfg_key = Some(key);
+            reconfig = true;
+            redraw = true;
         }
 
         self.dirty = false;
@@ -480,7 +486,9 @@ impl ImePopupState {
         canvas.clear(Rgba::TRANSPARENT);
 
         let alpha = self.reveal.pos.clamp(0.0, 1.0);
-        if alpha <= 0.01 {
+        let has_pre = self.has_preedit_row();
+        let has_cand = self.has_cand_row();
+        if alpha <= 0.01 || (!has_pre && !has_cand) {
             return Vec::new();
         }
 
@@ -503,8 +511,6 @@ impl ImePopupState {
             canvas.stroke_round_rect(card, CARD_RADIUS, 1.0, pal.hair.with_alpha(alpha));
         }
 
-        let has_pre = self.has_preedit_row();
-        let has_cand = self.has_cand_row();
         let mut cy = card.y + PAD_Y;
         let inner_x = card.x + PAD_X;
         let inner_w = (card.w - PAD_X * 2.0).max(40.0);
@@ -789,5 +795,48 @@ mod tests {
             Some(FcitxCmd::KimpanelPage { next: true })
         ));
         assert!(p.prev_hit.is_none());
+    }
+
+    #[test]
+    fn commit_unmaps_immediately_without_empty_ghost_card() {
+        let mut p = sample_popup();
+        let mut text = TextEngine::new();
+        p.measure_layout(&mut text, 2.0, 1472.0);
+        let (reconf, rd, unmap) = p.tick(0.016, false, 1472.0, 920.0, None, None);
+        assert!(reconf && rd && !unmap);
+        p.reveal.snap(1.0);
+
+        // Simulate fcitx5 committing the chosen candidate
+        p.apply_event(KimpanelEvent::ShowAux(false));
+        p.apply_event(KimpanelEvent::ShowPreedit(false));
+        p.apply_event(KimpanelEvent::LookupTable {
+            labels: Vec::new(),
+            candidates: Vec::new(),
+            has_prev: false,
+            has_next: false,
+            cursor: -1,
+            layout: 0,
+        });
+        p.apply_event(KimpanelEvent::ShowLookupTable(false));
+
+        let (reconf2, rd2, unmap2) = p.tick(0.008, false, 1472.0, 920.0, None, None);
+        assert!(!reconf2);
+        assert!(!rd2);
+        assert!(unmap2, "commit must trigger immediate unmap on the same tick");
+        assert!(!p.is_visible());
+        assert!(!p.is_animating());
+
+        // Subsequent idle tick must be a no-op
+        let (reconf3, rd3, unmap3) = p.tick(0.008, false, 1472.0, 920.0, None, None);
+        assert!(!reconf3 && !rd3 && !unmap3);
+
+        // Defense-in-depth: even if render() were forced with alpha > 0, empty content draws nothing
+        p.reveal.snap(0.8);
+        let pal = Palette::for_skin(Skin::GlassLight);
+        let mut canvas = Canvas::new(p.surf_w * 2, p.surf_h * 2, 2.0);
+        let regions = p.render(&mut canvas, &mut text, &pal);
+        assert!(regions.is_empty());
+        assert!(canvas.instances.is_empty());
+        assert!(canvas.blur_rects.is_empty());
     }
 }

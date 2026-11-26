@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import { Theme, Icons } from "theme.slint";
+import { SectionTitle, Card, CardGap, Divider, SwitchRow } from "widgets.slint";
+
+export component AutostartPage inherits VerticalLayout {
+    in property <[string]> desktop-names: [];
+    in property <[bool]> desktop-enabled: [];
+    in property <[string]> service-names: [];
+    in property <[bool]> service-enabled: [];
+    in property <string> pulse-tag: "";
+
+    callback toggle-desktop(int, bool);
+    callback toggle-service(int, bool);
+
+    spacing: 0px;
+
+    SectionTitle { text: "桌面应用自启"; first: true; }
+    Card {
+        pulse: root.pulse-tag == "autostart";
+        VerticalLayout {
+            if root.desktop-names.length == 0 : Rectangle {
+                min-height: 44px;
+                Text { text: "暂无自启应用"; font-size: 12.5px; color: Theme.sub; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            for name[i] in root.desktop-names : VerticalLayout {
+                if i > 0 : Divider {}
+                SwitchRow {
+                    title: name;
+                    subtitle: "~/.config/autostart";
+                    checked: root.desktop-enabled[i];
+                    toggled(v) => { root.toggle-desktop(i, v); }
+                }
+            }
+        }
+    }
+    CardGap {}
+
+    SectionTitle { text: "用户服务自启"; }
+    Card {
+        VerticalLayout {
+            for name[i] in root.service-names : VerticalLayout {
+                if i > 0 : Divider {}
+                SwitchRow {
+                    title: name;
+                    subtitle: "systemd 用户服务";
+                    checked: root.service-enabled[i];
+                    toggled(v) => { root.toggle-service(i, v); }
+                }
+            }
+        }
+    }
+    CardGap {}
+}

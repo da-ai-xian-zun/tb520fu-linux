@@ -1,0 +1,14 @@
+[Unit]
+Description=TB520FU Side-by-Side Clipboard & Lazy File Sync (tablet)
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionUser=!@system
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tb520fu-clipd --peer 10.52.0.2:4243 --allow-ip 10.52.0.2
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target niri.service

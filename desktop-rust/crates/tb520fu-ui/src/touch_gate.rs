@@ -128,7 +128,12 @@ impl TouchGateShm {
             .create(true)
             .truncate(false)
             .open(p)?;
-        file.set_len(std::mem::size_of::<TouchGateRaw>() as u64)?;
+        let need_len = std::mem::size_of::<TouchGateRaw>() as u64;
+        // Only grow when smaller than TouchGateRaw; never shrink/truncate an already-mapped file
+        // (avoids SIGBUS on concurrent readers/writers).
+        if file.metadata()?.len() < need_len {
+            file.set_len(need_len)?;
+        }
         let raw = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -142,7 +147,9 @@ impl TouchGateShm {
         if raw == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
-        let ptr = NonNull::new(raw as *mut TouchGateRaw).unwrap();
+        let ptr = NonNull::new(raw as *mut TouchGateRaw).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Other, "mmap returned null pointer")
+        })?;
         Ok(Self { ptr })
     }
 
@@ -204,14 +211,31 @@ impl TouchGateShm {
     pub fn snapshot(&self) -> TouchGateSnapshot {
         let now_ns = Self::monotonic_ns();
         let r = self.raw();
-        let magic = r.magic.load(Ordering::Acquire);
-        let hb = r.heartbeat_ns.load(Ordering::Acquire);
+        // Multi-pass consistency check (ABI-compatible with patched Niri's 64-byte TouchGateRaw):
+        // retry up to 3 times if `heartbeat_ns` / `down_ns` / `up_ns` changed mid-read.
+        let mut magic = 0u64;
+        let mut hb = 0u64;
+        let mut down_ns = 0u64;
+        let mut up_ns = 0u64;
+        let mut flags = 0u64;
+        let mut last_hw_key_ns = 0u64;
+        for _ in 0..3 {
+            hb = r.heartbeat_ns.load(Ordering::Acquire);
+            magic = r.magic.load(Ordering::Acquire);
+            down_ns = r.down_ns.load(Ordering::Acquire);
+            up_ns = r.up_ns.load(Ordering::Acquire);
+            flags = r.flags.load(Ordering::Acquire);
+            last_hw_key_ns = r.last_hw_key_ns.load(Ordering::Acquire);
+            let hb2 = r.heartbeat_ns.load(Ordering::Acquire);
+            let down2 = r.down_ns.load(Ordering::Acquire);
+            let up2 = r.up_ns.load(Ordering::Acquire);
+            if hb2 == hb && down2 == down_ns && up2 == up_ns {
+                break;
+            }
+            std::hint::spin_loop();
+        }
         // Consider alive once Niri has initialized magic (remains valid across idle periods)
         let alive = magic == MAGIC && hb > 0;
-        let down_ns = r.down_ns.load(Ordering::Acquire);
-        let up_ns = r.up_ns.load(Ordering::Acquire);
-        let flags = r.flags.load(Ordering::Acquire);
-        let last_hw_key_ns = r.last_hw_key_ns.load(Ordering::Acquire);
         let meta = r.ime_caret_meta.load(Ordering::Acquire);
         let ime_caret = if alive && (meta & CARET_FLAG_VALID) != 0 {
             let packed = r.ime_caret_xywh.load(Ordering::Relaxed);

@@ -235,7 +235,7 @@ fn request_gpio_line(chip_fd: i32, offset: u32, flags: u64) -> Option<i32> {
     if rc < 0 {
         return None;
     }
-    let line_fd = i32::from_ne_bytes(req[588..592].try_into().unwrap());
+    let line_fd = i32::from_ne_bytes([req[588], req[589], req[590], req[591]]);
     (line_fd >= 0).then_some(line_fd)
 }
 

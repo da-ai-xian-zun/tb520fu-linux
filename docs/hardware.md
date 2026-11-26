@@ -42,7 +42,7 @@ hwdec=vaapi
 
 ## 音频
 
-- 六颗 Awinic AW88461 功放（主线风格 `aw88461` 驱动，复用主线 `aw88395_lib`）和两个内置麦克风通过 ALSA UCM 配置（[`audio/`](../audio/)）工作；内核原生支持 AudioReach/AW88461 S3 休眠与唤醒恢复（播流合盖也能正常休眠并续播）。
+- 音频内核栈保持上游 `v7.3.6` 原样并仅附带少量主题补丁（AudioReach TDM sink/source 与干净的 S3 挂起停图/放时钟恢复）。六颗 Awinic AW88461 功放（主线风格 `aw88461` 驱动，复用主线 `aw88395_lib` 并在 I2C probe 单次解析固件）和两个内置麦克风通过 ALSA UCM 配置（[`audio/`](../audio/)）工作，播流态合盖也能正常休眠、ADSP 深睡并在唤醒后续播。
 - 驱动层默认实施硬件衰减天花板保护（`min_atten_reg=128`，约 `-12 dB`）；[`system/`](../system/) 里同时配有 PipeWire 扬声器保护（软件音量不超过 0 dB，200 Hz 高通滤波）。
 - 支持蓝牙 LE Audio 耳机和 USB 声卡。
 

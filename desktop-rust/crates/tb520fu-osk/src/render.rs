@@ -79,8 +79,8 @@ impl OskRenderer {
         let u = m.u;
         let pal = &state.pal;
         let osk_tint = match pal.skin {
-            Skin::GlassDark => Rgba::rgba_f(22, 24, 30, 0.78),
-            Skin::GlassLight => Rgba::rgba_f(231, 234, 240, 0.80),
+            Skin::GlassDark => Rgba::rgba_f(22, 24, 30, 0.64),
+            Skin::GlassLight => Rgba::rgba_f(231, 234, 240, 0.66),
             Skin::SolidDark => Rgba::hex(0x232323),
             Skin::SolidLight => Rgba::hex(0xebedf1),
         };

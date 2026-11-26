@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { Theme, Icons, SuspendRow } from "theme.slint";
-import { SectionTitle, Card, CardGap, Divider, SwitchRow, SegmentedBar, SelectRow } from "widgets.slint";
+import { SectionTitle, Card, CardGap, Divider, SwitchRow, SegmentedBar, InlineSegRow, SelectRow, KeyValueRow } from "widgets.slint";
 
 export component PowerPage inherits VerticalLayout {
     in property <int> battery-pct: 90;
@@ -8,6 +8,9 @@ export component PowerPage inherits VerticalLayout {
     in property <string> battery-detail: "PD 电源直接向主板供电，电芯零充放电流";
     in property <bool> bypass-enabled: true;
     in property <bool> bypass-active: true;
+    in property <int> charge-limit-idx: 2;
+    in property <string> skin-temp: "—";
+    in property <string> cpu-temp: "—";
     in property <int> profile-idx: 1;
     in property <string> profile-detail: "";
     in property <bool> profile-throttled: false;
@@ -19,6 +22,7 @@ export component PowerPage inherits VerticalLayout {
     in property <string> pulse-tag: "";
 
     callback toggle-bypass(bool);
+    callback change-charge-limit(int);
     callback change-profile(int);
     callback toggle-keep-awake(bool);
     callback toggle-keep-awake-persist(bool);
@@ -74,13 +78,18 @@ export component PowerPage inherits VerticalLayout {
 
     Card {
         pulse: root.pulse-tag == "bypass";
-        SwitchRow {
-            has-icon: true;
-            icon: Icons.battery;
-            title: "90% 旁路供电";
-            subtitle: "充至 90% 后直接供电，延缓电池老化";
-            checked: root.bypass-enabled;
-            toggled(v) => { root.toggle-bypass(v); }
+        VerticalLayout {
+            InlineSegRow {
+                has-icon: true;
+                icon: Icons.battery;
+                title: "旁路停充阈值";
+                subtitle: root.charge-limit-idx == 3
+                    ? "旁路已关闭，电池正常充放至满电"
+                    : "充至该电量后转为直接供电，低于阈值 5% 时自动复充";
+                labels: ["80%", "85%", "90%", "关闭"];
+                selected: root.charge-limit-idx;
+                changed(i) => { root.change-charge-limit(i); }
+            }
         }
     }
 
@@ -103,6 +112,16 @@ export component PowerPage inherits VerticalLayout {
                 color: root.profile-throttled ? Theme.warn : Theme.sub;
                 wrap: word-wrap;
             }
+        }
+    }
+
+    SectionTitle { text: "温度"; }
+    Card {
+        pulse: root.pulse-tag == "temp";
+        VerticalLayout {
+            KeyValueRow { label: "皮肤温度"; value: root.skin-temp; }
+            Divider {}
+            KeyValueRow { label: "CPU 温度"; value: root.cpu-temp; }
         }
     }
 

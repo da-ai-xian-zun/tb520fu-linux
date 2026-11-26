@@ -9,15 +9,16 @@
 //! 2. **Dedicated `A520` sweet-spot housekeeping island (`cpu0-1 @ <= 1.344 GHz`)**: `policy0`
 //!    (2× in-order Cortex-A520) is locked to its `365 MHz .. 1.344 GHz` efficiency sweet spot
 //!    (`<= 64.9 mW`, `cost <= 4772`, strictly below the `1.46 GHz` DDR vote step; kernel
-//!    `cpufreq_get_pressure` scales its actual capacity to `136` / `13.3%`). `system.slice` daemons
-//!    and user housekeeping services (`wireplumber`, portals, keyring, `background.slice`) are
-//!    confined to `cpuset.cpus = 0-1`.
+//!    `cpufreq_get_pressure` scales its actual capacity to `136` / `13.3%`). `system.slice` daemons,
+//!    user housekeeping services (`wireplumber`, `pipewire`/`pipewire-pulse`, portals, keyring,
+//!    `tb520fu-clipd`, `waydroid-zui`, `lan-mouse`, unfocused `tb520fu-zui-wm`, `background.slice`)
+//!    are confined to `cpuset.cpus = 0-1`.
 //! 3. **Pure out-of-order desktop island (`cpu2-7`: `5× A720 + 1× X4`)**: interactive graphical
-//!    sessions (`session-*.scope`), `niri`, `pipewire`, `tb520fu-shell`, `tb520fu-osk`, and desktop
-//!    applications (`app-*.scope`, `foot-server.service`) run exclusively on `cpuset.cpus = 2-7` —
-//!    eliminating in-order `A520` straggler stalls in parallel thread pools (`WebRender`, `dav1d`,
-//!    `Rayon`, `Mesa`) while allowing `Gold+` (`cpu5-6`) to idle right at `499 MHz` (`uclamp.min=0`
-//!    at rest, boosted only on touch gestures).
+//!    sessions (`session-*.scope`), `niri`, `filter-chain`, `tb520fu-shell`, `tb520fu-osk`,
+//!    focused `tb520fu-zui-wm`, and desktop applications (`app-*.scope`, `foot-server.service`)
+//!    run exclusively on `cpuset.cpus = 2-7` — eliminating in-order `A520` straggler stalls in
+//!    parallel thread pools (`WebRender`, `dav1d`, `Rayon`, `Mesa`) while allowing `Gold+`
+//!    (`cpu5-6`) to idle right at `499 MHz` (`uclamp.min=0` at rest, boosted only on touch gestures).
 //! 4. **Mobile sandbox cage (L3 Waydroid)**: `/sys/fs/cgroup/lxc.payload.waydroid` keeps full 8-core
 //!    `cpuset.cpus = 0-7` (`sched_getaffinity` consistency); unfocused/screen-off state sets
 //!    `cpu.uclamp.max = 10.00` (herding Android background tasks onto `0-1`), while focused state
@@ -89,6 +90,15 @@ struct ProfileTuning {
     clusters: [ClusterLimits; 4],
     cpu_boost: bool,
     migration_cost_ns: u64,
+    /// `/proc/sys/kernel/sched_util_clamp_min_rt_default` (0..=1024).
+    /// Linux defaults this to `1024`, which forces every unpinned `SCHED_FIFO` kthread
+    /// (`gpu-worker`, `crtc_event:107`, `card1-crtc0`) onto `cpu7` (the only core with
+    /// `cap == 1024`) and spikes X4 Prime to `3.11 GHz` (`3.58 W` rail) >50% of the time even
+    /// during 30 Hz static music playback. Setting `0` in `PowerSaver`/`Balanced` (matching
+    /// Android GKI on SM8650) lets EAS place RT kthreads by real PELT util on `A520`/`A720`
+    /// (~100–160 mW saved, `policy7` stays 100% at `480 MHz`); `Performance` uses `256` (> A520
+    /// `cap=230`, < Gold+ `cap=752`) to bias RT kthreads onto A720 without waking X4.
+    rt_uclamp_min_default: u32,
     gpu_min_hz: u64,
     gpu_max_hz: u64,
     /// Sustained floor on `3d00000.gpu` while hardware video decode (`iris`) or high-rate frame
@@ -257,6 +267,7 @@ fn tuning_for(
             ],
             cpu_boost: false,
             migration_cost_ns: 500_000,
+            rt_uclamp_min_default: 0,
             gpu_min_hz: gpu_hw_min,
             gpu_max_hz: 578_000_000.min(gpu_hw_max).max(gpu_hw_min),
             gpu_media_min_hz: 310_000_000,
@@ -308,6 +319,7 @@ fn tuning_for(
             ],
             cpu_boost: true,
             migration_cost_ns: 250_000,
+            rt_uclamp_min_default: 0,
             gpu_min_hz: gpu_hw_min,
             gpu_max_hz: 834_000_000.min(gpu_hw_max).max(gpu_hw_min),
             gpu_media_min_hz: 366_000_000,
@@ -359,6 +371,7 @@ fn tuning_for(
             ],
             cpu_boost: true,
             migration_cost_ns: 200_000,
+            rt_uclamp_min_default: 256,
             gpu_min_hz: if bypass_workstation {
                 366_000_000
             } else {
@@ -731,7 +744,9 @@ const VIDEO_INPUT_HOLD_MS: u64 = 3_000;
 ///   va-driver GpuCopy + niri composition keep gpu-irq at 150-400+/s even for 30/60 fps
 ///   video, which would otherwise pin `120 Hz` forever and defeat the tiering.
 /// - Non-video desktop: `120 Hz` on recent input (`< IDLE_REFRESH_DOWN_MS`) or sustained
-///   animation/composition (`gpu_irq_hz >= 45`); `30 Hz` only on pure static idle.
+///   high-rate animation/composition (`gpu_irq_hz >= 85`); `30 Hz` on static idle or light
+///   `<=30 fps` `wl_shm` indicators (e.g. topbar media equalizer ~56 gpu-irq/s, which renders
+///   1:1 smoothly at 30 Hz without wasting ~0.8 W on 120 Hz panel scan).
 #[inline]
 pub fn compute_target_refresh_hz(
     profile: PowerProfile,
@@ -760,7 +775,7 @@ pub fn compute_target_refresh_hz(
         } else {
             60
         }
-    } else if since_input_ms < IDLE_REFRESH_DOWN_MS || gpu_irq_hz >= 45.0 {
+    } else if since_input_ms < IDLE_REFRESH_DOWN_MS || gpu_irq_hz >= 85.0 {
         120
     } else {
         30
@@ -1249,6 +1264,24 @@ impl SchedController {
         }
     }
 
+    /// Record virtual/remote input activity (Wayland virtual pointer/keyboard
+    /// that does not emit `/dev/input/event*`) with the same 120 Hz ramp and
+    /// interactive boost as local evdev input.
+    pub fn notify_remote_input(&self) {
+        let now = mono_ms();
+        let prev_ms = self.last_input_ms.swap(now, Ordering::Relaxed);
+        if is_panel_on() && self.seamless_vfp_active() {
+            if self.applied_refresh_hz.load(Ordering::Relaxed) != 120 {
+                let _ = self.request_refresh_hz(120, false);
+                self.pulse_interaction(160);
+            } else if now.saturating_sub(prev_ms) >= 400 {
+                self.pulse_interaction(140);
+            }
+        } else if now.saturating_sub(prev_ms) >= 400 && is_panel_on() {
+            self.pulse_interaction(140);
+        }
+    }
+
     pub fn set_waydroid_active(&self, active: bool) {
         let mut st = lock_unpoison(&self.inner);
         if st.waydroid_active != active {
@@ -1608,6 +1641,11 @@ fn apply_cpufreq_and_gpu(
         write_if_diff(mig_path, &tuning.migration_cost_ns.to_string());
     }
 
+    let rt_uclamp_path = Path::new("/proc/sys/kernel/sched_util_clamp_min_rt_default");
+    if rt_uclamp_path.exists() {
+        write_if_diff(rt_uclamp_path, &tuning.rt_uclamp_min_default.to_string());
+    }
+
     // 2. Adreno 750 GPU devfreq (`3d00000.gpu`)
     let gpu_dir = Path::new(GPU_DEVFREQ_DIR);
     if gpu_dir.exists() {
@@ -1648,13 +1686,15 @@ fn enable_subtree_controllers(cg_dir: &Path, wanted: &[&str]) {
 }
 
 /// Returns `true` if a `session.slice` unit belongs on the `2-7` pure out-of-order desktop island.
-/// Housekeeping units in `session.slice` (`wireplumber`, `gvfs`, `xdg-*`, `dbus`, `at-spi`) go to `0-1`.
+/// Housekeeping and audio-mix units in `session.slice` (`pipewire`, `pipewire-pulse`, `wireplumber`,
+/// `gvfs`, `xdg-*`, `dbus`, `at-spi`) go to `0-1` (`pipewire`'s `data-loop.0` runs `SCHED_RR prio=20`
+/// right alongside `qcom_apr`/`glink-smem` IRQs on `cpu0-1` with ~49–100 µs busy out of 10.67 ms
+/// and 0 xruns even at 99% A520 saturation, letting `policy2` Gold sleep 99% of the time).
+/// Heavy software DSP (`filter-chain.service`) stays on `2-7`.
 pub fn is_session_slice_desktop_unit(unit_name: &str) -> bool {
     matches!(
         unit_name,
         "niri.service"
-            | "pipewire.service"
-            | "pipewire-pulse.service"
             | "filter-chain.service"
             | "tb520fu-shell.service"
             | "tb520fu-osk.service"
@@ -1683,11 +1723,33 @@ pub fn is_app_slice_housekeeping_unit(unit_name: &str) -> bool {
         || unit_name.starts_with("gpg-agent")
         || unit_name.starts_with("mpris-")
         || unit_name.starts_with("tb520fu-idle")
+        || unit_name.starts_with("tb520fu-clipd")
+        || unit_name.starts_with("waydroid-zui")
+        || unit_name.starts_with("lan-mouse")
         || unit_name.starts_with("at-spi-")
         || unit_name.starts_with("obex")
         || unit_name.starts_with("tracker-")
         || unit_name.starts_with("localsearch-")
         || unit_name.starts_with("gsd-")
+}
+
+/// Resolve target `cpuset.cpus` for an `app.slice` child unit.
+/// `tb520fu-zui-wm.service` dynamically tracks `waydroid_fg`: when a ZUI Android window is focused
+/// it runs on `2-7` for low-latency 120 Hz DMABUF presentation & touch forwarding; when unfocused
+/// it drops to `0-1` so its 33 Hz `poll(30ms)` loop does not wake `cpu5` Gold+.
+pub fn app_slice_unit_cpus(unit_name: &str, waydroid_fg: bool) -> &'static str {
+    if unit_name == "tb520fu-zui-wm.service" {
+        return if waydroid_fg {
+            DESKTOP_BIG_CPUS
+        } else {
+            HOUSEKEEPING_CPUS
+        };
+    }
+    if is_app_slice_housekeeping_unit(unit_name) {
+        HOUSEKEEPING_CPUS
+    } else {
+        DESKTOP_BIG_CPUS
+    }
 }
 
 fn hash_dir_names(dir: &Path, h: &mut u64) {
@@ -1836,12 +1898,8 @@ fn apply_cgroups(
                                     let au_name = au.file_name();
                                     let au_str = au_name.to_string_lossy();
                                     if au_str.ends_with(".service") || au_str.ends_with(".scope") {
-                                        let target_cpus = if is_app_slice_housekeeping_unit(&au_str)
-                                        {
-                                            HOUSEKEEPING_CPUS
-                                        } else {
-                                            DESKTOP_BIG_CPUS
-                                        };
+                                        let target_cpus =
+                                            app_slice_unit_cpus(&au_str, waydroid_fg);
                                         write_if_diff(&au.path().join("cpuset.cpus"), target_cpus);
                                     }
                                 }
@@ -2582,6 +2640,7 @@ mod tests {
         assert_eq!(perf.clusters[0].max_khz, 1_344_000);
         assert_eq!(perf.clusters[1].max_khz, 3_148_800);
         assert_eq!(perf.clusters[3].max_khz, 3_302_400);
+        assert_eq!(perf.rt_uclamp_min_default, 256);
 
         // Balanced locks A520 at 1.34 GHz sweet spot and trims X4 ash zone at 3.11 GHz
         let bal = tuning_for(PowerProfile::Balanced, false, DEFAULT_GPU_BOUNDS_HZ);
@@ -2590,6 +2649,7 @@ mod tests {
         assert_eq!(bal.clusters[2].max_khz, 2_956_800);
         assert_eq!(bal.clusters[2].rate_limit_us, 1_000);
         assert_eq!(bal.clusters[3].max_khz, 3_110_400);
+        assert_eq!(bal.rt_uclamp_min_default, 0);
         assert_eq!(bal.l0_uclamp_min_pct, "0.00");
         assert_eq!(bal.waydroid_bg_uclamp_max_pct, "10.00");
         assert_eq!(bal.waydroid_fg_uclamp_min_pct, "15.00");
@@ -2600,12 +2660,14 @@ mod tests {
         assert_eq!(ps.clusters[1].max_khz, 2_323_200);
         assert_eq!(ps.clusters[2].max_khz, 2_438_400);
         assert_eq!(ps.clusters[3].max_khz, 2_169_600);
+        assert_eq!(ps.rt_uclamp_min_default, 0);
     }
 
     #[test]
     fn two_island_cgroup_unit_classification() {
         assert!(is_session_slice_desktop_unit("niri.service"));
-        assert!(is_session_slice_desktop_unit("pipewire.service"));
+        assert!(!is_session_slice_desktop_unit("pipewire.service"));
+        assert!(!is_session_slice_desktop_unit("pipewire-pulse.service"));
         assert!(is_session_slice_desktop_unit("filter-chain.service"));
         assert!(is_session_slice_desktop_unit("tb520fu-shell.service"));
         assert!(!is_session_slice_desktop_unit("wireplumber.service"));
@@ -2616,9 +2678,16 @@ mod tests {
         assert!(!is_app_slice_housekeeping_unit("foot-server.service"));
         assert!(is_app_slice_housekeeping_unit("dconf.service"));
         assert!(is_app_slice_housekeeping_unit("gnome-keyring-daemon.service"));
+        assert!(is_app_slice_housekeeping_unit("tb520fu-clipd.service"));
+        assert!(is_app_slice_housekeeping_unit("waydroid-zui.service"));
+        assert!(is_app_slice_housekeeping_unit("lan-mouse.service"));
         assert!(is_app_slice_housekeeping_unit(
             "app-org.gnome.Evolution\\x2dalarm\\x2dnotify@autostart.service"
         ));
+        assert_eq!(app_slice_unit_cpus("tb520fu-zui-wm.service", false), "0-1");
+        assert_eq!(app_slice_unit_cpus("tb520fu-zui-wm.service", true), "2-7");
+        assert_eq!(app_slice_unit_cpus("tb520fu-clipd.service", true), "0-1");
+        assert_eq!(app_slice_unit_cpus("foot-server.service", false), "2-7");
     }
 
     #[test]
@@ -2687,10 +2756,15 @@ mod tests {
             compute_target_refresh_hz(PowerProfile::Performance, false, 9_000, false, 0.0, 5.0, 30),
             120
         );
-        // Sustained animation/composition (>=45 IRQs/s) keeps 120 Hz even without input
+        // Sustained high-rate animation/composition (>=85 IRQs/s) keeps 120 Hz even without input
         assert_eq!(
             compute_target_refresh_hz(PowerProfile::Balanced, false, 20_000, false, 0.0, 120.0, 30),
             120
+        );
+        // Lightweight <=30 fps wl_shm indicator (~56 IRQs/s) after 15 s idle drops to 30 Hz
+        assert_eq!(
+            compute_target_refresh_hz(PowerProfile::Balanced, false, 20_000, false, 0.0, 56.0, 120),
+            30
         );
         // Static idle within the 15 s window stays 120 Hz (no 30 Hz cold start)
         assert_eq!(

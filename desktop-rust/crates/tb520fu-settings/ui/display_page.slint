@@ -121,6 +121,18 @@ export component DisplayPage inherits VerticalLayout {
     in property <bool> ext-enabled: true;
     in property <string> ext-mode-label: "";
     in property <int> ext-pos-idx: 2;
+    in property <int> gaps: 12;
+    in property <int> corner-radius: 8;
+    in property <bool> focus-ring: true;
+    in property <int> border-width: 2;
+    in property <int> border-color-idx: 0;
+    in property <int> animation-pct: 100;
+    in property <int> font-pct: 100;
+    in property <bool> show-power-w: true;
+    in property <bool> show-netspeed: false;
+    in property <bool> show-seconds: false;
+    in property <bool> show-battery-pct: true;
+    in property <bool> tray-collapse: false;
     in property <string> pulse-tag: "";
 
     callback change-skin(int);
@@ -143,6 +155,18 @@ export component DisplayPage inherits VerticalLayout {
     callback toggle-ext-enabled(bool);
     callback open-ext-mode-picker();
     callback change-ext-pos(int);
+    callback change-gaps(int);
+    callback change-corner-radius(int);
+    callback toggle-focus-ring(bool);
+    callback change-border-width(int);
+    callback change-border-color(int);
+    callback change-animation-pct(int);
+    callback change-font-pct(int);
+    callback toggle-show-power-w(bool);
+    callback toggle-show-netspeed(bool);
+    callback toggle-show-seconds(bool);
+    callback toggle-show-battery-pct(bool);
+    callback toggle-tray-collapse(bool);
 
     spacing: 0px;
 
@@ -264,6 +288,87 @@ export component DisplayPage inherits VerticalLayout {
                     }
                 }
             }
+        }
+    }
+
+    SectionTitle { text: "窗口外观"; }
+    Card {
+        pulse: root.pulse-tag == "window";
+        VerticalLayout {
+            SliderRow {
+                title: "平铺间距";
+                minimum: 0; maximum: 64; unit: "px";
+                value: root.gaps;
+                changed(v) => { root.change-gaps(v); }
+            }
+            Divider {}
+            SliderRow {
+                title: "窗口圆角";
+                minimum: 0; maximum: 48; unit: "px";
+                value: root.corner-radius;
+                changed(v) => { root.change-corner-radius(v); }
+            }
+            Divider {}
+            SwitchRow {
+                title: "聚焦环";
+                subtitle: "高亮当前聚焦窗口的边框";
+                checked: root.focus-ring;
+                toggled(v) => { root.toggle-focus-ring(v); }
+            }
+            Divider {}
+            SliderRow {
+                title: "聚焦边框宽度";
+                minimum: 0; maximum: 12; unit: "px";
+                value: root.border-width;
+                changed(v) => { root.change-border-width(v); }
+            }
+            Divider {}
+            HorizontalLayout {
+                padding-left: 16px; padding-right: 16px;
+                padding-top: 10px; padding-bottom: 10px;
+                spacing: 12px;
+                Text { horizontal-stretch: 1; text: "聚焦边框颜色"; font-size: 14px; font-weight: 500; color: Theme.ink; vertical-alignment: center; }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 6px;
+                    AccentDot { dot-color: #3b82f6; selected: root.border-color-idx == 0; clicked => { root.change-border-color(0); } }
+                    AccentDot { dot-color: #ef4444; selected: root.border-color-idx == 1; clicked => { root.change-border-color(1); } }
+                    AccentDot { dot-color: #10b981; selected: root.border-color-idx == 2; clicked => { root.change-border-color(2); } }
+                    AccentDot { dot-color: #f59e0b; selected: root.border-color-idx == 3; clicked => { root.change-border-color(3); } }
+                    AccentDot { dot-color: #8b5cf6; selected: root.border-color-idx == 4; clicked => { root.change-border-color(4); } }
+                    AccentDot { dot-color: #ec4899; selected: root.border-color-idx == 5; clicked => { root.change-border-color(5); } }
+                }
+            }
+            Divider {}
+            SliderRow {
+                title: "动画速度";
+                minimum: 25; maximum: 300; unit: "%";
+                value: root.animation-pct;
+                changed(v) => { root.change-animation-pct(v); }
+            }
+            Divider {}
+            SliderRow {
+                title: "全局字体缩放";
+                minimum: 80; maximum: 140; unit: "%";
+                value: root.font-pct;
+                changed(v) => { root.change-font-pct(v); }
+            }
+        }
+    }
+
+    SectionTitle { text: "顶栏显示项"; }
+    Card {
+        pulse: root.pulse-tag == "topbar";
+        VerticalLayout {
+            SwitchRow { title: "实时功耗"; subtitle: "顶栏显示充放电瓦数"; checked: root.show-power-w; toggled(v) => { root.toggle-show-power-w(v); } }
+            Divider {}
+            SwitchRow { title: "实时网速"; subtitle: "顶栏显示收发速率"; checked: root.show-netspeed; toggled(v) => { root.toggle-show-netspeed(v); } }
+            Divider {}
+            SwitchRow { title: "时钟秒数"; subtitle: "顶栏时钟显示到秒"; checked: root.show-seconds; toggled(v) => { root.toggle-show-seconds(v); } }
+            Divider {}
+            SwitchRow { title: "电量百分比"; subtitle: "顶栏显示电池数字"; checked: root.show-battery-pct; toggled(v) => { root.toggle-show-battery-pct(v); } }
+            Divider {}
+            SwitchRow { title: "折叠托盘图标"; subtitle: "托盘收进 +N 按钮，点按展开"; checked: root.tray-collapse; toggled(v) => { root.toggle-tray-collapse(v); } }
         }
     }
 

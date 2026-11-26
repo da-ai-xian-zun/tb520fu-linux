@@ -127,6 +127,35 @@ enum BgCmd {
     SetLocale(String),
     SetHostname(String),
     RebootAndroid,
+    // Wave 2
+    CcOp {
+        op: String,
+        idx: usize,
+    },
+    ShortcutEdit {
+        idx: usize,
+        combo: String,
+    },
+    ShortcutReset {
+        idx: usize,
+    },
+    ServiceCtl {
+        unit: String,
+        action: String,
+    },
+    AutostartDesktop {
+        idx: usize,
+        enabled: bool,
+    },
+    AutostartService {
+        idx: usize,
+        enabled: bool,
+    },
+    LinkRefreshLayout,
+    LinkSetLayout {
+        side_idx: Option<usize>,
+        output_idx: Option<usize>,
+    },
 }
 
 #[derive(Clone)]
@@ -230,6 +259,286 @@ fn show_toast(ui_weak: &slint::Weak<MainWindow>, msg: impl Into<String>) {
     });
 }
 
+// ===== Wave 2: link / container / autostart helpers =====
+
+fn systemctl_user(args: &[&str]) -> String {
+    std::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn home_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/home/debian"))
+}
+
+/// Fixed catalog of optional desktop user services (excludes core shell/audio bricks).
+const AUTOSTART_SERVICES: [&str; 5] = [
+    "lan-mouse.service",
+    "tb520fu-clipd.service",
+    "tb520fu-idle.service",
+    "foot-server.service",
+    "mpris-proxy.service",
+];
+
+fn autostart_service_list() -> Vec<String> {
+    let all = systemctl_user(&["list-unit-files", "--no-legend"]);
+    AUTOSTART_SERVICES
+        .iter()
+        .filter(|u| all.lines().any(|l| l.split_whitespace().next() == Some(*u)))
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn desktop_name_of(path: &std::path::Path) -> String {
+    if let Ok(txt) = std::fs::read_to_string(path) {
+        for line in txt.lines() {
+            if let Some(v) = line.strip_prefix("Name=") {
+                if !v.trim().is_empty() {
+                    return v.trim().to_string();
+                }
+            }
+        }
+    }
+    path.file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "应用".into())
+}
+
+/// Merged, name-sorted list of autostart desktop entries: (names, enabled, paths).
+fn autostart_desktop_list() -> (Vec<String>, Vec<bool>, Vec<std::path::PathBuf>) {
+    let base = home_dir().join(".config");
+    let en_dir = base.join("autostart");
+    let dis_dir = base.join("autostart-disabled");
+    let mut items: Vec<(String, bool, std::path::PathBuf)> = Vec::new();
+    for (dir, en) in [(&en_dir, true), (&dis_dir, false)] {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().map(|x| x == "desktop").unwrap_or(false) {
+                    items.push((desktop_name_of(&p), en, p));
+                }
+            }
+        }
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    let names = items.iter().map(|i| i.0.clone()).collect();
+    let enabled = items.iter().map(|i| i.1).collect();
+    let paths = items.into_iter().map(|i| i.2).collect();
+    (names, enabled, paths)
+}
+
+fn autostart_desktop_toggle(idx: usize, enabled: bool) {
+    let (_, _, paths) = autostart_desktop_list();
+    let Some(p) = paths.get(idx) else { return };
+    let base = home_dir().join(".config");
+    let target_dir = if enabled { base.join("autostart") } else { base.join("autostart-disabled") };
+    let _ = std::fs::create_dir_all(&target_dir);
+    if let Some(fname) = p.file_name() {
+        let _ = std::fs::rename(p, target_dir.join(fname));
+    }
+}
+
+const LINK_SIDES: [&str; 4] = ["left", "right", "top", "bottom"];
+
+#[derive(serde::Deserialize, Default, Clone)]
+struct LinkOutputGeom {
+    name: String,
+}
+
+#[derive(serde::Deserialize, Default, Clone)]
+struct LinkLayoutJson {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    peer_online: bool,
+    #[serde(default)]
+    tablet_side: String,
+    #[serde(default)]
+    laptop_output_filter: String,
+    #[serde(default)]
+    laptop_outputs: Vec<LinkOutputGeom>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct LinkLayoutCache {
+    side_idx: usize,
+    output_values: Vec<String>,
+    output_idx: usize,
+}
+
+impl Default for LinkLayoutCache {
+    fn default() -> Self {
+        Self {
+            side_idx: 1,
+            output_values: vec!["all".into()],
+            output_idx: 0,
+        }
+    }
+}
+
+fn link_side_to_idx(side: &str) -> usize {
+    LINK_SIDES.iter().position(|s| *s == side).unwrap_or(1)
+}
+
+fn link_layout_summary(side_idx: usize) -> &'static str {
+    match side_idx {
+        0 => "电脑左边缘 ⇄ 平板右边缘",
+        1 => "电脑右边缘 ⇄ 平板左边缘",
+        2 => "电脑上边缘 ⇄ 平板下边缘",
+        3 => "电脑下边缘 ⇄ 平板上边缘",
+        _ => "电脑右边缘 ⇄ 平板左边缘",
+    }
+}
+
+fn run_clipd_layout(args: &[&str]) -> Result<LinkLayoutJson, String> {
+    let bin = if std::path::Path::new("/usr/local/bin/tb520fu-clipd").is_file() {
+        "/usr/local/bin/tb520fu-clipd"
+    } else {
+        "tb520fu-clipd"
+    };
+    let out = std::process::Command::new(bin)
+        .arg("layout")
+        .arg("--json")
+        .args(args)
+        .output()
+        .map_err(|e| format!("无法执行 tb520fu-clipd: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: LinkLayoutJson = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("解析并肩布局响应失败: {e}"))?;
+    if !parsed.ok {
+        return Err(parsed
+            .error
+            .unwrap_or_else(|| "并肩布局同步失败".into()));
+    }
+    Ok(parsed)
+}
+
+fn apply_link_layout_to_ui(
+    ui_weak: &slint::Weak<MainWindow>,
+    cache: &Arc<Mutex<LinkLayoutCache>>,
+    info: LinkLayoutJson,
+) {
+    let side_idx = link_side_to_idx(&info.tablet_side);
+    let mut output_values: Vec<String> = vec!["all".into()];
+    let mut output_labels: Vec<SharedString> = vec![SharedString::from("全部外侧")];
+    for o in &info.laptop_outputs {
+        if !o.name.is_empty() && !output_values.iter().any(|v| v == &o.name) {
+            output_values.push(o.name.clone());
+            output_labels.push(SharedString::from(o.name.as_str()));
+        }
+    }
+    if !info.laptop_output_filter.is_empty()
+        && !output_values
+            .iter()
+            .any(|v| v == &info.laptop_output_filter)
+    {
+        output_values.push(info.laptop_output_filter.clone());
+        output_labels.push(SharedString::from(info.laptop_output_filter.as_str()));
+    }
+    let output_idx = if info.laptop_output_filter.is_empty() {
+        0
+    } else {
+        output_values
+            .iter()
+            .position(|v| v == &info.laptop_output_filter)
+            .unwrap_or(0)
+    };
+    let screen_tag = if !info.laptop_output_filter.is_empty() {
+        info.laptop_output_filter.clone()
+    } else if !info.laptop_outputs.is_empty() {
+        info.laptop_outputs
+            .iter()
+            .map(|o| o.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    } else {
+        "全部外侧".into()
+    };
+    if let Ok(mut g) = cache.lock() {
+        g.side_idx = side_idx;
+        g.output_values = output_values;
+        g.output_idx = output_idx;
+    }
+    let summary = SharedString::from(link_layout_summary(side_idx));
+    let screen_tag = SharedString::from(screen_tag);
+    let peer_online = info.peer_online;
+    let w = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = w.upgrade() {
+            ui.set_link_peer_online(peer_online);
+            ui.set_link_side_idx(side_idx as i32);
+            ui.set_link_output_labels(ModelRc::new(VecModel::from(output_labels)));
+            ui.set_link_output_idx(output_idx as i32);
+            ui.set_link_layout_summary(summary);
+            ui.set_link_laptop_screen_tag(screen_tag);
+            ui.set_link_layout_busy(false);
+        }
+    });
+}
+
+fn spawn_refresh_link_layout(
+    ui_weak: &slint::Weak<MainWindow>,
+    cache: &Arc<Mutex<LinkLayoutCache>>,
+) {
+    let w = ui_weak.clone();
+    let c = cache.clone();
+    tokio::task::spawn_blocking(move || match run_clipd_layout(&["show"]) {
+        Ok(info) => apply_link_layout_to_ui(&w, &c, info),
+        Err(_) => {
+            let w2 = w.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = w2.upgrade() {
+                    ui.set_link_peer_online(false);
+                    ui.set_link_layout_busy(false);
+                }
+            });
+        }
+    });
+}
+
+/// Gather link/container + autostart state and push to the UI (called from worker).
+fn refresh_service_pages(ui_weak: &slint::Weak<MainWindow>, active_page: &str) {
+    if active_page != "link" && active_page != "autostart" {
+        return;
+    }
+    let lan_active = systemctl_user(&["is-active", "lan-mouse.service"]) == "active";
+    let clip_active = systemctl_user(&["is-active", "tb520fu-clipd.service"]) == "active";
+    let zui_active = systemctl_user(&["is-active", "waydroid-zui.service"]) == "active";
+    let lan_enabled = systemctl_user(&["is-enabled", "lan-mouse.service"]) == "enabled";
+    let clip_enabled = systemctl_user(&["is-enabled", "tb520fu-clipd.service"]) == "enabled";
+    let (dnames, denabled, _) = autostart_desktop_list();
+    let snames = autostart_service_list();
+    let senabled: Vec<bool> = snames
+        .iter()
+        .map(|u| systemctl_user(&["is-enabled", u]) == "enabled")
+        .collect();
+    let w = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = w.upgrade() {
+            ui.set_lan_active(lan_active);
+            ui.set_clip_active(clip_active);
+            ui.set_zui_active(zui_active);
+            ui.set_lan_enabled(lan_enabled);
+            ui.set_clip_enabled(clip_enabled);
+            ui.set_as_desktop_names(ModelRc::new(VecModel::from(
+                dnames.into_iter().map(SharedString::from).collect::<Vec<_>>(),
+            )));
+            ui.set_as_desktop_enabled(ModelRc::new(VecModel::from(denabled)));
+            ui.set_as_service_names(ModelRc::new(VecModel::from(
+                snames.into_iter().map(SharedString::from).collect::<Vec<_>>(),
+            )));
+            ui.set_as_service_enabled(ModelRc::new(VecModel::from(senabled)));
+        }
+    });
+}
+
 fn apply_shell_prefs_to_ui(ui: &MainWindow, prefs: &ShellPrefsDto) {
     let is_light = prefs.is_light_skin();
     ui.set_light_skin(is_light);
@@ -317,6 +626,102 @@ fn apply_shell_prefs_to_ui(ui: &MainWindow, prefs: &ShellPrefsDto) {
         })
         .collect();
     ui.set_notif_apps(ModelRc::new(VecModel::from(app_rows)));
+
+    // Wave 2 — window appearance & topbar switches
+    ui.set_gaps(prefs.gaps as i32);
+    ui.set_corner_radius(prefs.corner_radius as i32);
+    ui.set_focus_ring(prefs.focus_ring);
+    ui.set_border_width(prefs.border_width as i32);
+    ui.set_border_color_idx(border_color_idx(&prefs.border_color));
+    ui.set_animation_pct((prefs.animation_speed * 100.0).round() as i32);
+    ui.set_font_pct((prefs.font_scale * 100.0).round() as i32);
+    ui.set_show_power_w(prefs.show_power_w);
+    ui.set_show_netspeed(prefs.show_netspeed);
+    ui.set_show_seconds(prefs.show_seconds);
+    ui.set_show_battery_pct(prefs.show_battery_pct);
+    ui.set_tray_collapse(prefs.tray_collapse);
+
+    // Wave 2 — power threshold & pen corner actions
+    ui.set_charge_limit_idx(charge_limit_idx(prefs.charge_limit));
+    let cl = corner_action_idx(&prefs.corner_left);
+    let cr = corner_action_idx(&prefs.corner_right);
+    ui.set_corner_left_idx(cl);
+    ui.set_corner_right_idx(cr);
+    ui.set_corner_left_label(CORNER_LABELS[cl as usize].into());
+    ui.set_corner_right_label(CORNER_LABELS[cr as usize].into());
+
+    // Wave 2 — control center tile editor models
+    let active: Vec<String> = prefs.cc_tiles.clone();
+    let active_labels: Vec<SharedString> =
+        active.iter().map(|id| cc_label(id).into()).collect();
+    let inactive: Vec<String> = tb520fu_sys::config::ALL_CC_TILE_IDS
+        .iter()
+        .filter(|id| !active.iter().any(|a| a == *id))
+        .map(|s| s.to_string())
+        .collect();
+    let inactive_labels: Vec<SharedString> =
+        inactive.iter().map(|id| cc_label(id).into()).collect();
+    ui.set_cc_active_ids(ModelRc::new(VecModel::from(
+        active.iter().map(|s| SharedString::from(s.clone())).collect::<Vec<_>>(),
+    )));
+    ui.set_cc_active_labels(ModelRc::new(VecModel::from(active_labels)));
+    ui.set_cc_inactive_ids(ModelRc::new(VecModel::from(
+        inactive.iter().map(|s| SharedString::from(s.clone())).collect::<Vec<_>>(),
+    )));
+    ui.set_cc_inactive_labels(ModelRc::new(VecModel::from(inactive_labels)));
+}
+
+/// Wave 2 focus-border preset palette (index ↔ hex).
+const BORDER_COLORS: [&str; 6] = [
+    "#3b82f6", "#ef4444", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899",
+];
+fn border_color_idx(hex: &str) -> i32 {
+    BORDER_COLORS
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case(hex.trim()))
+        .unwrap_or(0) as i32
+}
+fn charge_limit_idx(limit: u8) -> i32 {
+    match limit {
+        80 => 0,
+        85 => 1,
+        90 => 2,
+        _ => 3,
+    }
+}
+const CORNER_IDS: [&str; 5] = [
+    "none", "quick_note", "screenshot_annot", "console", "control_center",
+];
+const CORNER_LABELS: [&str; 5] = ["无动作", "快速便签", "截屏批注", "三列控制台", "控制中心"];
+fn corner_action_idx(id: &str) -> i32 {
+    CORNER_IDS.iter().position(|c| *c == id).unwrap_or(1) as i32
+}
+fn cc_label(id: &str) -> &'static str {
+    match id {
+        "auto_rotate" => "自动旋转",
+        "auto_brightness" => "自动亮度",
+        "keep_awake" => "屏幕常亮",
+        "high_refresh" => "高刷新率",
+        "bypass_power" => "旁路供电",
+        "dnd" => "勿扰",
+        "torch" => "手电筒",
+        "virtual_keyboard" => "屏幕键盘",
+        "standby_display" => "待机显示",
+        "night_light" => "护眼",
+        "reading_mode" => "阅读",
+        "dark_mode" => "深色",
+        "hdr" => "HDR",
+        "aspect_scale" => "等比缩放",
+        "mute" => "静音",
+        "screenshot_annot" => "截屏批注",
+        "screen_record" => "屏幕录制",
+        "quick_note" => "快速便签",
+        "pen_orb" => "悬浮球",
+        "pen_corners" => "底角手势",
+        "clipboard" => "剪贴板",
+        "lock_screen" => "锁屏",
+        _ => "未知磁贴",
+    }
 }
 
 fn apply_snapshot_to_ui(ui: &MainWindow, snap: &FullSnapshot) {
@@ -338,16 +743,36 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &FullSnapshot) {
     };
     ui.set_center_col_idx(center_idx);
 
+    // Wave 2 — shortcuts catalog (current combo = override or default)
+    let ov = &snap.niri_prefs.shortcut_overrides;
+    let cat = tb520fu_sys::config::SHORTCUT_CATALOG;
+    let sc_ids: Vec<SharedString> = cat.iter().map(|b| b.id.into()).collect();
+    let sc_labels: Vec<SharedString> = cat.iter().map(|b| b.label.into()).collect();
+    let sc_combos: Vec<SharedString> = cat
+        .iter()
+        .map(|b| {
+            let cur = ov.get(b.id).map(|s| s.as_str()).unwrap_or(b.default_combo);
+            (if cur.is_empty() { "已禁用" } else { cur }).into()
+        })
+        .collect();
+    let sc_hw: Vec<bool> = cat.iter().map(|b| b.props.contains("allow-when-locked")).collect();
+    ui.set_sc_ids(ModelRc::new(VecModel::from(sc_ids)));
+    ui.set_sc_labels(ModelRc::new(VecModel::from(sc_labels)));
+    ui.set_sc_combos(ModelRc::new(VecModel::from(sc_combos)));
+    ui.set_sc_hardware(ModelRc::new(VecModel::from(sc_hw)));
+
+    // Wave 2 — thermal readout
+    if let Some(d) = &snap.daemon {
+        ui.set_skin_temp(format!("{:.1}°C", d.skin_temp_c).into());
+        ui.set_cpu_temp(format!("{:.1}°C", d.cpu_temp_c).into());
+    }
+
     // Display scale & external monitor
     let cur_scale = snap.niri_out.dsi_scale;
     let s_idx = SCALE_CHOICES
         .iter()
         .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            ((*a - cur_scale).abs())
-                .partial_cmp(&((*b - cur_scale).abs()))
-                .unwrap()
-        })
+        .min_by(|(_, a), (_, b)| ((*a - cur_scale).abs()).total_cmp(&((*b - cur_scale).abs())))
         .map(|(i, _)| i as i32)
         .unwrap_or(2);
     ui.set_scale_idx(s_idx);
@@ -820,13 +1245,12 @@ async fn collect_full_snapshot(
         None => SystemSummary::default(),
     };
 
-    let audio = if refresh_audio_nodes || caches.audio.is_none() {
+    let audio = if refresh_audio_nodes {
         let full = audio::get_audio_state();
         caches.audio = Some(full.clone());
         full
-    } else {
+    } else if let Some(cached) = caches.audio.as_mut() {
         let levels = audio::read_default_levels_async().await;
-        let cached = caches.audio.as_mut().unwrap();
         if let Some(v) = levels.out_vol_pct {
             cached.out_vol_pct = v;
         }
@@ -840,14 +1264,22 @@ async fn collect_full_snapshot(
             cached.mic_muted = m;
         }
         cached.clone()
+    } else {
+        let full = audio::get_audio_state();
+        caches.audio = Some(full.clone());
+        full
     };
 
-    let default_apps = if refresh_default_apps || caches.default_apps.is_none() {
+    let default_apps = if refresh_default_apps {
         let fresh = default_apps::query_default_apps();
         caches.default_apps = Some(fresh.clone());
         fresh
+    } else if let Some(cached) = caches.default_apps.clone() {
+        cached
     } else {
-        caches.default_apps.clone().unwrap()
+        let fresh = default_apps::query_default_apps();
+        caches.default_apps = Some(fresh.clone());
+        fresh
     };
 
     let idle = power_idle::load_idle_config();
@@ -956,6 +1388,11 @@ fn spawn_backend_worker(
 
                 let mut caches = SnapshotCaches::new();
                 let mut active_page = initial_page.clone();
+                let link_layout_cache = Arc::new(Mutex::new(LinkLayoutCache::default()));
+                if active_page == "link" {
+                    refresh_service_pages(&ui_weak, &active_page);
+                    spawn_refresh_link_layout(&ui_weak, &link_layout_cache);
+                }
 
                 let snap0 = collect_full_snapshot(
                     sys_bus.as_ref(),
@@ -992,6 +1429,7 @@ fn spawn_backend_worker(
                 let mut def_apps_state = snap0.default_apps;
                 let mut tick = tokio::time::interval(Duration::from_millis(2500));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut link_tick_count: u32 = 0;
 
                 loop {
                     tokio::select! {
@@ -1029,6 +1467,13 @@ fn spawn_backend_worker(
                                     apply_snapshot_to_ui(&ui, &snap);
                                 }
                             });
+                            refresh_service_pages(&ui_weak, &active_page);
+                            if active_page == "link" {
+                                link_tick_count = link_tick_count.wrapping_add(1);
+                                if link_tick_count % 3 == 0 {
+                                    spawn_refresh_link_layout(&ui_weak, &link_layout_cache);
+                                }
+                            }
                         }
                         Some(prompt) = prompt_rx.recv() => {
                             *pair_reply_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(prompt.responder);
@@ -1066,6 +1511,12 @@ fn spawn_backend_worker(
                                     refresh_audio_nodes = p == "sound";
                                     refresh_default_apps = p == "sys";
                                     need_refresh = p == "wifi" || p == "bt" || p == "sys" || p == "notif" || p == "sound";
+                                    if p == "link" || p == "autostart" {
+                                        refresh_service_pages(&ui_weak, &p);
+                                    }
+                                    if p == "link" {
+                                        spawn_refresh_link_layout(&ui_weak, &link_layout_cache);
+                                    }
                                 }
                                 BgCmd::SetShellPref { key, val_json, toast } => {
                                     if let Some(sb) = &ses_bus {
@@ -1075,6 +1526,194 @@ fn spawn_backend_worker(
                                             }
                                         }
                                     }
+                                }
+                                BgCmd::CcOp { op, idx } => {
+                                    if let Ok(cfg) = tb520fu_sys::config::mutate(|c| {
+                                        let mut tiles = c.control_center.tiles.clone();
+                                        let inactive: Vec<String> = tb520fu_sys::config::ALL_CC_TILE_IDS
+                                            .iter()
+                                            .filter(|id| !tiles.iter().any(|a| a == *id))
+                                            .map(|s| s.to_string())
+                                            .collect();
+                                        match op.as_str() {
+                                            "up" if idx > 0 && idx < tiles.len() => tiles.swap(idx, idx - 1),
+                                            "down" if idx + 1 < tiles.len() => tiles.swap(idx, idx + 1),
+                                            "remove" if tiles.len() > 1 && idx < tiles.len() => { tiles.remove(idx); }
+                                            "add" if idx < inactive.len() => tiles.push(inactive[idx].clone()),
+                                            "reset" => tiles = tb520fu_sys::config::ALL_CC_TILE_IDS[..8].iter().map(|s| s.to_string()).collect(),
+                                            _ => {}
+                                        }
+                                        c.control_center.tiles = tiles;
+                                    }) {
+                                        let dto = ShellPrefsDto::from_unified(&cfg);
+                                        let w = ui_weak.clone();
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(ui) = w.upgrade() {
+                                                apply_shell_prefs_to_ui(&ui, &dto);
+                                            }
+                                        });
+                                        if op == "reset" {
+                                            show_toast(&ui_weak, "已恢复默认磁贴");
+                                        }
+                                    }
+                                }
+                                BgCmd::ShortcutEdit { idx, combo } => {
+                                    let cat = tb520fu_sys::config::SHORTCUT_CATALOG;
+                                    if let Some(b) = cat.get(idx) {
+                                        let trimmed = combo.trim().to_string();
+                                        if !trimmed.is_empty() && !tb520fu_sys::config::is_valid_combo(&trimmed) {
+                                            show_toast(&ui_weak, "快捷键格式无效，例如 Mod+X");
+                                        } else {
+                                            let id = b.id.to_string();
+                                            let default = b.default_combo.to_string();
+                                            let _ = tb520fu_sys::config::mutate(|c| {
+                                                if trimmed.is_empty() {
+                                                    c.shortcuts.overrides.insert(id.clone(), String::new());
+                                                } else if trimmed == default {
+                                                    c.shortcuts.overrides.remove(&id);
+                                                } else {
+                                                    c.shortcuts.overrides.insert(id.clone(), trimmed.clone());
+                                                }
+                                            });
+                                            need_refresh = true;
+                                            show_toast(&ui_weak, if trimmed.is_empty() { "快捷键已禁用" } else { "快捷键已更新" });
+                                        }
+                                    }
+                                }
+                                BgCmd::ShortcutReset { idx } => {
+                                    if let Some(b) = tb520fu_sys::config::SHORTCUT_CATALOG.get(idx) {
+                                        let id = b.id.to_string();
+                                        let _ = tb520fu_sys::config::mutate(|c| { c.shortcuts.overrides.remove(&id); });
+                                        need_refresh = true;
+                                        show_toast(&ui_weak, "已恢复默认快捷键");
+                                    }
+                                }
+                                BgCmd::ServiceCtl { unit, action } => {
+                                    let is_zui = unit == "waydroid-zui.service";
+                                    if is_zui {
+                                        let w = ui_weak.clone();
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(ui) = w.upgrade() {
+                                                ui.set_zui_busy(true);
+                                            }
+                                        });
+                                    }
+                                    let w = ui_weak.clone();
+                                    let ap = active_page.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let ok = std::process::Command::new("systemctl")
+                                            .args(["--user", &action, &unit])
+                                            .output()
+                                            .map(|o| o.status.success())
+                                            .unwrap_or(false);
+                                        if is_zui {
+                                            let w2 = w.clone();
+                                            let _ = slint::invoke_from_event_loop(move || {
+                                                if let Some(ui) = w2.upgrade() {
+                                                    ui.set_zui_busy(false);
+                                                }
+                                            });
+                                        }
+                                        if action == "start" || action == "stop" {
+                                            let verb = if action == "start" { "启动" } else { "停止" };
+                                            let msg = if ok {
+                                                format!("已{verb} {unit}")
+                                            } else {
+                                                format!("{verb} {unit} 失败")
+                                            };
+                                            show_toast(&w, msg);
+                                        }
+                                        refresh_service_pages(&w, &ap);
+                                    });
+                                }
+                                BgCmd::AutostartDesktop { idx, enabled } => {
+                                    autostart_desktop_toggle(idx, enabled);
+                                    refresh_service_pages(&ui_weak, &active_page);
+                                }
+                                BgCmd::AutostartService { idx, enabled } => {
+                                    if let Some(unit) = autostart_service_list().get(idx) {
+                                        let action = if enabled { "enable" } else { "disable" };
+                                        let _ = std::process::Command::new("systemctl")
+                                            .args(["--user", action, unit])
+                                            .output();
+                                    }
+                                    refresh_service_pages(&ui_weak, &active_page);
+                                }
+                                BgCmd::LinkRefreshLayout => {
+                                    need_refresh = false;
+                                    let w = ui_weak.clone();
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        if let Some(ui) = w.upgrade() {
+                                            ui.set_link_layout_busy(true);
+                                        }
+                                    });
+                                    spawn_refresh_link_layout(&ui_weak, &link_layout_cache);
+                                }
+                                BgCmd::LinkSetLayout {
+                                    side_idx,
+                                    output_idx,
+                                } => {
+                                    need_refresh = false;
+                                    let (target_side_idx, target_output) = {
+                                        let g = link_layout_cache
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let s = side_idx.unwrap_or(g.side_idx).min(3);
+                                        let o_idx = output_idx.unwrap_or(g.output_idx);
+                                        let out_val = g
+                                            .output_values
+                                            .get(o_idx)
+                                            .cloned()
+                                            .unwrap_or_else(|| "all".into());
+                                        (s, out_val)
+                                    };
+                                    let side_str = LINK_SIDES[target_side_idx];
+                                    let w = ui_weak.clone();
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        if let Some(ui) = w.upgrade() {
+                                            ui.set_link_layout_busy(true);
+                                        }
+                                    });
+                                    let w = ui_weak.clone();
+                                    let c = link_layout_cache.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        match run_clipd_layout(&[
+                                            "set",
+                                            side_str,
+                                            "--output",
+                                            &target_output,
+                                        ]) {
+                                            Ok(info) => {
+                                                apply_link_layout_to_ui(&w, &c, info);
+                                                let out_txt = if target_output == "all" {
+                                                    "全部外侧".to_string()
+                                                } else {
+                                                    target_output
+                                                };
+                                                show_toast(
+                                                    &w,
+                                                    format!(
+                                                        "已同步双端位置：{} · {}",
+                                                        link_layout_summary(target_side_idx),
+                                                        out_txt
+                                                    ),
+                                                );
+                                            }
+                                            Err(err) => {
+                                                show_toast(&w, format!("切换失败：{err}"));
+                                                if let Ok(info) = run_clipd_layout(&["show"]) {
+                                                    apply_link_layout_to_ui(&w, &c, info);
+                                                } else {
+                                                    let w2 = w.clone();
+                                                    let _ = slint::invoke_from_event_loop(move || {
+                                                        if let Some(ui) = w2.upgrade() {
+                                                            ui.set_link_layout_busy(false);
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    });
                                 }
                                 BgCmd::ToggleAppNotif { app_name, enabled } => {
                                     if let Some(sb) = &ses_bus {
@@ -1939,6 +2578,183 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         });
     }
+
+    // ===== Wave 2 callbacks =====
+    {
+        let tx = cmd_tx.clone();
+        ui.on_change_gaps(move |v| {
+            let _ = tx.send(BgCmd::SetShellPref { key: "gaps".into(), val_json: v.to_string(), toast: None });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_change_corner_radius(move |v| {
+            let _ = tx.send(BgCmd::SetShellPref { key: "corner_radius".into(), val_json: v.to_string(), toast: None });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_toggle_focus_ring(move |v| {
+            let _ = tx.send(BgCmd::SetShellPref { key: "focus_ring".into(), val_json: v.to_string(), toast: None });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_change_border_width(move |v| {
+            let _ = tx.send(BgCmd::SetShellPref { key: "border_width".into(), val_json: v.to_string(), toast: None });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_change_border_color(move |i| {
+            let hex = BORDER_COLORS.get(i as usize).copied().unwrap_or("#3b82f6");
+            let _ = tx.send(BgCmd::SetShellPref { key: "border_color".into(), val_json: format!("\"{hex}\""), toast: None });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_change_animation_pct(move |v| {
+            let _ = tx.send(BgCmd::SetShellPref { key: "animation_speed".into(), val_json: format!("{:.2}", v as f32 / 100.0), toast: None });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_change_font_pct(move |v| {
+            let _ = tx.send(BgCmd::SetShellPref { key: "font_scale".into(), val_json: format!("{:.2}", v as f32 / 100.0), toast: None });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_toggle_show_power_w(move |v| {
+            let _ = tx.send(BgCmd::SetShellPref { key: "show_power_w".into(), val_json: v.to_string(), toast: None });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_toggle_show_netspeed(move |v| {
+            let _ = tx.send(BgCmd::SetShellPref { key: "show_netspeed".into(), val_json: v.to_string(), toast: None });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_toggle_show_seconds(move |v| {
+            let _ = tx.send(BgCmd::SetShellPref { key: "show_seconds".into(), val_json: v.to_string(), toast: None });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_toggle_show_battery_pct(move |v| {
+            let _ = tx.send(BgCmd::SetShellPref { key: "show_battery_pct".into(), val_json: v.to_string(), toast: None });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_toggle_tray_collapse(move |v| {
+            let _ = tx.send(BgCmd::SetShellPref { key: "tray_collapse".into(), val_json: v.to_string(), toast: None });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_change_charge_limit(move |i| {
+            let limit = [80u8, 85, 90, 100].get(i as usize).copied().unwrap_or(90);
+            let _ = tx.send(BgCmd::SetShellPref { key: "charge_limit".into(), val_json: limit.to_string(), toast: Some("旁路停充阈值已更新".into()) });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_change_corner_left(move |i| {
+            let id = CORNER_IDS.get(i as usize).copied().unwrap_or("quick_note");
+            let _ = tx.send(BgCmd::SetShellPref { key: "corner_left".into(), val_json: format!("\"{id}\""), toast: None });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_change_corner_right(move |i| {
+            let id = CORNER_IDS.get(i as usize).copied().unwrap_or("screenshot_annot");
+            let _ = tx.send(BgCmd::SetShellPref { key: "corner_right".into(), val_json: format!("\"{id}\""), toast: None });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_cc_move_up(move |i| { let _ = tx.send(BgCmd::CcOp { op: "up".into(), idx: i as usize }); });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_cc_move_down(move |i| { let _ = tx.send(BgCmd::CcOp { op: "down".into(), idx: i as usize }); });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_cc_remove(move |i| { let _ = tx.send(BgCmd::CcOp { op: "remove".into(), idx: i as usize }); });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_cc_add(move |i| { let _ = tx.send(BgCmd::CcOp { op: "add".into(), idx: i as usize }); });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_cc_reset(move || { let _ = tx.send(BgCmd::CcOp { op: "reset".into(), idx: 0 }); });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_submit_shortcut(move |idx, combo| {
+            if idx >= 0 {
+                let _ = tx.send(BgCmd::ShortcutEdit { idx: idx as usize, combo: combo.to_string() });
+            }
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_sc_reset(move |i| { let _ = tx.send(BgCmd::ShortcutReset { idx: i as usize }); });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_link_start(move |u| { let _ = tx.send(BgCmd::ServiceCtl { unit: u.to_string(), action: "start".into() }); });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_link_stop(move |u| { let _ = tx.send(BgCmd::ServiceCtl { unit: u.to_string(), action: "stop".into() }); });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_toggle_lan_enabled(move |v| { let _ = tx.send(BgCmd::ServiceCtl { unit: "lan-mouse.service".into(), action: if v { "enable".into() } else { "disable".into() } }); });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_toggle_clip_enabled(move |v| { let _ = tx.send(BgCmd::ServiceCtl { unit: "tb520fu-clipd.service".into(), action: if v { "enable".into() } else { "disable".into() } }); });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_change_link_side(move |i| {
+            let _ = tx.send(BgCmd::LinkSetLayout {
+                side_idx: Some(i.max(0) as usize),
+                output_idx: None,
+            });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_change_link_output(move |i| {
+            let _ = tx.send(BgCmd::LinkSetLayout {
+                side_idx: None,
+                output_idx: Some(i.max(0) as usize),
+            });
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_refresh_link_layout(move || {
+            let _ = tx.send(BgCmd::LinkRefreshLayout);
+        });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_toggle_desktop_autostart(move |i, v| { let _ = tx.send(BgCmd::AutostartDesktop { idx: i as usize, enabled: v }); });
+    }
+    {
+        let tx = cmd_tx.clone();
+        ui.on_toggle_service_autostart(move |i, v| { let _ = tx.send(BgCmd::AutostartService { idx: i as usize, enabled: v }); });
+    }
+
     {
         let tx = cmd_tx.clone();
         ui.on_change_presets(move |i| {

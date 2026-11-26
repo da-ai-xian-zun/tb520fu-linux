@@ -10,6 +10,7 @@ Conflicts=tb520fu-mute-led.service
 Type=simple
 Slice=session.slice
 ExecStart=/usr/local/bin/tb520fu-shell
+KillMode=process
 Restart=always
 RestartSec=1
 

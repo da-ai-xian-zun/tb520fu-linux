@@ -19,10 +19,10 @@ output "PNP(XMI) Mi Monitor Unknown" {
 prefer-no-csd
 
 blur {
-    passes 4
-    offset 3.5
+    passes 3
+    offset 4.2
     noise 0.015
-    saturation 1.35
+    saturation 1.40
 }
 
 overview {
@@ -93,13 +93,18 @@ layout {
 }
 
 // Live compositor Dual-Kawase blur for TB520FU Liquid Glass layer surfaces (`tb520fu-bar`,
-// `tb520fu-curtain`, `tb520fu-osk`, `tb520fu-tools`, `tb520fu-osd`) is driven per-frame via
-// `ext-background-effect-v1` `set_blur_region` subregions.
-// Do NOT add `layer-rule { background-effect { blur true / xray true } }`: in Niri, setting
-// `blur true` or `xray true` in `layer-rule` forces a full-screen effect across the entire layer
-// geometry whenever `blur_region` is unset (causing full-screen blur flashes or hiding windows
-// behind transparent overlay layers like `tb520fu-tools`). Niri automatically enables xray blur
-// strictly inside non-empty `ext-background-effect-v1` subregions with zero `layer-rule`.
+// `tb520fu-curtain`, `tb520fu-osk`, `tb520fu-tools`, `tb520fu-osd`, `tb520fu-ime-popup`) is
+// driven per-frame strictly inside non-empty `ext-background-effect-v1` `set_blur_region`
+// subregions. Never set `blur true` or `xray true` in `layer-rule` (doing so falls back to
+// blurring the full layer geometry when `blur_region` is unset). Setting `xray false` alone
+// keeps `options.is_visible() == false` whenever `blur_region` is empty, while letting floating
+// glass overlays blur real application windows directly behind them instead of wallpaper xray.
+layer-rule {
+    match namespace="^tb520fu-(curtain|tools|osd|ime-popup|osk)$"
+    background-effect {
+        xray false
+    }
+}
 
 // Start fcitx5 IM daemon; tb520fu-shell (which hosts the unified 3-in-1 OSK + caret-following
 // Pinyin candidate bar) runs via systemd user unit (with fallback spawn-sh-at-startup).
@@ -127,6 +132,8 @@ binds {
     Mod+A       hotkey-overlay-title="打开控制中心"            { spawn "tb520fu-shell" "control-center"; }
     Mod+N       hotkey-overlay-title="打开通知中心"            { spawn "tb520fu-shell" "notifications"; }
     Mod+Shift+S hotkey-overlay-title="截屏手写批注"            { spawn "tb520fu-shell" "annot"; }
+    Mod+Shift+R hotkey-overlay-title="开始或停止录屏"          { spawn "tb520fu-shell" "record"; }
+    Mod+Shift+V hotkey-overlay-title="剪贴板历史"              { spawn "tb520fu-shell" "clipboard"; }
     Mod+Shift+N hotkey-overlay-title="快速便签"                { spawn "tb520fu-shell" "quicknote"; }
     Mod+K       hotkey-overlay-title="切换屏幕键盘"            { spawn "tb520fu-osk" "toggle"; }
     Mod+I       hotkey-overlay-title="打开系统设置"            { spawn "tb520fu-settings"; }

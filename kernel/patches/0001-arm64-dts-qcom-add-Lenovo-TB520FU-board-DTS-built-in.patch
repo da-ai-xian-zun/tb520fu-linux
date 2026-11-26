@@ -1,24 +1,25 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: TB520FU Port <tb520fu@local>
-Date: Sun, 22 Nov 2026 07:15:49 -0500
-Subject: [PATCH 01/11] arm64: dts: qcom: add Lenovo TB520FU board DTS,
- built-in FDT and boot marks
+From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:00:00 +0000
+Subject: [PATCH] arm64: dts: qcom: add Lenovo TB520FU board DTS, built-in FDT
+ and boot_marks
 
-Board DTS for Lenovo Yoga Pad Pro 12.7 (TB520FU, SM8650) with dynamic
-hardware BWMON CPU-DDR interconnects, 4-tier EAS CPU capacities, Adreno 750
-undervolted OPP table, panel VDD/VCI rails, and cleaned up audio/regulators.
+Add Lenovo Yoga Pad Pro 12.7 (TB520FU) SM8650 board DTS (upstream-style
+TDM audio clocks/slots, BWMON CPU-DDR decoupling, 4-stage EAS, Adreno 750
+undervolted OPPs, panel L11B/L13B regulators, shared AW88461 reset
+regulators), TB321FU reference DTS, built-in FDT and boot_marks.
 ---
  arch/arm64/Kconfig                            |   50 +
  arch/arm64/boot/dts/qcom/Makefile             |    2 +
  .../boot/dts/qcom/sm8650-lenovo-tb321fu.dts   | 1854 ++++++++++
- .../boot/dts/qcom/sm8650-lenovo-tb520fu.dts   | 3104 +++++++++++++++++
+ .../boot/dts/qcom/sm8650-lenovo-tb520fu.dts   | 3118 +++++++++++++++++
  arch/arm64/kernel/Makefile                    |    4 +
  arch/arm64/kernel/boot_marks.c                |  108 +
  arch/arm64/kernel/builtin_fdt.S               |   23 +
  arch/arm64/kernel/setup.c                     |   97 +-
  include/linux/boot_marks.h                    |   26 +
  init/main.c                                   |    8 +
- 10 files changed, 5274 insertions(+), 2 deletions(-)
+ 10 files changed, 5288 insertions(+), 2 deletions(-)
  create mode 100644 arch/arm64/boot/dts/qcom/sm8650-lenovo-tb321fu.dts
  create mode 100644 arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts
  create mode 100644 arch/arm64/kernel/boot_marks.c
@@ -26,10 +27,10 @@ undervolted OPP table, panel VDD/VCI rails, and cleaned up audio/regulators.
  create mode 100644 include/linux/boot_marks.h
 
 diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
-index cab741a69..f015b2c15 100644
+index 70994918f..9cebb5989 100644
 --- a/arch/arm64/Kconfig
 +++ b/arch/arm64/Kconfig
-@@ -2503,6 +2503,56 @@ config ARM64_CONTPTE
+@@ -2504,6 +2504,56 @@ config ARM64_CONTPTE
  	  bit, for any mappings that meet the size and alignment requirements.
  	  This reduces TLB pressure and improves performance.
  
@@ -101,7 +102,7 @@ index 1c86e7e98..ab3764cce 100644
  sm8650-hdk-display-card-rear-camera-card-dtbs	:= sm8650-hdk.dtb sm8650-hdk-display-card.dtbo sm8650-hdk-rear-camera-card.dtbo
 diff --git a/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb321fu.dts b/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb321fu.dts
 new file mode 100644
-index 000000000..29a22770c
+index 000000000..f58f90bcb
 --- /dev/null
 +++ b/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb321fu.dts
 @@ -0,0 +1,1854 @@
@@ -1961,10 +1962,10 @@ index 000000000..29a22770c
 +/* Keep UART14 enabled for WCN7850 Bluetooth bring-up. */
 diff --git a/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts b/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts
 new file mode 100644
-index 000000000..57e6509b2
+index 000000000..5e591c9cf
 --- /dev/null
 +++ b/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts
-@@ -0,0 +1,3104 @@
+@@ -0,0 +1,3118 @@
 +// SPDX-License-Identifier: BSD-3-Clause
 +/*
 + * Device Tree for Lenovo Yoga Pad Pro 12.7 / Yoga Tab Plus (TB520FU, "Lapis")
@@ -2209,6 +2210,16 @@ index 000000000..57e6509b2
 +
 +			cpu {
 +				sound-dai = <&q6apmbedai SECONDARY_TDM_RX_0>;
++
++				/*
++				 * 8 x 32-bit slots per frame as on the stock
++				 * firmware; the stereo stream goes out in slots
++				 * 0 and 1 and each PA's ACF profile picks its
++				 * channel.
++				 */
++				dai-tdm-slot-num = <8>;
++				dai-tdm-slot-width = <32>;
++				dai-tdm-slot-rx-mask = <1 1 0 0 0 0 0 0>;
 +			};
 +
 +			codec {
@@ -2279,6 +2290,9 @@ index 000000000..57e6509b2
 +		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
 +		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
 +		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
++		/* stock DT: qcom,msm-mbhc-hphl-swh = <0>, qcom,msm-mbhc-gnd-swh = <0> */
++		qcom,hphl-jack-type-normally-closed;
++		qcom,ground-jack-type-normally-closed;
 +		qcom,rx-device = <&wcd_rx>;
 +		qcom,tx-device = <&wcd_tx>;
 +
@@ -4826,18 +4840,19 @@ index 000000000..57e6509b2
 +};
 +
 +&q6apmbedai {
-+	clocks = <&q6prmcc LPASS_CLK_ID_SEC_TDM_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
-+		 <&q6prmcc LPASS_CLK_ID_SEC_TDM_EBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
-+		 <&q6prmcc LPASS_CLK_ID_SEC_MI2S_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
-+		 <&q6prmcc LPASS_CLK_ID_SEC_MI2S_EBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
-+		 <&q6prmcc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
-+		 <&q6prmcc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
-+	clock-names = "sec-tdm-ibit",
-+		      "sec-tdm-ebit",
-+		      "sec-mi2s-ibit",
-+		      "sec-mi2s-ebit",
-+		      "lpass-macro",
-+		      "lpass-dcodec";
++	#address-cells = <1>;
++	#size-cells = <0>;
++
++	/*
++	 * Speaker TDM bus; the SoC drives the bit clock for the six PAs. On
++	 * AudioReach the TDM and MI2S modes of an LPAIF share one bit clock,
++	 * which PRM exposes as the MI2S one.
++	 */
++	dai@28 {
++		reg = <SECONDARY_TDM_RX_0>;
++		clocks = <&q6prmcc LPASS_CLK_ID_SEC_MI2S_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
++		clock-names = "bclk";
++	};
 +};
 +
 +&uart15 {
@@ -5414,7 +5429,7 @@ index 000000000..d76c0ccc9
 +
 +#endif
 diff --git a/init/main.c b/init/main.c
-index 31f2bf549..daac66c43 100644
+index 46c1fb7c0..f98536fdb 100644
 --- a/init/main.c
 +++ b/init/main.c
 @@ -27,6 +27,7 @@

@@ -56,6 +56,36 @@ pub struct NiriManagedPrefs {
     pub aspect_locked_presets: bool,
     #[serde(default = "default_center_col")]
     pub center_focused_column: String,
+    #[serde(default = "default_gaps")]
+    pub gaps: u16,
+    #[serde(default = "default_corner_radius")]
+    pub corner_radius: u16,
+    #[serde(default = "default_true")]
+    pub focus_ring: bool,
+    #[serde(default = "default_border_width")]
+    pub border_width: u16,
+    #[serde(default = "default_border_color")]
+    pub border_color: String,
+    #[serde(default = "default_animation_speed")]
+    pub animation_speed: f32,
+    #[serde(default)]
+    pub shortcut_overrides: std::collections::HashMap<String, String>,
+}
+
+fn default_gaps() -> u16 {
+    12
+}
+fn default_corner_radius() -> u16 {
+    8
+}
+fn default_border_width() -> u16 {
+    2
+}
+fn default_border_color() -> String {
+    "#3b82f6".into()
+}
+fn default_animation_speed() -> f32 {
+    1.0
 }
 
 impl Default for NiriManagedPrefs {
@@ -76,6 +106,13 @@ impl Default for NiriManagedPrefs {
             width_presets: default_width_presets(),
             aspect_locked_presets: true,
             center_focused_column: default_center_col(),
+            gaps: default_gaps(),
+            corner_radius: default_corner_radius(),
+            focus_ring: true,
+            border_width: default_border_width(),
+            border_color: default_border_color(),
+            animation_speed: default_animation_speed(),
+            shortcut_overrides: std::collections::HashMap::new(),
         }
     }
 }
@@ -265,6 +302,60 @@ pub fn query_niri_outputs() -> NiriDisplaySnapshot {
     }
 }
 
+/// Strictly validate a Wayland output mode string (`WxH` or `WxH@Hz`, e.g. `2560x1440@60.000`)
+/// so untrusted JSON cannot break out of KDL quotes and inject arbitrary Niri directives.
+pub fn is_valid_ext_mode(mode: &str) -> bool {
+    let (wh, hz_opt) = match mode.split_once('@') {
+        Some((wh, hz)) => (wh, Some(hz)),
+        None => (mode, None),
+    };
+    let Some((w, h)) = wh.split_once('x') else {
+        return false;
+    };
+    let ok_dim = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 5
+            && s.bytes().all(|b| b.is_ascii_digit())
+            && s.parse::<u32>().is_ok_and(|v| (1..=16384).contains(&v))
+    };
+    if !ok_dim(w) || !ok_dim(h) {
+        return false;
+    }
+    if let Some(hz) = hz_opt {
+        if hz.is_empty() || hz.len() > 10 {
+            return false;
+        }
+        let mut dots = 0u8;
+        for b in hz.bytes() {
+            if b == b'.' {
+                dots += 1;
+            } else if !b.is_ascii_digit() {
+                return false;
+            }
+        }
+        if dots > 1 || hz.starts_with('.') || hz.ends_with('.') {
+            return false;
+        }
+        if !hz
+            .parse::<f64>()
+            .is_ok_and(|v| v.is_finite() && (1.0..=1000.0).contains(&v))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strictly validate an output name (e.g. `DP-1`, `HDMI-A-1`, `DSI-1`) to block KDL control-char
+/// or quote breakout injection.
+pub fn is_valid_ext_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b' '))
+}
+
 pub fn render_fragment_kdl(p: &NiriManagedPrefs) -> String {
     render_fragment_kdl_inner(p, true)
 }
@@ -296,13 +387,12 @@ fn render_fragment_kdl_inner(p: &NiriManagedPrefs, allow_hdr_node: bool) -> Stri
     }
     s.push_str("}\n\n");
 
-    if let Some(ext) = p.ext_name.as_deref().filter(|n| !n.is_empty()) {
-        let escaped = ext.replace('\\', "\\\\").replace('"', "\\\"");
-        s.push_str(&format!("output \"{escaped}\" {{\n"));
+    if let Some(ext) = p.ext_name.as_deref().filter(|n| is_valid_ext_name(n)) {
+        s.push_str(&format!("output \"{ext}\" {{\n"));
         if !p.ext_enabled {
             s.push_str("    off\n");
         } else {
-            if let Some(mode) = p.ext_mode.as_deref().filter(|m| !m.is_empty()) {
+            if let Some(mode) = p.ext_mode.as_deref().filter(|m| is_valid_ext_mode(m)) {
                 s.push_str(&format!("    mode \"{mode}\"\n"));
             }
             match p.ext_pos.as_str() {
@@ -329,6 +419,16 @@ fn render_fragment_kdl_inner(p: &NiriManagedPrefs, allow_hdr_node: bool) -> Stri
 
     s.push_str("layout {\n");
     s.push_str(&format!("    center-focused-column \"{center_col}\"\n"));
+    s.push_str(&format!("    gaps {}\n", p.gaps.min(64)));
+    let ring_w = if p.focus_ring { p.border_width.min(12) } else { 0 };
+    let ring_color = if config::is_hex_color(&p.border_color) {
+        p.border_color.as_str()
+    } else {
+        "#3b82f6"
+    };
+    s.push_str(&format!(
+        "    focus-ring {{\n        width {ring_w}\n        active-color \"{ring_color}\"\n        inactive-color \"#ffffff1a\"\n    }}\n"
+    ));
     s.push_str("    preset-column-widths {\n");
     for &pct in &presets {
         let prop =
@@ -341,6 +441,16 @@ fn render_fragment_kdl_inner(p: &NiriManagedPrefs, allow_hdr_node: bool) -> Stri
         "    default-column-width {{\n        proportion {default_prop:.5}\n    }}\n"
     ));
     s.push_str("}\n\n");
+
+    // Global corner radius; the Chrome-specific square rule lives AFTER the include
+    // in config.kdl and keeps its fast path. radius 0 disables SDF clipping entirely.
+    let rad = p.corner_radius.min(48);
+    s.push_str(&format!(
+        "window-rule {{\n    geometry-corner-radius {rad}\n    clip-to-geometry {}\n}}\n\n",
+        if rad > 0 { "true" } else { "false" }
+    ));
+    let slowdown = 1.0 / p.animation_speed.clamp(0.25, 3.0);
+    s.push_str(&format!("animations {{\n    slowdown {slowdown:.3}\n}}\n\n"));
 
     s.push_str("input {\n");
     s.push_str("    keyboard {\n        xkb {\n");
@@ -358,7 +468,30 @@ fn render_fragment_kdl_inner(p: &NiriManagedPrefs, allow_hdr_node: bool) -> Stri
         s.push_str("        natural-scroll\n");
     }
     s.push_str(&format!("        accel-speed {:.2}\n", speed));
-    s.push_str("    }\n}\n");
+    s.push_str("    }\n}\n\n");
+
+    // Full managed binds block (migrated out of config.kdl once). Overrides remap a
+    // bind id to a new combo; an empty override disables it. `niri validate` gates syntax.
+    s.push_str("binds {\n");
+    for b in config::SHORTCUT_CATALOG {
+        let combo = p
+            .shortcut_overrides
+            .get(b.id)
+            .map(|s| s.as_str())
+            .unwrap_or(b.default_combo);
+        if combo.is_empty() || !config::is_valid_combo(combo) {
+            continue;
+        }
+        if b.overlay_title.is_empty() {
+            s.push_str(&format!("    {} {}{{ {} }}\n", combo, b.props, b.body));
+        } else {
+            s.push_str(&format!(
+                "    {} {}hotkey-overlay-title=\"{}\" {{ {} }}\n",
+                combo, b.props, b.overlay_title, b.body
+            ));
+        }
+    }
+    s.push_str("}\n");
     s
 }
 
@@ -387,6 +520,8 @@ fn migrate_main_config_once(main_kdl: &str) -> String {
     let mut in_layout = false;
     let mut layout_depth = 0i32;
     let mut skip_layout_child_depth = 0i32;
+    let mut in_binds = false;
+    let mut binds_depth = 0i32;
 
     for line in main_kdl.lines() {
         let trimmed = line.trim();
@@ -399,6 +534,20 @@ fn migrate_main_config_once(main_kdl: &str) -> String {
                 })
                 .sum()
         };
+
+        // The managed fragment owns the whole `binds {}` block now.
+        if in_binds {
+            binds_depth += brace_delta(trimmed);
+            if binds_depth <= 0 {
+                in_binds = false;
+            }
+            continue;
+        }
+        if trimmed == "binds {" || (trimmed.starts_with("binds ") && trimmed.ends_with('{')) {
+            in_binds = true;
+            binds_depth = brace_delta(trimmed);
+            continue;
+        }
 
         if skip_hdr_depth > 0 {
             let d = brace_delta(trimmed);
@@ -512,6 +661,7 @@ fn main_config_needs_migration(main_raw: &str) -> bool {
     !main_raw.contains(FRAG_KDL_NAME)
         || main_raw.contains("panel-peak-luminance")
         || main_raw.contains("preset-column-widths")
+        || main_raw.contains("\nbinds {")
 }
 
 pub fn save_and_apply_niri_prefs(p: &NiriManagedPrefs) -> Result<(), String> {
@@ -580,6 +730,10 @@ pub fn save_and_apply_niri_prefs(p: &NiriManagedPrefs) -> Result<(), String> {
         ));
     }
 
+    // Land the fragment FIRST: if the main-config migration below fails, the worst
+    // case is duplicate binds (fragment wins), never a hotkey-less window.
+    fs::rename(&tmp_frag, &frag_path).map_err(|e| e.to_string())?;
+
     // Ensure main config.kdl includes `tb520fu-settings.kdl` (and migrate managed blocks once)
     if let Some(main_raw) = main_raw_opt {
         if main_config_needs_migration(&main_raw) {
@@ -589,8 +743,6 @@ pub fn save_and_apply_niri_prefs(p: &NiriManagedPrefs) -> Result<(), String> {
             fs::rename(&tmp_main, &main_path).map_err(|e| e.to_string())?;
         }
     }
-
-    fs::rename(&tmp_frag, &frag_path).map_err(|e| e.to_string())?;
 
     // Also apply live scale immediately via Niri Unix IPC (`0` forks) for instant visual feedback
     let scale = p.dsi_scale.clamp(1.0, 3.0);
@@ -643,10 +795,75 @@ mod tests {
         assert!(migrated.contains("include \"tb520fu-settings.kdl\""));
         assert!(kdl.contains("panel-peak-luminance 900"));
 
+        // The whole binds block is fragment-managed and migrated out of main once.
+        assert!(kdl.contains("binds {"));
+        assert!(kdl.contains("spawn \"foot\";"));
+        assert!(kdl.contains("XF86AudioRaiseVolume"));
+        let sample_binds =
+            "binds {\n    Mod+T { spawn \"foot\"; }\n    Mod+Q repeat=false { close-window; }\n}\n";
+        let mig_binds = migrate_main_config_once(sample_binds);
+        assert!(!mig_binds.contains("Mod+T"));
+        assert!(!mig_binds.contains("close-window"));
+        assert!(main_config_needs_migration(sample_binds));
+
         p.dsi_hdr = false;
         p.aspect_locked_presets = false;
         let kdl_off = render_fragment_kdl(&p);
         assert!(!kdl_off.contains("panel-peak-luminance"));
         assert!(kdl_off.contains("proportion 1.00000"));
+    }
+
+    #[test]
+    fn window_appearance_and_shortcut_overrides_render() {
+        let mut p = NiriManagedPrefs::default();
+        p.gaps = 0;
+        p.corner_radius = 16;
+        p.focus_ring = false;
+        p.border_width = 4;
+        p.border_color = "#ff0000".into();
+        p.animation_speed = 2.0;
+        p.shortcut_overrides.insert("terminal".into(), "Mod+X".into());
+        p.shortcut_overrides.insert("quit".into(), String::new());
+        let kdl = render_fragment_kdl(&p);
+        assert!(kdl.contains("gaps 0"));
+        assert!(kdl.contains("geometry-corner-radius 16"));
+        assert!(kdl.contains("clip-to-geometry true"));
+        assert!(kdl.contains("        width 0\n")); // focus ring off
+        assert!(kdl.contains("#ff0000"));
+        assert!(kdl.contains("slowdown 0.500"));
+        assert!(kdl.contains("Mod+X"));
+        assert!(!kdl.contains("Mod+T"));
+        assert!(!kdl.contains("quit;"));
+
+        p.corner_radius = 0;
+        let kdl0 = render_fragment_kdl(&p);
+        assert!(kdl0.contains("geometry-corner-radius 0"));
+        assert!(kdl0.contains("clip-to-geometry false"));
+    }
+
+    #[test]
+    fn ext_mode_and_ext_name_reject_kdl_injection() {
+        assert!(is_valid_ext_mode("2560x1440@60.000"));
+        assert!(is_valid_ext_mode("1920x1080"));
+        assert!(is_valid_ext_mode("3840x2160@120"));
+        assert!(!is_valid_ext_mode("1920x1080\"\n}\nbinds { Mod+A { spawn \"id\"; } }"));
+        assert!(!is_valid_ext_mode("1920x1080@"));
+        assert!(!is_valid_ext_mode("0x1080@60"));
+        assert!(!is_valid_ext_mode("1920x1080@60.0.1"));
+
+        let mut p = NiriManagedPrefs::default();
+        p.ext_name = Some("DP-1".into());
+        p.ext_enabled = true;
+        p.ext_mode = Some("1920x1080\"\n}\nbinds { Mod+Z { spawn \"evil\"; } }\n//".into());
+        let kdl = render_fragment_kdl(&p);
+        assert!(kdl.contains("output \"DP-1\""));
+        assert!(!kdl.contains("evil"));
+        assert!(!kdl.contains("Mod+Z"));
+
+        p.ext_name = Some("DP-1\"\n}\nbinds { Mod+Z { spawn \"evil\"; } }".into());
+        p.ext_mode = Some("1920x1080@60".into());
+        let kdl2 = render_fragment_kdl(&p);
+        assert!(!kdl2.contains("evil"));
+        assert!(!kdl2.contains("Mod+Z"));
     }
 }

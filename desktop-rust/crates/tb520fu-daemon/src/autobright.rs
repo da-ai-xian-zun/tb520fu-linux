@@ -235,6 +235,23 @@ fn sysfs_write_hbm(level: u8) {
     let _ = fs::write(HBM_PATH, format!("{level}\n"));
 }
 
+/// Match chassis/skin thermal zone `type` names exposed by mainline SM8650 (`*-thermal`)
+/// as well as downstream Android kernels (`*-therm`) so HBM and stylus wireless-charge
+/// thermal guards never go blind during 90% bypass charging.
+pub(crate) fn is_skin_thermal_zone_type(ty: &str) -> bool {
+    matches!(
+        ty.trim(),
+        "quiet-thermal"
+            | "back-chg-thermal"
+            | "top-chg-thermal"
+            | "skin-msm-thermal"
+            | "quiet-therm"
+            | "back-chg-therm"
+            | "top-chg-therm"
+            | "skin-msm-therm"
+    )
+}
+
 fn read_skin_max_temp_c() -> Option<f64> {
     let Ok(entries) = fs::read_dir("/sys/class/thermal") else {
         return None;
@@ -245,8 +262,7 @@ fn read_skin_max_temp_c() -> Option<f64> {
         let Ok(ty) = fs::read_to_string(p.join("type")) else {
             continue;
         };
-        let t = ty.trim();
-        if !matches!(t, "quiet-therm" | "back-chg-therm" | "top-chg-therm" | "skin-msm-therm") {
+        if !is_skin_thermal_zone_type(&ty) {
             continue;
         }
         if let Ok(raw) = fs::read_to_string(p.join("temp")) {
@@ -858,17 +874,18 @@ impl AutoBrightCore {
                 }
             }
         }
-        if !self.ramp.is_empty() && now >= self.ramp_at {
-            let frac = self.ramp.pop_front().unwrap();
-            let raw = (frac * self.max as f64).round() as i64;
-            let clamped = raw.clamp(1, self.max);
-            self.last_set_raw = Some(clamped);
-            if !self.ramp.is_empty() {
-                self.ramp_at = now + RAMP_S;
-            } else {
-                self.evaluate(Some(clamped), now);
+        if now >= self.ramp_at {
+            if let Some(frac) = self.ramp.pop_front() {
+                let raw = (frac * self.max as f64).round() as i64;
+                let clamped = raw.clamp(1, self.max);
+                self.last_set_raw = Some(clamped);
+                if !self.ramp.is_empty() {
+                    self.ramp_at = now + RAMP_S;
+                } else {
+                    self.evaluate(Some(clamped), now);
+                }
+                return Some(clamped);
             }
-            return Some(clamped);
         }
         self.evaluate(cur_raw, now);
         None
@@ -1219,5 +1236,24 @@ mod tests {
         assert!(!dark_core.on_claimed_reading(0.0, Some(295), 1.0, 1.0));
         assert!(dark_core.on_claimed_reading(0.0, Some(295), 4.1, 4.1));
         assert_eq!(dark_core.ramp.len(), RAMP_STEPS);
+    }
+
+    #[test]
+    fn skin_thermal_zone_matcher_accepts_mainline_thermal_and_legacy_therm() {
+        for name in [
+            "quiet-thermal\n",
+            "back-chg-thermal",
+            "top-chg-thermal",
+            "skin-msm-thermal",
+            "quiet-therm",
+            "back-chg-therm",
+            "top-chg-therm",
+            "skin-msm-therm",
+        ] {
+            assert!(is_skin_thermal_zone_type(name), "should match {name:?}");
+        }
+        for other in ["cpuss0-thermal", "qcom-battmgr-bat", "gpu-thermal", ""] {
+            assert!(!is_skin_thermal_zone_type(other), "should ignore {other:?}");
+        }
     }
 }

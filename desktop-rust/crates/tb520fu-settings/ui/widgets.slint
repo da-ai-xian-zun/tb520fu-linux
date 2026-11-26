@@ -506,12 +506,13 @@ export component SliderRow inherits FocusScope {
 
             VerticalLayout {
                 alignment: center;
-                width: 76px;
+                width: 92px;
                 Text {
                     text: root.title;
                     font-size: 14px;
                     font-weight: 600;
                     color: Theme.ink;
+                    overflow: elide;
                 }
             }
 

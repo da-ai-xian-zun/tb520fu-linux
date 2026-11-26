@@ -97,6 +97,10 @@ pub struct ShellPrefsDto {
     pub pen_corners: bool,
     #[serde(default)]
     pub pen_orb: bool,
+    #[serde(default = "default_corner_left_dto")]
+    pub corner_left: String,
+    #[serde(default = "default_corner_right_dto")]
+    pub corner_right: String,
     #[serde(default = "default_presets")]
     pub win_width_presets: Vec<u8>,
     #[serde(default = "default_true")]
@@ -113,6 +117,60 @@ pub struct ShellPrefsDto {
     pub favorites: Vec<String>,
     #[serde(default = "default_launch_mode")]
     pub launch_mode: String,
+    #[serde(default = "default_true")]
+    pub show_power_w: bool,
+    #[serde(default)]
+    pub show_netspeed: bool,
+    #[serde(default)]
+    pub show_seconds: bool,
+    #[serde(default = "default_true")]
+    pub show_battery_pct: bool,
+    #[serde(default)]
+    pub tray_collapse: bool,
+    #[serde(default = "default_font_scale_dto")]
+    pub font_scale: f32,
+    #[serde(default = "default_gaps_dto")]
+    pub gaps: u16,
+    #[serde(default = "default_corner_radius_dto")]
+    pub corner_radius: u16,
+    #[serde(default = "default_true")]
+    pub focus_ring: bool,
+    #[serde(default = "default_border_width_dto")]
+    pub border_width: u16,
+    #[serde(default = "default_border_color_dto")]
+    pub border_color: String,
+    #[serde(default = "default_animation_speed_dto")]
+    pub animation_speed: f32,
+    #[serde(default = "default_charge_limit_dto")]
+    pub charge_limit: u8,
+}
+
+fn default_font_scale_dto() -> f32 {
+    1.0
+}
+fn default_gaps_dto() -> u16 {
+    12
+}
+fn default_corner_radius_dto() -> u16 {
+    8
+}
+fn default_border_width_dto() -> u16 {
+    2
+}
+fn default_border_color_dto() -> String {
+    "#3b82f6".into()
+}
+fn default_animation_speed_dto() -> f32 {
+    1.0
+}
+fn default_charge_limit_dto() -> u8 {
+    90
+}
+fn default_corner_left_dto() -> String {
+    "quick_note".into()
+}
+fn default_corner_right_dto() -> String {
+    "screenshot_annot".into()
 }
 
 impl Default for ShellPrefsDto {
@@ -143,6 +201,8 @@ impl ShellPrefsDto {
             high_refresh: c.display.high_refresh,
             pen_corners: c.input.pen_corners,
             pen_orb: c.input.pen_orb,
+            corner_left: c.input.corner_left.clone(),
+            corner_right: c.input.corner_right.clone(),
             win_width_presets: c.window.width_presets.clone(),
             aspect_locked_presets: c.window.aspect_locked_presets,
             keep_awake: c.power.keep_awake,
@@ -151,6 +211,19 @@ impl ShellPrefsDto {
             cc_tiles: c.control_center.tiles.clone(),
             favorites: c.control_center.favorites.clone(),
             launch_mode: c.window.launch_mode.clone(),
+            show_power_w: c.topbar.show_power_w,
+            show_netspeed: c.topbar.show_netspeed,
+            show_seconds: c.topbar.show_seconds,
+            show_battery_pct: c.topbar.show_battery_pct,
+            tray_collapse: c.topbar.tray_collapse,
+            font_scale: c.appearance.font_scale,
+            gaps: c.window.gaps,
+            corner_radius: c.window.corner_radius,
+            focus_ring: c.window.focus_ring,
+            border_width: c.window.border_width,
+            border_color: c.window.border_color.clone(),
+            animation_speed: c.window.animation_speed,
+            charge_limit: c.hardware.charge_limit,
         }
     }
     pub fn is_light_skin(&self) -> bool {
@@ -352,6 +425,61 @@ pub fn apply_pref_kv(c: &mut UnifiedConfig, key: &str, value_json: &str) -> bool
         "seen_notif_apps" => {
             let Ok(v) = serde_json::from_str::<Vec<String>>(t) else { return false; };
             c.notifications.seen_apps = v;
+        }
+        "show_power_w" => { let Some(b) = parse_b(t) else { return false; }; c.topbar.show_power_w = b; }
+        "show_netspeed" => { let Some(b) = parse_b(t) else { return false; }; c.topbar.show_netspeed = b; }
+        "show_seconds" => { let Some(b) = parse_b(t) else { return false; }; c.topbar.show_seconds = b; }
+        "show_battery_pct" => { let Some(b) = parse_b(t) else { return false; }; c.topbar.show_battery_pct = b; }
+        "tray_collapse" => { let Some(b) = parse_b(t) else { return false; }; c.topbar.tray_collapse = b; }
+        "font_scale" => {
+            let Ok(v) = t.trim_matches('"').parse::<f32>() else { return false; };
+            if !v.is_finite() { return false; }
+            c.appearance.font_scale = v.clamp(0.8, 1.4);
+        }
+        "gaps" => {
+            let Ok(v) = t.trim_matches('"').parse::<u16>() else { return false; };
+            c.window.gaps = v.min(64);
+        }
+        "corner_radius" => {
+            let Ok(v) = t.trim_matches('"').parse::<u16>() else { return false; };
+            c.window.corner_radius = v.min(48);
+        }
+        "focus_ring" => { let Some(b) = parse_b(t) else { return false; }; c.window.focus_ring = b; }
+        "border_width" => {
+            let Ok(v) = t.trim_matches('"').parse::<u16>() else { return false; };
+            c.window.border_width = v.min(12);
+        }
+        "border_color" => {
+            let s = parse_s(t);
+            if !config::is_hex_color(s.trim()) { return false; }
+            c.window.border_color = s.trim().to_string();
+        }
+        "animation_speed" => {
+            let Ok(v) = t.trim_matches('"').parse::<f32>() else { return false; };
+            if !v.is_finite() { return false; }
+            c.window.animation_speed = v.clamp(0.25, 3.0);
+        }
+        "charge_limit" => {
+            let Ok(v) = t.trim_matches('"').parse::<u8>() else { return false; };
+            if !(60..=100).contains(&v) { return false; }
+            c.hardware.charge_limit = v;
+        }
+        "shortcuts" => {
+            let Ok(v) = serde_json::from_str::<std::collections::HashMap<String, String>>(t)
+            else {
+                return false;
+            };
+            c.shortcuts.overrides = v;
+        }
+        "corner_left" => {
+            let s = parse_s(t);
+            if !config::CORNER_ACTIONS.iter().any(|&(id, _)| id == s.trim()) { return false; }
+            c.input.corner_left = s.trim().to_string();
+        }
+        "corner_right" => {
+            let s = parse_s(t);
+            if !config::CORNER_ACTIONS.iter().any(|&(id, _)| id == s.trim()) { return false; }
+            c.input.corner_right = s.trim().to_string();
         }
         _ => return false,
     }

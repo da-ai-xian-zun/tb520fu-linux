@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import { Theme, Icons } from "theme.slint";
+import { SectionTitle, Card, CardGap, Divider, SwitchRow, PillButton, TagPill, InlineSegRow } from "widgets.slint";
+
+component PositionSlot inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    border-radius: 10px;
+    border-width: root.selected ? 1.5px : 1px;
+    border-color: root.selected ? #ffffff66 : (ta.has-hover && root.enabled ? Theme.accent : Theme.glass-sub-border);
+    opacity: root.enabled ? 1.0 : 0.55;
+    background: root.selected
+        ? @linear-gradient(155deg, Theme.accent-hover 0%, Theme.accent 100%)
+        : (ta.has-hover && root.enabled
+            ? @linear-gradient(155deg, Theme.accent-soft 0%, Theme.tile-hover 100%)
+            : @linear-gradient(155deg, Theme.tile-bg 0%, Theme.glass-well-bg 100%));
+
+    Text {
+        text: root.selected ? "平板" : root.label;
+        font-size: 12px;
+        font-weight: root.selected ? 700 : 500;
+        color: root.selected ? #ffffff : Theme.sub;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            if (root.enabled && !root.selected) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component LinkPage inherits VerticalLayout {
+    in property <bool> lan-active: false;
+    in property <bool> clip-active: false;
+    in property <bool> zui-active: false;
+    in property <bool> lan-enabled: false;
+    in property <bool> clip-enabled: false;
+    in property <bool> zui-busy: false;
+    in property <string> pulse-tag: "";
+
+    in property <bool> link-peer-online: false;
+    in-out property <int> link-side-idx: 1;
+    in property <[string]> link-output-labels: ["全部外侧"];
+    in-out property <int> link-output-idx: 0;
+    in property <bool> link-layout-busy: false;
+    in property <string> link-layout-summary: "电脑右边缘 ⇄ 平板左边缘";
+    in property <string> link-laptop-screen-tag: "全部外侧";
+
+    callback link-start(string);
+    callback link-stop(string);
+    callback toggle-lan-enabled(bool);
+    callback toggle-clip-enabled(bool);
+    callback change-link-side(int);
+    callback change-link-output(int);
+    callback refresh-link-layout();
+
+    spacing: 0px;
+
+    SectionTitle { text: "并肩模式（USB 互联）"; first: true; }
+    Card {
+        pulse: root.pulse-tag == "link";
+        VerticalLayout {
+            HorizontalLayout {
+                padding-left: 16px; padding-right: 12px; padding-top: 12px; padding-bottom: 8px;
+                spacing: 8px;
+                Text { horizontal-stretch: 1; text: "屏幕相对位置"; font-size: 14.5px; font-weight: 600; color: Theme.ink; vertical-alignment: center; }
+                TagPill { text: root.link-peer-online ? "电脑已连接" : "电脑未连接"; green: root.link-peer-online; }
+                PillButton { text: "刷新"; enabled: !root.link-layout-busy; clicked => { root.refresh-link-layout(); } }
+            }
+
+            // Interactive desk diagram: tap top/bottom/left/right around the laptop
+            HorizontalLayout {
+                padding-left: 16px; padding-right: 16px; padding-bottom: 12px;
+                alignment: center;
+                Rectangle {
+                    width: 312px;
+                    height: 152px;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: Theme.glass-well-border;
+                    background: Theme.glass-well-bg;
+
+                    // Center: Laptop screen representation
+                    Rectangle {
+                        x: 100px;
+                        y: 48px;
+                        width: 112px;
+                        height: 56px;
+                        border-radius: 11px;
+                        border-width: 1px;
+                        border-color: Theme.glass-border;
+                        background: @linear-gradient(160deg, Theme.card-glass-top 0%, Theme.card-glass-bot 100%);
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: "电脑";
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: Theme.ink;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: root.link-laptop-screen-tag;
+                                font-size: 10.5px;
+                                color: Theme.sub;
+                                horizontal-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    // Top (idx 2)
+                    PositionSlot {
+                        x: 114px; y: 10px; width: 84px; height: 30px;
+                        label: "上方";
+                        selected: root.link-side-idx == 2;
+                        enabled: !root.link-layout-busy;
+                        clicked => { root.change-link-side(2); }
+                    }
+
+                    // Bottom (idx 3)
+                    PositionSlot {
+                        x: 114px; y: 112px; width: 84px; height: 30px;
+                        label: "下方";
+                        selected: root.link-side-idx == 3;
+                        enabled: !root.link-layout-busy;
+                        clicked => { root.change-link-side(3); }
+                    }
+
+                    // Left (idx 0)
+                    PositionSlot {
+                        x: 12px; y: 52px; width: 78px; height: 48px;
+                        label: "左侧";
+                        selected: root.link-side-idx == 0;
+                        enabled: !root.link-layout-busy;
+                        clicked => { root.change-link-side(0); }
+                    }
+
+                    // Right (idx 1)
+                    PositionSlot {
+                        x: 222px; y: 52px; width: 78px; height: 48px;
+                        label: "右侧";
+                        selected: root.link-side-idx == 1;
+                        enabled: !root.link-layout-busy;
+                        clicked => { root.change-link-side(1); }
+                    }
+                }
+            }
+
+            Divider {}
+            InlineSegRow {
+                title: "平板摆放方向";
+                subtitle: root.link-layout-summary;
+                labels: ["左侧", "右侧", "上方", "下方"];
+                selected: root.link-side-idx;
+                changed(i) => { root.change-link-side(i); }
+            }
+            Divider {}
+            InlineSegRow {
+                title: "电脑触发屏幕";
+                subtitle: root.link-peer-online ? "多屏时可限定仅从某块屏幕边缘滑入平板" : "连接电脑后自动读取电脑屏幕列表";
+                labels: root.link-output-labels;
+                selected: root.link-output-idx;
+                changed(i) => { root.change-link-output(i); }
+            }
+        }
+    }
+    CardGap {}
+    Card {
+        VerticalLayout {
+            HorizontalLayout {
+                padding-left: 16px; padding-right: 12px; padding-top: 12px; padding-bottom: 8px;
+                spacing: 8px;
+                Text { horizontal-stretch: 1; text: "lan-mouse · 键鼠共享"; font-size: 14px; font-weight: 600; color: Theme.ink; vertical-alignment: center; }
+                TagPill { text: root.lan-active ? "运行中" : "已停止"; green: root.lan-active; }
+                PillButton { text: root.lan-active ? "停止" : "启动"; danger: root.lan-active; clicked => { root.lan-active ? root.link-stop("lan-mouse.service") : root.link-start("lan-mouse.service"); } }
+            }
+            Divider {}
+            SwitchRow { title: "开机自启"; subtitle: "登录桌面后自动启动键鼠共享"; checked: root.lan-enabled; toggled(v) => { root.toggle-lan-enabled(v); } }
+        }
+    }
+    CardGap {}
+    Card {
+        VerticalLayout {
+            HorizontalLayout {
+                padding-left: 16px; padding-right: 12px; padding-top: 12px; padding-bottom: 8px;
+                spacing: 8px;
+                Text { horizontal-stretch: 1; text: "tb520fu-clipd · 跨设备剪贴板"; font-size: 14px; font-weight: 600; color: Theme.ink; vertical-alignment: center; }
+                TagPill { text: root.clip-active ? "运行中" : "已停止"; green: root.clip-active; }
+                PillButton { text: root.clip-active ? "停止" : "启动"; danger: root.clip-active; clicked => { root.clip-active ? root.link-stop("tb520fu-clipd.service") : root.link-start("tb520fu-clipd.service"); } }
+            }
+            Divider {}
+            SwitchRow { title: "开机自启"; subtitle: "登录桌面后自动启动剪贴板同步"; checked: root.clip-enabled; toggled(v) => { root.toggle-clip-enabled(v); } }
+        }
+    }
+    CardGap {}
+
+    SectionTitle { text: "ZUI 安卓容器"; }
+    Card {
+        pulse: root.pulse-tag == "zui";
+        VerticalLayout {
+            HorizontalLayout {
+                padding-left: 16px; padding-right: 12px; padding-top: 12px; padding-bottom: 8px;
+                spacing: 8px;
+                Text { horizontal-stretch: 1; text: "waydroid-zui · 安卓会话"; font-size: 14px; font-weight: 600; color: Theme.ink; vertical-alignment: center; }
+                TagPill { text: root.zui-active ? "运行中" : "已停止"; green: root.zui-active; }
+                PillButton { text: root.zui-active ? "停止" : "启动"; danger: root.zui-active; enabled: !root.zui-busy; clicked => { root.zui-active ? root.link-stop("waydroid-zui.service") : root.link-start("waydroid-zui.service"); } }
+            }
+            Divider {}
+            Rectangle {
+                min-height: 36px;
+                Text {
+                    text: "容器启停约需数秒，停止会关闭所有安卓应用";
+                    font-size: 12px; color: Theme.sub;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+        }
+    }
+    CardGap {}
+}

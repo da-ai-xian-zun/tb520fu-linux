@@ -1075,7 +1075,7 @@ impl VkRenderer {
         let wp_bytes = wp_w * wp_h * 4;
         let dst = std::slice::from_raw_parts_mut(self.staging_buf.mapped, wp_bytes);
         populate_active_wallpaper_pixels(dst, wp_w as u32, wp_h as u32, false);
-        *wallpaper_monet_store().lock().unwrap() =
+        *wallpaper_monet_store().lock().unwrap_or_else(|e| e.into_inner()) =
             crate::color::WallpaperMonet::extract(dst, wp_w, wp_h, false);
 
         // Zero-clear 64x64 dummy photo slot right after wallpaper in staging
@@ -1239,6 +1239,54 @@ impl VkRenderer {
         Ok(())
     }
 
+    /// Reallocate `tex_wallpaper` and `tex_glass` to match landscape (`1472×920` / `736×460`) or
+    /// portrait (`920×1472` / `460×736`) orientation and rebuild the 8-pass Dual-Kawase blur
+    /// pyramid so rotated frosted glass never suffers aspect-ratio distortion.
+    pub fn ensure_wallpaper_orientation(&mut self, portrait: bool) -> Result<(), String> {
+        let (wp_w, wp_h) = if portrait { (920u32, 1472u32) } else { (1472u32, 920u32) };
+        if self.tex_wallpaper.width == wp_w && self.tex_wallpaper.height == wp_h {
+            return Ok(());
+        }
+        let (gl_w, gl_h) = (wp_w / 2, wp_h / 2);
+        let _ = self.flush_pending_work();
+        unsafe {
+            self.wait_all_wsi_fences();
+            let _ = self.device.device_wait_idle();
+            let mem_props = self
+                .instance
+                .get_physical_device_memory_properties(self.phys_dev);
+            let new_wp = Self::alloc_image(
+                &self.device,
+                &mem_props,
+                wp_w,
+                wp_h,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            )?;
+            let new_gl = match Self::alloc_image(
+                &self.device,
+                &mem_props,
+                gl_w,
+                gl_h,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            ) {
+                Ok(img) => img,
+                Err(e) => {
+                    self.destroy_image(&new_wp);
+                    return Err(e);
+                }
+            };
+            let old_wp = std::mem::replace(&mut self.tex_wallpaper, new_wp);
+            let old_gl = std::mem::replace(&mut self.tex_glass, new_gl);
+            self.update_uber_descriptors();
+            self.destroy_image(&old_wp);
+            self.destroy_image(&old_gl);
+        }
+        self.invalidate_cache();
+        self.reload_wallpaper()
+    }
+
     /// Hot-reloads `tex_wallpaper`, updates `WallpaperMonet`, and regenerates the 8-pass Dual-Kawase
     /// blurred `tex_glass` backdrop so Lockscreen and Standby Companion reflect live wallpaper changes!
     pub fn reload_wallpaper(&mut self) -> Result<(), String> {
@@ -1249,7 +1297,7 @@ impl VkRenderer {
             let wp_bytes = wp_w * wp_h * 4;
             let dst = std::slice::from_raw_parts_mut(self.staging_buf.mapped, wp_bytes);
             populate_active_wallpaper_pixels(dst, wp_w as u32, wp_h as u32, false);
-            *wallpaper_monet_store().lock().unwrap() =
+            *wallpaper_monet_store().lock().unwrap_or_else(|e| e.into_inner()) =
                 crate::color::WallpaperMonet::extract(dst, wp_w, wp_h, false);
 
             self.begin_cmd()?;
@@ -1296,7 +1344,14 @@ impl VkRenderer {
 
     unsafe fn run_kawase_wallpaper_blur(&mut self) -> Result<(), String> {
         let mem_props = self.instance.get_physical_device_memory_properties(self.phys_dev);
-        let dims = [(736u32, 460u32), (368, 230), (184, 115), (92, 58)];
+        let wp_w = self.tex_wallpaper.width;
+        let wp_h = self.tex_wallpaper.height;
+        let gl_w = self.tex_glass.width;
+        let gl_h = self.tex_glass.height;
+        let d1 = ((gl_w / 2).max(1), (gl_h / 2).max(1));
+        let d2 = ((d1.0 / 2).max(1), (d1.1 / 2).max(1));
+        let d3 = ((d2.0 / 2).max(1), (d2.1 / 2).max(1));
+        let dims = [(gl_w, gl_h), d1, d2, d3];
         let mut pyr: Vec<(GpuImage, vk::Framebuffer)> = Vec::with_capacity(4);
         for &(w, h) in &dims {
             let img = Self::alloc_image(
@@ -1327,31 +1382,23 @@ impl VkRenderer {
                 &vk::FramebufferCreateInfo::default()
                     .render_pass(self.kawase_rp)
                     .attachments(std::slice::from_ref(&self.tex_glass.view))
-                    .width(self.tex_glass.width)
-                    .height(self.tex_glass.height)
+                    .width(gl_w)
+                    .height(gl_h)
                     .layers(1),
                 None,
             )
             .map_err(|e| e.to_string())?;
 
-        // 8 passes total:
-        // 0: wallpaper(1472x920) -> pyr[0](736x460) down
-        // 1: pyr[0] -> pyr[1](368x230) down
-        // 2: pyr[1] -> pyr[2](184x115) down
-        // 3: pyr[2] -> pyr[3](92x58) down
-        // 4: pyr[3] -> pyr[2](184x115) up
-        // 5: pyr[2] -> pyr[1](368x230) up
-        // 6: pyr[1] -> pyr[0](736x460) up
-        // 7: pyr[0] -> tex_glass(736x460) up + 1.62x saturation boost!
+        // 8 passes total (scales dynamically for both landscape 1472x920 and portrait 920x1472):
         let passes: [(vk::ImageView, u32, u32, vk::Framebuffer, u32, u32, bool, f32, f32); 8] = [
-            (self.tex_wallpaper.view, 1472, 920, pyr[0].1, 736, 460, false, 1.5, 1.0),
-            (pyr[0].0.view, 736, 460, pyr[1].1, 368, 230, false, 2.0, 1.0),
-            (pyr[1].0.view, 368, 230, pyr[2].1, 184, 115, false, 2.5, 1.0),
-            (pyr[2].0.view, 184, 115, pyr[3].1, 92, 58, false, 3.0, 1.0),
-            (pyr[3].0.view, 92, 58, pyr[2].1, 184, 115, true, 2.5, 1.0),
-            (pyr[2].0.view, 184, 115, pyr[1].1, 368, 230, true, 2.0, 1.0),
-            (pyr[1].0.view, 368, 230, pyr[0].1, 736, 460, true, 1.5, 1.0),
-            (pyr[0].0.view, 736, 460, glass_fb, 736, 460, true, 1.25, 1.62),
+            (self.tex_wallpaper.view, wp_w, wp_h, pyr[0].1, dims[0].0, dims[0].1, false, 1.5, 1.0),
+            (pyr[0].0.view, dims[0].0, dims[0].1, pyr[1].1, dims[1].0, dims[1].1, false, 2.0, 1.0),
+            (pyr[1].0.view, dims[1].0, dims[1].1, pyr[2].1, dims[2].0, dims[2].1, false, 2.5, 1.0),
+            (pyr[2].0.view, dims[2].0, dims[2].1, pyr[3].1, dims[3].0, dims[3].1, false, 3.0, 1.0),
+            (pyr[3].0.view, dims[3].0, dims[3].1, pyr[2].1, dims[2].0, dims[2].1, true, 2.5, 1.0),
+            (pyr[2].0.view, dims[2].0, dims[2].1, pyr[1].1, dims[1].0, dims[1].1, true, 2.0, 1.0),
+            (pyr[1].0.view, dims[1].0, dims[1].1, pyr[0].1, dims[0].0, dims[0].1, true, 1.5, 1.0),
+            (pyr[0].0.view, dims[0].0, dims[0].1, glass_fb, gl_w, gl_h, true, 1.25, 1.62),
         ];
 
         for (i, &(src_view, sw, sh, _, _, _, _, offset, sat_boost)) in passes.iter().enumerate() {
@@ -1650,7 +1697,7 @@ impl VkRenderer {
     /// Flush queued glyph/icon/photo uploads from `AtlasBank::global()` into GPU VRAM.
     unsafe fn flush_atlas_uploads(&mut self) -> Result<(), String> {
         let (epoch, uploads, photo_req) = {
-            let mut bank = AtlasBank::global().lock().unwrap();
+            let mut bank = AtlasBank::global().lock().unwrap_or_else(|e| e.into_inner());
             bank.take_pending()
         };
 
@@ -2115,7 +2162,9 @@ impl VkRenderer {
                 wallpaper_phys,
                 instances,
             );
-            let (target_img, target_fb) = self.offscreen_target.as_ref().unwrap();
+            let Some((target_img, target_fb)) = self.offscreen_target.as_ref() else {
+                return Err("offscreen target unavailable after ensure_offscreen".into());
+            };
             let target_image_handle = target_img.image;
             let fb_handle = *target_fb;
 
@@ -2794,15 +2843,15 @@ pub fn set_active_wallpaper_spec(spec: &str) {
     } else {
         spec.trim()
     };
-    *wallpaper_spec_store().lock().unwrap() = normalized.to_string();
+    *wallpaper_spec_store().lock().unwrap_or_else(|e| e.into_inner()) = normalized.to_string();
 }
 
 pub fn active_wallpaper_spec() -> String {
-    wallpaper_spec_store().lock().unwrap().clone()
+    wallpaper_spec_store().lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn active_wallpaper_monet() -> crate::color::WallpaperMonet {
-    *wallpaper_monet_store().lock().unwrap()
+    *wallpaper_monet_store().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Renders the active user/ZUI wallpaper at full native `(w, h)` resolution with aspect-preserving
@@ -2819,7 +2868,7 @@ pub fn render_wallpaper_bgra_and_monet(
     }
     populate_active_wallpaper_pixels(&mut dst_bgra[..need], w, h, true);
     let monet = crate::color::WallpaperMonet::extract(&dst_bgra[..need], w as usize, h as usize, true);
-    *wallpaper_monet_store().lock().unwrap() = monet;
+    *wallpaper_monet_store().lock().unwrap_or_else(|e| e.into_inner()) = monet;
     monet
 }
 

@@ -701,9 +701,9 @@ impl Canvas {
     /// Blit the full-screen TB520FU plume/user wallpaper into `r` (for Desktop Background, Lockscreen & `--render-png` previews).
     pub fn draw_wallpaper_background(&mut self, r: RectF, opacity: f32) {
         if let Some(vk_mtx) = VkRenderer::global() {
-            vk_mtx.lock().unwrap().bind_wallpaper_to_photo_slot();
+            vk_mtx.lock().unwrap_or_else(|e| e.into_inner()).bind_wallpaper_to_photo_slot();
         }
-        AtlasBank::global().lock().unwrap().request_wallpaper_in_photo_slot();
+        AtlasBank::global().lock().unwrap_or_else(|e| e.into_inner()).request_wallpaper_in_photo_slot();
         self.push_instance(SdfInstance {
             rect: self.to_phys_rect(r),
             color0: [1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0)],
@@ -720,7 +720,7 @@ impl Canvas {
         };
         vk_mtx
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .has_valid_cache(key, self.phys_w, self.phys_h)
     }
 
@@ -729,7 +729,7 @@ impl Canvas {
         let Some(vk_mtx) = VkRenderer::global() else {
             return false;
         };
-        let mut vk = vk_mtx.lock().unwrap();
+        let mut vk = vk_mtx.lock().unwrap_or_else(|e| e.into_inner());
         vk.render_to_cache(
             key,
             self.phys_w,
@@ -744,7 +744,7 @@ impl Canvas {
 
     pub fn invalidate_cached_snapshot() {
         if let Some(vk_mtx) = VkRenderer::global() {
-            vk_mtx.lock().unwrap().invalidate_cache();
+            vk_mtx.lock().unwrap_or_else(|e| e.into_inner()).invalidate_cache();
         }
     }
 
@@ -767,7 +767,7 @@ impl Canvas {
         let Some(vk_mtx) = VkRenderer::global() else {
             return false;
         };
-        let mut vk = vk_mtx.lock().unwrap();
+        let mut vk = vk_mtx.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(rgba) = vk.render_offscreen_rgba(
             self.phys_w,
             self.phys_h,
@@ -788,10 +788,10 @@ impl Canvas {
         true
     }
 
-    /// Render `self` on the Vulkan GPU (`VkRenderer`) and write straight-alpha PNG to `out_path`!
-    pub fn save_png(&self, out_path: &str) -> Result<(), String> {
+    /// Render `self` on the Vulkan GPU (`VkRenderer`) and encode straight-alpha PNG into memory.
+    pub fn encode_png_bytes(&self) -> Result<Vec<u8>, String> {
         let vk_mtx = VkRenderer::global().ok_or("Vulkan renderer unavailable")?;
-        let mut vk = vk_mtx.lock().unwrap();
+        let mut vk = vk_mtx.lock().unwrap_or_else(|e| e.into_inner());
         let premul = vk.render_offscreen_rgba(
             self.phys_w,
             self.phys_h,
@@ -816,16 +816,27 @@ impl Canvas {
         }
         drop(vk);
 
+        let mut out = Vec::with_capacity((self.phys_w as usize * self.phys_h as usize) / 4);
+        {
+            let mut enc = png::Encoder::new(&mut out, self.phys_w, self.phys_h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+            writer.write_image_data(&straight).map_err(|e| e.to_string())?;
+        }
+        Ok(out)
+    }
+
+    /// Render `self` on the Vulkan GPU (`VkRenderer`) and write straight-alpha PNG to `out_path`!
+    pub fn save_png(&self, out_path: &str) -> Result<(), String> {
+        let bytes = self.encode_png_bytes()?;
         if let Some(parent) = std::path::Path::new(out_path).parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        let file = std::fs::File::create(out_path).map_err(|e| format!("create {out_path}: {e}"))?;
-        let mut enc = png::Encoder::new(BufWriter::new(file), self.phys_w, self.phys_h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-        writer.write_image_data(&straight).map_err(|e| e.to_string())
+        let mut file =
+            BufWriter::new(std::fs::File::create(out_path).map_err(|e| format!("create {out_path}: {e}"))?);
+        std::io::Write::write_all(&mut file, &bytes).map_err(|e| e.to_string())
     }
 }

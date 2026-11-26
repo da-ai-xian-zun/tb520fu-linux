@@ -39,6 +39,7 @@ pub enum CurtainEffect {
     ToggleOsk,
     OpenOskClipboard,
     StartScreenshotAnnot,
+    ToggleScreenRecord,
     ToggleQuickNote,
     LockScreen,
     StartStandby,
@@ -63,6 +64,7 @@ pub enum QuickToggleId {
     AspectScale,
     Mute,
     ScreenshotAnnot,
+    ScreenRecord,
     QuickNote,
     PenOrb,
     PenCorners,
@@ -71,7 +73,7 @@ pub enum QuickToggleId {
 }
 
 impl QuickToggleId {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::AutoRotate,
         Self::AutoBrightness,
         Self::KeepAwake,
@@ -88,6 +90,7 @@ impl QuickToggleId {
         Self::AspectScale,
         Self::Mute,
         Self::ScreenshotAnnot,
+        Self::ScreenRecord,
         Self::QuickNote,
         Self::PenOrb,
         Self::PenCorners,
@@ -113,6 +116,7 @@ impl QuickToggleId {
             Self::AspectScale => "aspect_scale",
             Self::Mute => "mute",
             Self::ScreenshotAnnot => "screenshot_annot",
+            Self::ScreenRecord => "screen_record",
             Self::QuickNote => "quick_note",
             Self::PenOrb => "pen_orb",
             Self::PenCorners => "pen_corners",
@@ -143,6 +147,7 @@ impl QuickToggleId {
             Self::AspectScale => ("expand", "等比窗口", prefs.aspect_locked_presets),
             Self::Mute => ("volume_off", "静音", sys.muted),
             Self::ScreenshotAnnot => ("screenshot", "截屏批注", false),
+            Self::ScreenRecord => ("record", "屏幕录制", sys.screen_recording),
             Self::QuickNote => ("note", "快速便签", false),
             Self::PenOrb => ("stylus_orb", "手写笔球", prefs.pen_orb),
             Self::PenCorners => ("corner_swipe", "角落手势", prefs.pen_corners),
@@ -265,6 +270,7 @@ pub struct Curtain {
     cc_panel_rect: RectF,
     wifi_drawer_rect: RectF,
     bt_drawer_rect: RectF,
+    media_card_rect: RectF,
     notif_panel_rect: RectF,
     app_panel_rect: RectF,
     vol_rect: RectF,
@@ -326,6 +332,7 @@ impl Curtain {
             cc_panel_rect: RectF::default(),
             wifi_drawer_rect: RectF::default(),
             bt_drawer_rect: RectF::default(),
+            media_card_rect: RectF::default(),
             notif_panel_rect: RectF::default(),
             app_panel_rect: RectF::default(),
             vol_rect: RectF::default(),
@@ -356,6 +363,13 @@ impl Curtain {
 
     pub fn is_mapped(&self) -> bool {
         self.open || self.progress.pos > 0.004 || self.progress.is_animating()
+    }
+
+    /// Hot-refresh the app menu list (inotify `AppsChanged`); the bumped
+    /// `apps_rev` invalidates the cached slide even mid-gesture.
+    pub fn set_apps(&mut self, apps: Vec<DesktopApp>) {
+        self.app_menu.set_apps(apps);
+        self.active_slide_cache_key = 0;
     }
 
     pub fn is_animating(&self) -> bool {
@@ -753,6 +767,7 @@ impl Curtain {
         prefs.high_refresh.hash(&mut h);
         sys.charge_limit.hash(&mut h);
         (self.app_menu.category as u8).hash(&mut h);
+        self.app_menu.apps_rev.hash(&mut h);
         self.app_menu.query.hash(&mut h);
         self.app_menu.search_focused.hash(&mut h);
         (self.app_menu.scroll_y as i32).hash(&mut h);
@@ -1133,6 +1148,7 @@ impl Curtain {
         let iw = col_w - 2.0 * pad;
         self.wifi_drawer_rect = RectF::default();
         self.bt_drawer_rect = RectF::default();
+        self.media_card_rect = RectF::default();
 
         // Compute exact natural height of Control Center stack:
         // Stacked Header (66) + [Power row] + vgap + Wi-Fi & BT Row (66) + [Wi-Fi/BT drawer] + vgap
@@ -2267,6 +2283,7 @@ impl Curtain {
         // --- Block 4: MPRIS Media Card ---
         cy += vgap;
         let mr = RectF::new(ix, cy, iw, media_h);
+        self.media_card_rect = mr.intersect(body_clip).unwrap_or_default();
         canvas.fill_round_rect(mr, 20.0, pal.card.with_alpha(alpha));
         canvas.stroke_round_rect(mr, 20.0, 1.0, pal.sep.with_alpha(alpha));
 
@@ -2792,7 +2809,7 @@ impl Curtain {
             ActiveGesture::AppMenu { slot: s } if s == slot => {
                 match self.app_menu.on_touch_up(slot, x, y, prefs, niri) {
                     AppMenuEvent::FocusSearchBar => return CurtainEffect::OpenOskForSearch,
-                    AppMenuEvent::AppLaunched => {
+                    AppMenuEvent::AppLaunched | AppMenuEvent::TapBlank => {
                         self.close();
                         return CurtainEffect::None;
                     }
@@ -2830,6 +2847,18 @@ impl Curtain {
                         return CurtainEffect::HideInlineOsk;
                     }
                 }
+                let hit_any = self.hits.iter().any(|(r, _)| r.contains(x, y));
+                if !hit_any {
+                    let in_guard_card = self.edit_tiles_open
+                        || self.wifi_pw_ssid.is_some()
+                        || (self.wifi_open && self.wifi_drawer_rect.contains(x, y))
+                        || (self.bt_open && self.bt_drawer_rect.contains(x, y))
+                        || self.media_card_rect.contains(x, y);
+                    if !in_guard_card {
+                        self.close();
+                    }
+                    return CurtainEffect::None;
+                }
                 return self.dispatch_hit(x, y, sys, niri, prefs, auto_rotate_flag, notifs);
             }
             ActiveGesture::NotifScroll {
@@ -2845,6 +2874,7 @@ impl Curtain {
                             if r.contains(x0, y0) {
                                 HapticEngine::global().pulse_norm(HapticKind::Tick, x / self.last_screen_w);
                                 notifs.retain(|n| n.id != id);
+                                crate::notifications::notify_dismissed(id);
                                 return CurtainEffect::None;
                             }
                         }
@@ -2857,9 +2887,30 @@ impl Curtain {
                 for (r, hit) in self.hits.iter().rev() {
                     if matches!(hit, CcHit::ClearAllNotifs) && r.contains(x, y) {
                         HapticEngine::global().pulse_norm(HapticKind::Tick, x / self.last_screen_w);
-                        notifs.clear();
+                        for n in notifs.drain(..) {
+                            crate::notifications::notify_dismissed(n.id);
+                        }
                         return CurtainEffect::None;
                     }
+                }
+                // Tap a card whose sender offered a `default` action: activate it and get out of the way
+                let mut hit_card = false;
+                for (r, hit) in self.hits.iter().rev() {
+                    if let CcHit::DismissNotif(id) = *hit {
+                        if r.contains(x, y) {
+                            hit_card = true;
+                            if notifs.iter().any(|n| n.id == id && n.has_default_action) {
+                                HapticEngine::global().pulse_norm(HapticKind::Tick, x / self.last_screen_w);
+                                notifs.retain(|n| n.id != id);
+                                crate::notifications::invoke_default_action(id);
+                                self.close();
+                            }
+                            break;
+                        }
+                    }
+                }
+                if !hit_card {
+                    self.close();
                 }
                 return CurtainEffect::None;
             }
@@ -3197,10 +3248,19 @@ impl Curtain {
             }
             CcHit::MediaNext => media_cmd("next"),
             CcHit::ClearAllNotifs => {
-                notifs.clear();
+                for n in notifs.drain(..) {
+                    crate::notifications::notify_dismissed(n.id);
+                }
             }
             CcHit::DismissNotif(id) => {
+                let activate = notifs.iter().any(|n| n.id == id && n.has_default_action);
                 notifs.retain(|n| n.id != id);
+                if activate {
+                    crate::notifications::invoke_default_action(id);
+                    self.close();
+                } else {
+                    crate::notifications::notify_dismissed(id);
+                }
             }
             CcHit::QuickToggle(qid) => {
                 return self.activate_quick_toggle(qid, sys, prefs, auto_rotate_flag);
@@ -3295,6 +3355,10 @@ impl Curtain {
             QuickToggleId::ScreenshotAnnot => {
                 self.close();
                 return CurtainEffect::StartScreenshotAnnot;
+            }
+            QuickToggleId::ScreenRecord => {
+                self.close();
+                return CurtainEffect::ToggleScreenRecord;
             }
             QuickToggleId::QuickNote => {
                 self.close();
@@ -3916,5 +3980,85 @@ mod tests {
         );
         assert_eq!(eff, CurtainEffect::OpenOskForWifiPassword);
         assert_eq!(curtain.wifi_pw_ssid.as_deref(), Some("GuestWiFi"));
+    }
+
+    #[test]
+    fn tap_blank_space_in_any_column_closes_curtain_without_misfiring_on_cards() {
+        let mut curtain = Curtain::new(Vec::new());
+        let mut canvas = Canvas::new(2944, 1840, 2.0);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let pal = Palette::for_skin(Skin::GlassDark);
+        let mut sys = SysSnapshot::default();
+        let mut niri = NiriSnapshot::default();
+        let mut prefs = ShellPrefs::default();
+        let mut notifs = Vec::new();
+        let auto_rot = AtomicBool::new(true);
+
+        let render_open = |c: &mut Curtain,
+                           cv: &mut Canvas,
+                           tx: &mut TextEngine,
+                           s: &SysSnapshot,
+                           n: &NiriSnapshot,
+                           p: &ShellPrefs,
+                           nf: &[NotifItem]| {
+            c.open = true;
+            c.progress.snap(1.0);
+            cv.clear(Rgba::TRANSPARENT);
+            c.render(cv, &icons, tx, &pal, s, n, p, nf, 0.0);
+        };
+
+        // 1. Tap blank area inside empty Notification column -> closes curtain
+        render_open(&mut curtain, &mut canvas, &mut text, &sys, &niri, &prefs, &notifs);
+        let (nx, ny) = (
+            curtain.notif_panel_rect.x + curtain.notif_panel_rect.w * 0.5,
+            curtain.notif_panel_rect.y + curtain.notif_panel_rect.h - 40.0,
+        );
+        curtain.on_touch_down(0, nx, ny, &mut sys);
+        curtain.on_touch_up(0, nx, ny, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert!(!curtain.open, "tapping blank notification column must retract curtain");
+
+        // 2. Tap blank area below empty App Menu column -> closes curtain
+        render_open(&mut curtain, &mut canvas, &mut text, &sys, &niri, &prefs, &notifs);
+        let (ax, ay) = (
+            curtain.app_panel_rect.x + curtain.app_panel_rect.w * 0.5,
+            curtain.app_panel_rect.y + curtain.app_panel_rect.h - 60.0,
+        );
+        curtain.on_touch_down(0, ax, ay, &mut sys);
+        curtain.on_touch_up(0, ax, ay, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert!(!curtain.open, "tapping blank app menu column must retract curtain");
+
+        // 3. Tap blank area inside Control Center column (clock header blank & below tiles) -> closes curtain
+        render_open(&mut curtain, &mut canvas, &mut text, &sys, &niri, &prefs, &notifs);
+        let (cx, cy) = (curtain.cc_panel_rect.x + 40.0, curtain.cc_panel_rect.y + 20.0);
+        curtain.on_touch_down(0, cx, cy, &mut sys);
+        curtain.on_touch_up(0, cx, cy, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert!(!curtain.open, "tapping blank control center header must retract curtain");
+
+        render_open(&mut curtain, &mut canvas, &mut text, &sys, &niri, &prefs, &notifs);
+        let (bx, by) = (
+            curtain.cc_panel_rect.x + curtain.cc_panel_rect.w * 0.5,
+            curtain.cc_panel_rect.y + curtain.cc_panel_rect.h + 30.0,
+        );
+        curtain.on_touch_down(0, bx, by, &mut sys);
+        curtain.on_touch_up(0, bx, by, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert!(!curtain.open, "tapping below control center panel must retract curtain");
+
+        // 4. Tap on Media Card body (non-button left side) -> stays open
+        render_open(&mut curtain, &mut canvas, &mut text, &sys, &niri, &prefs, &notifs);
+        let (mx, my) = (
+            curtain.media_card_rect.x + 28.0,
+            curtain.media_card_rect.y + curtain.media_card_rect.h * 0.5,
+        );
+        curtain.on_touch_down(0, mx, my, &mut sys);
+        curtain.on_touch_up(0, mx, my, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert!(curtain.open, "tapping media card body must not dismiss curtain");
+
+        // 5. Tap blank area inside Control Center while editing tiles -> stays open
+        curtain.edit_tiles_open = true;
+        render_open(&mut curtain, &mut canvas, &mut text, &sys, &niri, &prefs, &notifs);
+        curtain.on_touch_down(0, cx, cy, &mut sys);
+        curtain.on_touch_up(0, cx, cy, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert!(curtain.open, "tapping blank area during tile edit mode must not dismiss curtain");
     }
 }

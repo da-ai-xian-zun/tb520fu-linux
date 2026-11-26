@@ -8,6 +8,8 @@ export component PenPage inherits VerticalLayout {
     in property <string> pen-badge-text: "就绪";
     in property <bool> pen-corners: false;
     in property <bool> pen-orb: false;
+    in property <string> corner-left-label: "快速便签";
+    in property <string> corner-right-label: "截屏批注";
     in property <bool> tp-tap: true;
     in property <bool> tp-natural: true;
     in-out property <int> tp-speed: 55;
@@ -21,6 +23,8 @@ export component PenPage inherits VerticalLayout {
 
     callback toggle-pen-corners(bool);
     callback toggle-pen-orb(bool);
+    callback open-corner-left-picker();
+    callback open-corner-right-picker();
     callback toggle-tp-tap(bool);
     callback toggle-tp-natural(bool);
     callback change-tp-speed(int);
@@ -96,6 +100,20 @@ export component PenPage inherits VerticalLayout {
                 checked: root.pen-orb;
                 enabled: root.shell-online;
                 toggled(v) => { root.toggle-pen-orb(v); }
+            }
+            Divider {}
+            SelectRow {
+                title: "左下角动作";
+                subtitle: "左下底角上滑触发的快捷动作";
+                value-text: root.corner-left-label;
+                open-picker => { root.open-corner-left-picker(); }
+            }
+            Divider {}
+            SelectRow {
+                title: "右下角动作";
+                subtitle: "右下底角上滑触发的快捷动作";
+                value-text: root.corner-right-label;
+                open-picker => { root.open-corner-right-picker(); }
             }
         }
     }

@@ -4196,6 +4196,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tb520fu-clipd"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wayland-client",
+ "wayland-protocols",
+]
+
+[[package]]
 name = "tb520fu-daemon"
 version = "0.2.0"
 dependencies = [

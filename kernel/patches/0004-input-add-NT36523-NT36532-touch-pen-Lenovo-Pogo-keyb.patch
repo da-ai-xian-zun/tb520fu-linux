@@ -1,12 +1,12 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: TB520FU Port <tb520fu@local>
-Date: Sun, 22 Nov 2026 07:15:50 -0500
-Subject: [PATCH 04/11] input: add NT36523/NT36532 touch+pen, Lenovo Pogo
- keyboard and Goodix FP SPI
+From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:00:00 +0000
+Subject: [PATCH] input: add NT36523/NT36532 touch+pen, Lenovo Pogo keyboard
+ and Goodix FP
 
-Novatek NT36532 SPI TDDI touch & stylus driver with drm_panel_follower
-ordering, Lenovo Pogo keyboard SERDEV driver, and Goodix GF3626 FP SPI
-driver with CAP_NET_ADMIN netlink guard.
+Add NT36523/NT36532 touchscreen and stylus driver with drm_panel_follower
+ordering, Lenovo Pogo SERDEV keyboard driver, and Goodix GF3626 SPI
+fingerprint driver.
 ---
  .../bindings/input/awinic,aw86937.yaml        |   43 +
  .../bindings/input/goodix-fingerprint.yaml    |   72 +

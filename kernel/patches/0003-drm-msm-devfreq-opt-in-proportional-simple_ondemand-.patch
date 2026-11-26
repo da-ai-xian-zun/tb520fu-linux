@@ -1,11 +1,11 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: TB520FU Port <tb520fu@local>
-Date: Sun, 22 Nov 2026 07:15:49 -0500
-Subject: [PATCH 03/11] drm/msm & devfreq: opt-in proportional simple_ondemand
- GPU DVFS
+From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:00:00 +0000
+Subject: [PATCH] drm/msm & devfreq: opt-in proportional simple_ondemand and
+ Adreno GPU DVFS tuning
 
-Add explicit bool proportional opt-in to struct devfreq_simple_ondemand_data
-and parameterize Adreno GPU boost cap and idle-wakeup threshold.
+Add explicit bool proportional opt-in to devfreq simple_ondemand and
+parameterized Adreno GPU proportional scaling and boost capping.
 ---
  drivers/devfreq/governor_simpleondemand.c | 27 +++++++++++++
  drivers/gpu/drm/msm/msm_gpu_devfreq.c     | 49 +++++++++++++++++------

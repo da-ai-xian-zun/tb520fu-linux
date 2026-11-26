@@ -365,7 +365,7 @@ impl IconSet {
         let key = (static_name, pw as u16, ph as u16, stroke_q);
 
         let uv = {
-            let mut bank = AtlasBank::global().lock().unwrap();
+            let mut bank = AtlasBank::global().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&cached_uv) = bank.icons.get(&key) {
                 cached_uv
             } else {
@@ -549,6 +549,14 @@ const RAW_ICONS: &[(&str, &str)] = &[
     ("hdr", "<rect x=\"2.5\" y=\"5\" width=\"19\" height=\"14\" rx=\"3\"/><path d=\"M12 7.8L13.3 10.7L16.2 12L13.3 13.3L12 16.2L10.7 13.3L7.8 12L10.7 10.7Z\"/>"),
     ("plus", "<path d=\"M12 5.5V18.5M5.5 12H18.5\"/>"),
     ("minus", "<path d=\"M6 12H18\"/>"),
+    // Wave 3 tools: Screen Recording, Annotation (Highlighter / Arrow / Rect / Mosaic), Image Clip
+    ("record", "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/><circle cx=\"12\" cy=\"12\" r=\"4.2\" fill=\"currentColor\" stroke=\"none\"/>"),
+    ("stop_square", "<rect x=\"6\" y=\"6\" width=\"12\" height=\"12\" rx=\"2.4\" fill=\"currentColor\" stroke=\"none\"/>"),
+    ("highlighter", "<path d=\"M15.5 3.5L20.5 8.5L11 18H5.5V12.5Z\"/><path d=\"M4 20.5H19.5\"/>"),
+    ("arrow_diag", "<path d=\"M5.5 18.5L18.5 5.5\"/><path d=\"M10 5.5H18.5V14\"/>"),
+    ("rect_box", "<rect x=\"4\" y=\"5.5\" width=\"16\" height=\"13\" rx=\"2.5\"/>"),
+    ("mosaic", "<rect x=\"4\" y=\"4\" width=\"5\" height=\"5\" rx=\"0.8\" fill=\"currentColor\" stroke=\"none\"/><rect x=\"15\" y=\"4\" width=\"5\" height=\"5\" rx=\"0.8\" fill=\"currentColor\" stroke=\"none\"/><rect x=\"9.5\" y=\"9.5\" width=\"5\" height=\"5\" rx=\"0.8\" fill=\"currentColor\" stroke=\"none\"/><rect x=\"4\" y=\"15\" width=\"5\" height=\"5\" rx=\"0.8\" fill=\"currentColor\" stroke=\"none\"/><rect x=\"15\" y=\"15\" width=\"5\" height=\"5\" rx=\"0.8\" fill=\"currentColor\" stroke=\"none\"/>"),
+    ("image", "<rect x=\"3.5\" y=\"4.5\" width=\"17\" height=\"15\" rx=\"2.5\"/><circle cx=\"9\" cy=\"9.5\" r=\"1.5\" fill=\"currentColor\" stroke=\"none\"/><path d=\"M4.5 17L9.5 12L13.5 15.8L16.2 13.2L19.5 17\"/>"),
 ];
 
 #[cfg(test)]

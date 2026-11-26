@@ -461,6 +461,11 @@ async fn handle_client(stream: UnixStream, conn_id: u64, ctx: Arc<TunedCtx>) {
                 ctx.sched.pulse_interaction(duration_ms);
                 continue;
             }
+            DaemonReq::InputActivity => {
+                let sched = ctx.sched.clone();
+                tokio::task::spawn_blocking(move || sched.notify_remote_input());
+                continue;
+            }
             DaemonReq::SetPowerProfile { profile } => {
                 let prof = PowerProfile::from_str_lossy(&profile);
                 ctx.sched.set_base_profile(prof);

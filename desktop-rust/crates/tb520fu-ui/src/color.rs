@@ -320,14 +320,14 @@ impl Palette {
             light,
             glass,
             mat: match skin {
-                Skin::GlassLight => Rgba::rgba_f(244, 246, 252, 0.78),
+                Skin::GlassLight => Rgba::rgba_f(244, 246, 252, 0.58),
                 Skin::SolidLight => Rgba::hex(0xebeff6),
                 Skin::SolidDark => Rgba::hex(0x1c1f27),
-                Skin::GlassDark => Rgba::rgba_f(18, 22, 34, 0.76),
+                Skin::GlassDark => Rgba::rgba_f(18, 22, 34, 0.58),
             },
             glass_tint: match skin {
-                Skin::GlassLight => Rgba::rgba_f(244, 246, 252, 0.78),
-                Skin::GlassDark => Rgba::rgba_f(18, 22, 34, 0.76),
+                Skin::GlassLight => Rgba::rgba_f(244, 246, 252, 0.58),
+                Skin::GlassDark => Rgba::rgba_f(18, 22, 34, 0.58),
                 Skin::SolidLight => Rgba::hex(0xebeff6),
                 Skin::SolidDark => Rgba::hex(0x1c1f27),
             },

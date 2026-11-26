@@ -27,7 +27,7 @@ hotkey-overlay {
 
 prefer-no-csd
 
-spawn-at-startup "/usr/local/bin/tb520fu-shell" "--greeter" "--user" "debian" "--cmd" "/usr/local/bin/tb520fu-user-session"
+spawn-at-startup "/bin/sh" "-c" "/usr/local/bin/tb520fu-lock --greeter --cmd /usr/local/bin/tb520fu-user-session; /usr/local/bin/niri msg action quit --skip-confirmation"
 
 binds {
     XF86AudioRaiseVolume  allow-when-locked=true { spawn "tb520fu-shell" "vol" "+5"; }

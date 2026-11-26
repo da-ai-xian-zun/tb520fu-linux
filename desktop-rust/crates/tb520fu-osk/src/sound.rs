@@ -206,8 +206,8 @@ impl PulseSimple {
             let fn_write = *lib.get(b"pa_simple_write\0").ok()?;
             let fn_free = *lib.get(b"pa_simple_free\0").ok()?;
 
-            let app = CString::new("TB520FU OSK").unwrap();
-            let stream = CString::new("key-clicks").unwrap();
+            let app = CString::new("TB520FU OSK").ok()?;
+            let stream = CString::new("key-clicks").ok()?;
             let ss = PaSampleSpec {
                 format: 5, // PA_SAMPLE_FLOAT32LE
                 rate: RATE as u32,
@@ -381,7 +381,7 @@ fn mixer_loop(rx: mpsc::Receiver<ClickKind>, vol: Arc<AtomicU8>, style: Arc<Atom
                     voices
                         .iter()
                         .enumerate()
-                        .max_by(|a, b| a.1.pos.partial_cmp(&b.1.pos).unwrap())
+                        .max_by(|a, b| a.1.pos.total_cmp(&b.1.pos))
                         .map(|(i, _)| i)
                         .unwrap_or(0)
                 });

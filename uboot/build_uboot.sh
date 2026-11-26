@@ -38,6 +38,18 @@ LINUX_GZ="${LINUX_GZ:-$ROOT/../tb520fu-kernel-work/tb1-out/Image.gz}"
 OUT="${TB520FU_OUT:-$ROOT/out}"
 [ -f "$OUT/android.Image" ] || { echo "ERROR: missing $OUT/android.Image (extract stock boot_a kernel Image here first)" >&2; exit 1; }
 
+# Changes to upstream files (Kconfig/Makefile entries, board.c hooks, bounded SPMI wait) live
+# in one patch against U-Boot v2027.01-rc1 (dfcfc4c9); apply it unless the tree already has
+# it, so a fresh checkout builds too.
+UPATCH="$PORT/0001-tb520fu-upstream-changes.patch"
+if (cd "$SRC" && git apply --check --reverse "$UPATCH") 2>/dev/null; then
+	:
+elif (cd "$SRC" && git apply --check "$UPATCH"); then
+	(cd "$SRC" && git apply "$UPATCH")
+else
+	echo "ERROR: $UPATCH neither applies to nor is already in $SRC" >&2
+	exit 1
+fi
 cp "$PORT/tb520fu.config" "$PORT/tb520fu.env" "$SRC/board/qualcomm/"
 cp "$PORT/androidboot.c" "$PORT/bootflag.c" "$SRC/arch/arm/mach-snapdragon/"
 cp "$PORT/sm8650-lenovo-tb520fu-u-boot.dtsi" "$SRC/arch/arm/dts/"

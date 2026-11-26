@@ -1,0 +1,3 @@
+# TB520FU: override /usr/lib/udev/rules.d/85-nm-unmanaged.rules so NetworkManager
+# manages the side-by-side USB NCM link interface (02:52:0f:00:00:01) automatically.
+SUBSYSTEM=="net", ACTION=="add|change|move", ENV{DEVTYPE}=="gadget", ATTR{address}=="02:52:0f:00:00:01", ENV{NM_UNMANAGED}="0"

@@ -28,11 +28,47 @@ pub struct WinMenuState {
     pub is_floating: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolEffect {
     None,
     FocusQuickNoteOsk,
     SavedToast(&'static str),
+    /// Tray menu leaf activated; the shell forwards the DBusMenu `clicked` event.
+    TrayMenuLeaf { item_id: String, menu_id: i32 },
+    /// Polkit dialog password field tapped: focus + inline OSK.
+    PolkitFocusOsk,
+    PolkitCancel,
+    PolkitSubmit,
+    /// Bottom-corner gesture mapped to opening the pull-down console (left wing).
+    OpenConsole,
+    /// Bottom-corner gesture mapped to opening the control center (right wing).
+    OpenControlCenter,
+    /// Clipboard history entry selected -> publish text to Wayland selection.
+    CopyText(String),
+    /// Clipboard history entry selected -> publish PNG to Wayland selection.
+    CopyPng(Vec<u8>),
+}
+
+/// Selectable bottom-corner swipe-up action (`input.corner_left` / `corner_right`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CornerAction {
+    None,
+    QuickNote,
+    ScreenshotAnnot,
+    Console,
+    ControlCenter,
+}
+
+impl CornerAction {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "quick_note" => Self::QuickNote,
+            "screenshot_annot" => Self::ScreenshotAnnot,
+            "console" => Self::Console,
+            "control_center" => Self::ControlCenter,
+            _ => Self::None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +83,45 @@ pub struct InkStroke {
     pub color: Rgba,
     pub base_width: f32,
     pub pts: Vec<StrokePt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotTool {
+    Pen,
+    Highlighter,
+    Arrow,
+    Rect,
+    Mosaic,
+}
+
+#[derive(Debug, Clone)]
+pub enum AnnotItem {
+    Pen(InkStroke),
+    Highlighter(InkStroke),
+    Arrow {
+        color: Rgba,
+        width: f32,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    },
+    Rect {
+        color: Rgba,
+        width: f32,
+        rect: RectF,
+    },
+    Mosaic {
+        rect: RectF,
+        cells: Vec<(RectF, Rgba)>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingAnnotExport {
+    None,
+    SaveFile,
+    CopyClipboard,
 }
 
 const INK_COLORS: [Rgba; 5] = [
@@ -80,10 +155,12 @@ enum ToolHit {
     WinCenter(u64),
     WinClose(u64),
     // Annotation Toolbar
+    AnnotToolSelect(AnnotTool),
     AnnotColor(usize),
     AnnotWidth(usize),
     AnnotUndo,
     AnnotClear,
+    AnnotCopy,
     AnnotSave,
     AnnotClose,
 }
@@ -110,6 +187,12 @@ enum GutterDrag {
         vy: f32,
         max_press: f32,
     },
+    AnnotShape {
+        slot: i32,
+        tool: AnnotTool,
+        x0: f32,
+        y0: f32,
+    },
 }
 
 pub struct CompanionTools {
@@ -121,6 +204,11 @@ pub struct CompanionTools {
     cached_media_playing: bool,
     island_rect: RectF,
 
+    // Bottom-corner gesture mapping (Wave 2), refreshed from prefs every tick.
+    corner_left: CornerAction,
+    corner_right: CornerAction,
+    corner_pending: Option<CornerAction>,
+
     // 2. Quick Note Pad
     pub note_open: bool,
     pub note_focused: bool,
@@ -129,14 +217,17 @@ pub struct CompanionTools {
     pub note_caret_rect: Option<(i32, i32, i32, i32)>,
     pub note_pos: (f32, f32),
 
-    // 3. Screenshot + Stylus Annotation
+    // 3. Screenshot + Stylus Annotation (Pen / Highlighter / Arrow / Rect / Mosaic)
     pub annot_open: bool,
     pub annot_bg: Option<BitmapIcon>,
-    pub annot_strokes: Vec<InkStroke>,
+    pub annot_items: Vec<AnnotItem>,
     pub annot_predicted: Vec<StrokePt>,
+    pub annot_tool: AnnotTool,
     pub annot_color_idx: usize,
     pub annot_width_idx: usize,
-    pending_save_annot: bool,
+    pending_annot_export: PendingAnnotExport,
+    /// Encoded PNG produced by `AnnotCopy`, drained by the shell main loop into `ClipboardCtl`.
+    pub copied_annot_png: Option<Vec<u8>>,
 
     // 4. Optional Pen Orb
     pub orb_expanded: bool,
@@ -149,6 +240,16 @@ pub struct CompanionTools {
     // 6. Window Top-Pill Liquid Glass Menu Popover
     pub win_menu: Option<WinMenuState>,
     win_menu_rect: RectF,
+    /// SNI tray DBusMenu popup (anchored liquid glass, tools layer).
+    pub tray_menu: Option<crate::tray::TrayMenuState>,
+    /// Cmd channel into the tray D-Bus thread (close-on-dismiss etc.).
+    pub tray_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::tray::TrayCmd>>,
+    /// Clipboard History liquid-glass overlay (text + image history).
+    pub clip_popup: crate::clip_popup::ClipboardHistoryState,
+    /// Polkit authentication dialog (modal liquid-glass password card).
+    pub polkit: Option<crate::polkit_agent::PolkitDialog>,
+    /// Cmd channel into the polkit agent thread.
+    pub polkit_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::polkit_agent::PolkitCmd>>,
 
     hits: Vec<(RectF, ToolHit)>,
     note_header_rect: RectF,
@@ -175,6 +276,9 @@ impl CompanionTools {
             cached_media_artist: String::new(),
             cached_media_playing: false,
             island_rect: RectF::default(),
+            corner_left: CornerAction::QuickNote,
+            corner_right: CornerAction::ScreenshotAnnot,
+            corner_pending: None,
             note_open: false,
             note_focused: false,
             note_text,
@@ -183,17 +287,24 @@ impl CompanionTools {
             note_pos: (1060.0, 88.0),
             annot_open: false,
             annot_bg: None,
-            annot_strokes: Vec::new(),
+            annot_items: Vec::new(),
             annot_predicted: Vec::new(),
+            annot_tool: AnnotTool::Pen,
             annot_color_idx: 0,
             annot_width_idx: 1,
-            pending_save_annot: false,
+            pending_annot_export: PendingAnnotExport::None,
+            copied_annot_png: None,
             orb_expanded: false,
             orb_pos: (1404.0, 460.0),
             caption_text: String::new(),
             last_caption_poll: None,
             win_menu: None,
             win_menu_rect: RectF::default(),
+            tray_menu: None,
+            tray_tx: None,
+            clip_popup: crate::clip_popup::ClipboardHistoryState::new(),
+            polkit: None,
+            polkit_tx: None,
             hits: Vec::with_capacity(32),
             note_header_rect: RectF::default(),
             annot_bar_rect: RectF::default(),
@@ -232,21 +343,28 @@ impl CompanionTools {
     }
 
     pub fn start_screenshot_annotation(&mut self) {
-        let tmp_png = "/tmp/tb520fu_annot_capture.png";
-        let _ = fs::remove_file(tmp_png);
+        let capture_dir = std::env::var("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
+        let tmp_png = capture_dir.join(format!("tb520fu_annot_capture_{}.png", std::process::id()));
+        let _ = fs::remove_file(&tmp_png);
         let ok = Command::new("grim")
-            .arg(tmp_png)
+            .arg(&tmp_png)
             .status()
             .is_ok_and(|s| s.success());
         self.annot_bg = if ok {
-            BitmapIcon::from_photo_file(std::path::Path::new(tmp_png), 2944)
+            BitmapIcon::from_photo_file(&tmp_png, 2944)
         } else {
             None
         };
-        self.annot_strokes.clear();
+        let _ = fs::remove_file(&tmp_png);
+        self.annot_items.clear();
         self.annot_predicted.clear();
+        self.pending_annot_export = PendingAnnotExport::None;
+        self.copied_annot_png = None;
         self.annot_open = true;
         self.island_open = false;
+        self.clip_popup.close();
     }
 
     pub fn sync_island(&mut self, sys: &SysSnapshot) {
@@ -273,6 +391,9 @@ impl CompanionTools {
     pub fn has_visible_layer(&self, prefs: &ShellPrefs, _niri: &NiriSnapshot) -> bool {
         self.annot_open
             || self.win_menu.is_some()
+            || self.tray_menu.is_some()
+            || self.clip_popup.open
+            || self.polkit.is_some()
             || self.island_open
             || self.island_reveal.pos > 0.004
             || self.note_open
@@ -282,6 +403,8 @@ impl CompanionTools {
     }
 
     pub fn tick(&mut self, dt: f32, sys: &SysSnapshot, prefs: &ShellPrefs) -> bool {
+        self.corner_left = CornerAction::parse(&prefs.corner_left);
+        self.corner_right = CornerAction::parse(&prefs.corner_right);
         self.sync_island(sys);
         let mut rd = self.island_reveal.step(dt);
         if self.island_reveal.pos <= 0.002 && self.island_reveal.target == 0.0 && !self.island_open {
@@ -350,9 +473,26 @@ impl CompanionTools {
         // Full-screen Screenshot + Stylus Annotation mode takes exclusive full-screen input
         if self.annot_open {
             self.render_annotation_mode(canvas, icons, text, pal, sw, sh);
-            if self.pending_save_annot {
-                self.pending_save_annot = false;
-                save_annotated_canvas(canvas);
+            match self.pending_annot_export {
+                PendingAnnotExport::None => {}
+                PendingAnnotExport::SaveFile => {
+                    self.pending_annot_export = PendingAnnotExport::None;
+                    save_annotated_canvas(canvas);
+                    self.annot_open = false;
+                    self.annot_items.clear();
+                    self.annot_predicted.clear();
+                    self.annot_bg = None;
+                }
+                PendingAnnotExport::CopyClipboard => {
+                    self.pending_annot_export = PendingAnnotExport::None;
+                    if let Ok(png_bytes) = canvas.encode_png_bytes() {
+                        self.copied_annot_png = Some(png_bytes);
+                    }
+                    self.annot_open = false;
+                    self.annot_items.clear();
+                    self.annot_predicted.clear();
+                    self.annot_bg = None;
+                }
             }
             return vec![RectF::new(0.0, 0.0, sw, sh)];
         }
@@ -993,6 +1133,37 @@ impl CompanionTools {
             regions.push(r_zone);
         }
 
+        // 7. SNI tray DBusMenu popup: full-screen input capture like win_menu so
+        //    an outside tap dismisses it; auto-close when Overview opens.
+        if let Some(tm) = &mut self.tray_menu {
+            if niri.overview {
+                let id = tm.item_id.clone();
+                self.tray_menu = None;
+                if let Some(tx) = &self.tray_tx {
+                    let _ = tx.send(crate::tray::TrayCmd::CloseMenu { item_id: id });
+                }
+            } else {
+                tm.render(canvas, icons, text, pal, sw, sh);
+                return vec![RectF::new(0.0, 0.0, sw, sh)];
+            }
+        }
+
+        // 7b. Clipboard History floating overlay (text + image history, modal dismiss on outside tap)
+        if self.clip_popup.open {
+            if niri.overview {
+                self.clip_popup.close();
+            } else {
+                self.clip_popup.render(canvas, icons, text, pal, sw, sh);
+                return vec![RectF::new(0.0, 0.0, sw, sh)];
+            }
+        }
+
+        // 8. Polkit modal password dialog: topmost, swallows all input.
+        if let Some(pd) = &mut self.polkit {
+            pd.render(canvas, icons, text, pal, sw, sh);
+            return vec![RectF::new(0.0, 0.0, sw, sh)];
+        }
+
         if self.win_menu.is_some() {
             return vec![RectF::new(0.0, 0.0, sw, sh)];
         }
@@ -1018,24 +1189,58 @@ impl CompanionTools {
             canvas.draw_wallpaper_background(full, 1.0);
         }
 
-        // Render all committed + active strokes + motion-predicted tip!
-        for stroke in &self.annot_strokes {
-            draw_ink_polyline(canvas, &stroke.pts, stroke.color, stroke.base_width);
+        // Render all committed + active annotations (Mosaic -> Highlighter -> Pen -> Shapes)
+        for item in &self.annot_items {
+            match item {
+                AnnotItem::Pen(stroke) => {
+                    draw_ink_polyline(canvas, &stroke.pts, stroke.color, stroke.base_width);
+                }
+                AnnotItem::Highlighter(stroke) => {
+                    draw_highlighter_polyline(
+                        canvas,
+                        &stroke.pts,
+                        stroke.color.with_alpha(0.36),
+                        stroke.base_width * 2.8,
+                    );
+                }
+                AnnotItem::Arrow {
+                    color,
+                    width,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                } => {
+                    draw_arrow(canvas, *x0, *y0, *x1, *y1, *width, *color);
+                }
+                AnnotItem::Rect { color, width, rect } => {
+                    if rect.w >= 2.0 && rect.h >= 2.0 {
+                        canvas.stroke_round_rect(*rect, 8.0, *width, *color);
+                    }
+                }
+                AnnotItem::Mosaic { cells, .. } => {
+                    for &(cell_r, col) in cells {
+                        canvas.fill_rect(cell_r, col);
+                    }
+                }
+            }
         }
-        if let Some(cur) = self.annot_strokes.last() {
-            if !self.annot_predicted.is_empty() && !cur.pts.is_empty() {
-                let mut chain = Vec::with_capacity(self.annot_predicted.len() + 1);
-                chain.push(*cur.pts.last().unwrap());
-                chain.extend_from_slice(&self.annot_predicted);
-                draw_ink_polyline(canvas, &chain, cur.color, cur.base_width);
+        if let Some(AnnotItem::Pen(cur)) = self.annot_items.last() {
+            if !self.annot_predicted.is_empty() {
+                if let Some(&last_pt) = cur.pts.last() {
+                    let mut chain = Vec::with_capacity(self.annot_predicted.len() + 1);
+                    chain.push(last_pt);
+                    chain.extend_from_slice(&self.annot_predicted);
+                    draw_ink_polyline(canvas, &chain, cur.color, cur.base_width);
+                }
             }
         }
 
-        // Floating Liquid Glass Annotation Toolbar (skipped on the single frame when saving PNG!)
-        if self.pending_save_annot {
+        // Floating Liquid Glass Annotation Toolbar (skipped on the single export frame!)
+        if self.pending_annot_export != PendingAnnotExport::None {
             return;
         }
-        let bw = 544.0_f32.min(sw - 32.0);
+        let bw = 824.0_f32.min(sw - 24.0);
         let bh = 54.0_f32;
         let bar = RectF::new((sw - bw) * 0.5, sh - bh - 22.0, bw, bh);
         self.annot_bar_rect = bar;
@@ -1043,60 +1248,127 @@ impl CompanionTools {
         canvas.draw_glass_shadow(bar, 27.0, 18.0, 6.0, 0.42);
         canvas.fill_glass_panel(bar, 27.0, pal, 1.0);
 
-        let mut x = bar.x + 16.0;
+        let mut x = bar.x + 14.0;
         let cy = bar.y + bh * 0.5;
-        for (ci, &col) in INK_COLORS.iter().enumerate() {
-            let cr = RectF::new(x, cy - 13.0, 26.0, 26.0);
-            canvas.fill_round_rect(cr, 13.0, col);
-            if self.annot_color_idx == ci {
-                canvas.stroke_round_rect(cr.inset(-3.0, -3.0), 16.0, 2.0, Rgba::WHITE);
-            }
-            self.hits.push((cr.inset(-4.0, -4.0), ToolHit::AnnotColor(ci)));
-            x += 34.0;
+
+        // 1. Five annotation tools: Pen / Highlighter / Arrow / Rect / Mosaic
+        for (tool, ic_name) in [
+            (AnnotTool::Pen, "stylus"),
+            (AnnotTool::Highlighter, "highlighter"),
+            (AnnotTool::Arrow, "arrow_diag"),
+            (AnnotTool::Rect, "rect_box"),
+            (AnnotTool::Mosaic, "mosaic"),
+        ] {
+            let tr = RectF::new(x, cy - 17.0, 34.0, 34.0);
+            let active = self.annot_tool == tool;
+            canvas.fill_round_rect(tr, 17.0, if active { pal.acc } else { pal.chip });
+            icons.draw(
+                canvas,
+                ic_name,
+                tr.inset(8.0, 8.0),
+                if active { Rgba::WHITE } else { pal.icon2 },
+                2.0,
+            );
+            self.hits.push((tr, ToolHit::AnnotToolSelect(tool)));
+            x += 38.0;
         }
 
-        x += 8.0;
-        for (wi, &w_px) in INK_WIDTHS.iter().enumerate() {
-            let wr = RectF::new(x, cy - 15.0, 30.0, 30.0);
-            if self.annot_width_idx == wi {
-                canvas.fill_round_rect(wr, 15.0, pal.acc_soft);
+        // Hairline separator
+        x += 4.0;
+        canvas.fill_rect(RectF::new(x, cy - 13.0, 1.0, 26.0), pal.sep);
+        x += 10.0;
+
+        // 2. Five ink colors
+        for (ci, &col) in INK_COLORS.iter().enumerate() {
+            let cr = RectF::new(x, cy - 12.0, 24.0, 24.0);
+            canvas.fill_round_rect(cr, 12.0, col);
+            if self.annot_color_idx == ci {
+                canvas.stroke_round_rect(cr.inset(-3.0, -3.0), 15.0, 2.0, Rgba::WHITE);
             }
-            let dot = (w_px * 1.6).clamp(5.0, 15.0);
+            self.hits.push((cr.inset(-4.0, -4.0), ToolHit::AnnotColor(ci)));
+            x += 31.0;
+        }
+
+        x += 6.0;
+        // 3. Three stroke widths
+        for (wi, &w_px) in INK_WIDTHS.iter().enumerate() {
+            let wr = RectF::new(x, cy - 15.0, 28.0, 30.0);
+            if self.annot_width_idx == wi {
+                canvas.fill_round_rect(wr, 14.0, pal.acc_soft);
+            }
+            let dot = (w_px * 1.5).clamp(5.0, 14.0);
             canvas.fill_round_rect(
-                RectF::new(wr.x + (30.0 - dot) * 0.5, wr.y + (30.0 - dot) * 0.5, dot, dot),
+                RectF::new(wr.x + (28.0 - dot) * 0.5, wr.y + (30.0 - dot) * 0.5, dot, dot),
                 dot * 0.5,
                 pal.ink,
             );
             self.hits.push((wr, ToolHit::AnnotWidth(wi)));
-            x += 34.0;
+            x += 31.0;
         }
 
+        x += 6.0;
+        canvas.fill_rect(RectF::new(x, cy - 13.0, 1.0, 26.0), pal.sep);
         x += 10.0;
+
+        // 4. Undo / Clear / Copy to Clipboard / Save PNG / Close
         for (ic, lbl, hit, accent) in [
             (Some("undo"), "", ToolHit::AnnotUndo, false),
             (Some("trash"), "", ToolHit::AnnotClear, false),
+            (Some("copy"), "复制", ToolHit::AnnotCopy, false),
             (None, "保存", ToolHit::AnnotSave, true),
             (Some("close"), "", ToolHit::AnnotClose, false),
         ] {
-            let kw = if accent { 64.0 } else { 36.0 };
+            let kw = if !lbl.is_empty() && ic.is_some() {
+                68.0
+            } else if !lbl.is_empty() {
+                58.0
+            } else {
+                34.0
+            };
             let kr = RectF::new(x, cy - 18.0, kw, 36.0);
             canvas.fill_round_rect(kr, 18.0, if accent { pal.acc } else { pal.chip });
             if let Some(icon_name) = ic {
-                icons.draw(canvas, icon_name, kr.inset(9.0, 9.0), pal.icon2, 2.0);
+                if lbl.is_empty() {
+                    icons.draw(canvas, icon_name, kr.inset(8.5, 8.5), pal.icon2, 2.0);
+                } else {
+                    icons.draw(
+                        canvas,
+                        icon_name,
+                        RectF::new(kr.x + 9.0, kr.y + 10.0, 16.0, 16.0),
+                        pal.icon2,
+                        1.9,
+                    );
+                    text.draw_in_rect(
+                        canvas,
+                        lbl,
+                        RectF::new(kr.x + 26.0, kr.y, kw - 32.0, kr.h),
+                        12.8,
+                        FontWeight::SemiBold,
+                        pal.ink,
+                        Align::Center,
+                    );
+                }
             } else {
                 text.draw_in_rect(
                     canvas,
                     lbl,
                     kr,
-                    13.2,
+                    13.0,
                     FontWeight::SemiBold,
                     Rgba::WHITE,
                     Align::Center,
                 );
             }
             self.hits.push((kr, hit));
-            x += kw + 8.0;
+            x += kw + 7.0;
         }
+    }
+
+    pub fn on_scroll(&mut self, dy: f32) -> bool {
+        if self.clip_popup.open {
+            return self.clip_popup.scroll_by(dy);
+        }
+        false
     }
 
     pub fn on_touch_down(
@@ -1108,29 +1380,96 @@ impl CompanionTools {
         sh: f32,
         prefs: &ShellPrefs,
     ) -> bool {
+        if let Some(pd) = &mut self.polkit {
+            return pd.on_touch_down(slot, x, y);
+        }
+        if self.clip_popup.open {
+            return self.clip_popup.on_touch_down(slot, x, y);
+        }
+        if let Some(tm) = &mut self.tray_menu {
+            if tm.contains(x, y) {
+                return tm.on_touch_down(slot, x, y);
+            }
+            let id = tm.item_id.clone();
+            self.tray_menu = None;
+            if let Some(tx) = &self.tray_tx {
+                let _ = tx.send(crate::tray::TrayCmd::CloseMenu { item_id: id });
+            }
+            return false;
+        }
         if self.annot_open {
             if self.annot_bar_rect.contains(x, y) {
                 return true;
             }
             let col = INK_COLORS[self.annot_color_idx];
             let bw = INK_WIDTHS[self.annot_width_idx];
-            self.annot_strokes.push(InkStroke {
-                color: col,
-                base_width: bw,
-                pts: vec![StrokePt {
-                    x,
-                    y,
-                    pressure: 0.75,
-                }],
-            });
-            self.annot_predicted.clear();
-            self.drag = GutterDrag::AnnotDraw {
-                slot,
-                last_t: Instant::now(),
-                vx: 0.0,
-                vy: 0.0,
-                max_press: 0.75,
-            };
+            match self.annot_tool {
+                AnnotTool::Pen | AnnotTool::Highlighter => {
+                    let stroke = InkStroke {
+                        color: col,
+                        base_width: bw,
+                        pts: vec![StrokePt {
+                            x,
+                            y,
+                            pressure: 0.75,
+                        }],
+                    };
+                    if self.annot_tool == AnnotTool::Highlighter {
+                        self.annot_items.push(AnnotItem::Highlighter(stroke));
+                    } else {
+                        self.annot_items.push(AnnotItem::Pen(stroke));
+                    }
+                    self.annot_predicted.clear();
+                    self.drag = GutterDrag::AnnotDraw {
+                        slot,
+                        last_t: Instant::now(),
+                        vx: 0.0,
+                        vy: 0.0,
+                        max_press: 0.75,
+                    };
+                }
+                AnnotTool::Arrow => {
+                    self.annot_items.push(AnnotItem::Arrow {
+                        color: col,
+                        width: bw.max(3.2),
+                        x0: x,
+                        y0: y,
+                        x1: x,
+                        y1: y,
+                    });
+                    self.drag = GutterDrag::AnnotShape {
+                        slot,
+                        tool: AnnotTool::Arrow,
+                        x0: x,
+                        y0: y,
+                    };
+                }
+                AnnotTool::Rect => {
+                    self.annot_items.push(AnnotItem::Rect {
+                        color: col,
+                        width: bw.max(2.6),
+                        rect: RectF::new(x, y, 0.0, 0.0),
+                    });
+                    self.drag = GutterDrag::AnnotShape {
+                        slot,
+                        tool: AnnotTool::Rect,
+                        x0: x,
+                        y0: y,
+                    };
+                }
+                AnnotTool::Mosaic => {
+                    self.annot_items.push(AnnotItem::Mosaic {
+                        rect: RectF::new(x, y, 0.0, 0.0),
+                        cells: Vec::new(),
+                    });
+                    self.drag = GutterDrag::AnnotShape {
+                        slot,
+                        tool: AnnotTool::Mosaic,
+                        x0: x,
+                        y0: y,
+                    };
+                }
+            }
             return true;
         }
 
@@ -1187,6 +1526,17 @@ impl CompanionTools {
     }
 
     pub fn on_touch_motion(&mut self, slot: i32, x: f32, y: f32) -> bool {
+        if self.polkit.is_some() {
+            return true;
+        }
+        if self.clip_popup.open {
+            return self.clip_popup.on_touch_motion(slot, x, y);
+        }
+        if let Some(tm) = &mut self.tray_menu {
+            if tm.on_touch_motion(slot, x, y) {
+                return true;
+            }
+        }
         match &mut self.drag {
             GutterDrag::AnnotDraw {
                 slot: s,
@@ -1198,8 +1548,15 @@ impl CompanionTools {
                 let now = Instant::now();
                 let dt = now.duration_since(*last_t).as_secs_f32().clamp(0.001, 0.05);
                 *last_t = now;
-                if let Some(stroke) = self.annot_strokes.last_mut() {
-                    let prev = *stroke.pts.last().unwrap();
+                let (is_pen, stroke_opt) = match self.annot_items.last_mut() {
+                    Some(AnnotItem::Pen(st)) => (true, Some(st)),
+                    Some(AnnotItem::Highlighter(st)) => (false, Some(st)),
+                    _ => (false, None),
+                };
+                if let Some(stroke) = stroke_opt {
+                    let Some(&prev) = stroke.pts.last() else {
+                        return false;
+                    };
                     let dx = x - prev.x;
                     let dy = y - prev.y;
                     if dx.hypot(dy) < 0.8 {
@@ -1208,7 +1565,11 @@ impl CompanionTools {
                     *vx = *vx * 0.45 + (dx / dt) * 0.55;
                     *vy = *vy * 0.45 + (dy / dt) * 0.55;
                     let speed = vx.hypot(*vy);
-                    let press = (0.92 - (speed / 3600.0) * 0.35).clamp(0.35, 1.0);
+                    let press = if is_pen {
+                        (0.92 - (speed / 3600.0) * 0.35).clamp(0.35, 1.0)
+                    } else {
+                        1.0
+                    };
                     *max_press = max_press.max(press);
                     stroke.pts.push(StrokePt {
                         x,
@@ -1218,7 +1579,7 @@ impl CompanionTools {
 
                     // 2-step velocity motion prediction (`8.3ms` lookahead @ 120Hz), guarded against lift-tail hooks!
                     self.annot_predicted.clear();
-                    if press * 3.0 >= *max_press * 2.0 && speed > 45.0 {
+                    if is_pen && press * 3.0 >= *max_press * 2.0 && speed > 45.0 {
                         for step in 1..=2 {
                             let look_t = (step as f32) * 0.0042;
                             self.annot_predicted.push(StrokePt {
@@ -1228,6 +1589,32 @@ impl CompanionTools {
                             });
                         }
                     }
+                }
+                return true;
+            }
+            GutterDrag::AnnotShape {
+                slot: s,
+                tool,
+                x0,
+                y0,
+            } if *s == slot => {
+                let (sx0, sy0, t) = (*x0, *y0, *tool);
+                let sw = self.last_screen_w;
+                let sh = self.last_screen_h;
+                match (t, self.annot_items.last_mut()) {
+                    (AnnotTool::Arrow, Some(AnnotItem::Arrow { x1, y1, .. })) => {
+                        *x1 = x;
+                        *y1 = y;
+                    }
+                    (AnnotTool::Rect, Some(AnnotItem::Rect { rect, .. })) => {
+                        *rect = RectF::new(sx0.min(x), sy0.min(y), (x - sx0).abs(), (y - sy0).abs());
+                    }
+                    (AnnotTool::Mosaic, Some(AnnotItem::Mosaic { rect, cells })) => {
+                        let r = RectF::new(sx0.min(x), sy0.min(y), (x - sx0).abs(), (y - sy0).abs());
+                        *rect = r;
+                        *cells = build_mosaic_cells(r, self.annot_bg.as_ref(), sw, sh);
+                    }
+                    _ => {}
                 }
                 return true;
             }
@@ -1247,11 +1634,17 @@ impl CompanionTools {
                 if dy > 36.0 && dx > 24.0 {
                     *fired = true;
                     HapticEngine::global().pulse_norm(HapticKind::Medium, if *left_corner { 0.1 } else { 0.9 });
-                    if *left_corner {
-                        self.note_open = true;
-                        self.note_focused = true;
-                    } else {
-                        self.start_screenshot_annotation();
+                    let action = if *left_corner { self.corner_left } else { self.corner_right };
+                    match action {
+                        CornerAction::QuickNote => {
+                            self.note_open = true;
+                            self.note_focused = true;
+                        }
+                        CornerAction::ScreenshotAnnot => self.start_screenshot_annotation(),
+                        CornerAction::Console | CornerAction::ControlCenter => {
+                            self.corner_pending = Some(action);
+                        }
+                        CornerAction::None => {}
                     }
                     return true;
                 }
@@ -1269,17 +1662,71 @@ impl CompanionTools {
         sys: &mut SysSnapshot,
         niri: &NiriSnapshot,
     ) -> ToolEffect {
+        if let Some(pd) = &mut self.polkit {
+            return match pd.on_touch_up(slot, x, y) {
+                crate::polkit_agent::PolkitTouch::FocusField => ToolEffect::PolkitFocusOsk,
+                crate::polkit_agent::PolkitTouch::Cancel => ToolEffect::PolkitCancel,
+                crate::polkit_agent::PolkitTouch::Submit => ToolEffect::PolkitSubmit,
+                crate::polkit_agent::PolkitTouch::None => ToolEffect::None,
+            };
+        }
+        if self.clip_popup.open {
+            return match self.clip_popup.on_touch_up(slot, x, y) {
+                crate::clip_popup::ClipPopupAction::SelectText(t) => ToolEffect::CopyText(t),
+                crate::clip_popup::ClipPopupAction::SelectPng(p) => ToolEffect::CopyPng(p),
+                _ => ToolEffect::None,
+            };
+        }
+        if let Some(tm) = &mut self.tray_menu {
+            let act = tm.on_touch_up(slot, x, y);
+            let id = tm.item_id.clone();
+            match act {
+                crate::tray::TrayMenuAction::LeafClick(menu_id) => {
+                    return ToolEffect::TrayMenuLeaf { item_id: id, menu_id };
+                }
+                crate::tray::TrayMenuAction::Dismiss => {
+                    self.tray_menu = None;
+                    if let Some(tx) = &self.tray_tx {
+                        let _ = tx.send(crate::tray::TrayCmd::CloseMenu { item_id: id });
+                    }
+                    return ToolEffect::None;
+                }
+                crate::tray::TrayMenuAction::None => return ToolEffect::None,
+            }
+        }
         let g = std::mem::replace(&mut self.drag, GutterDrag::None);
         match g {
             GutterDrag::AnnotDraw { slot: s, .. } if s == slot => {
                 self.annot_predicted.clear();
                 return ToolEffect::None;
             }
+            GutterDrag::AnnotShape { slot: s, .. } if s == slot => {
+                // Drop degenerate zero-size shape clicks
+                let is_tiny = match self.annot_items.last() {
+                    Some(AnnotItem::Arrow { x0, y0, x1, y1, .. }) => (x1 - x0).hypot(y1 - y0) < 6.0,
+                    Some(AnnotItem::Rect { rect, .. }) | Some(AnnotItem::Mosaic { rect, .. }) => {
+                        rect.w < 6.0 && rect.h < 6.0
+                    }
+                    _ => false,
+                };
+                if is_tiny {
+                    self.annot_items.pop();
+                }
+                return ToolEffect::None;
+            }
             GutterDrag::NoteMove { slot: s, .. } if s == slot => {
                 return ToolEffect::None;
             }
             GutterDrag::CornerSwipe { slot: s, fired, left_corner, .. } if s == slot => {
-                if fired && left_corner {
+                if let Some(a) = self.corner_pending.take() {
+                    return match a {
+                        CornerAction::Console => ToolEffect::OpenConsole,
+                        CornerAction::ControlCenter => ToolEffect::OpenControlCenter,
+                        _ => ToolEffect::None,
+                    };
+                }
+                let action = if left_corner { self.corner_left } else { self.corner_right };
+                if fired && action == CornerAction::QuickNote {
                     return ToolEffect::FocusQuickNoteOsk;
                 }
                 return ToolEffect::None;
@@ -1358,6 +1805,9 @@ impl CompanionTools {
                 self.win_menu = None;
                 close_window(win_id);
             }
+            ToolHit::AnnotToolSelect(tool) => {
+                self.annot_tool = tool;
+            }
             ToolHit::AnnotColor(ci) => {
                 self.annot_color_idx = ci;
             }
@@ -1365,18 +1815,23 @@ impl CompanionTools {
                 self.annot_width_idx = wi;
             }
             ToolHit::AnnotUndo => {
-                self.annot_strokes.pop();
+                self.annot_items.pop();
             }
             ToolHit::AnnotClear => {
-                self.annot_strokes.clear();
+                self.annot_items.clear();
+            }
+            ToolHit::AnnotCopy => {
+                self.pending_annot_export = PendingAnnotExport::CopyClipboard;
+                return ToolEffect::SavedToast("批注已复制到剪贴板");
             }
             ToolHit::AnnotSave => {
-                self.pending_save_annot = true;
+                self.pending_annot_export = PendingAnnotExport::SaveFile;
                 return ToolEffect::SavedToast("批注已保存至 ~/Pictures");
             }
             ToolHit::AnnotClose => {
                 self.annot_open = false;
-                self.annot_strokes.clear();
+                self.annot_items.clear();
+                self.annot_predicted.clear();
                 self.annot_bg = None;
             }
         }
@@ -1400,6 +1855,73 @@ fn draw_ink_polyline(canvas: &mut Canvas, pts: &[StrokePt], color: Rgba, base_w:
         let w = (base_w * (a.pressure + b.pressure) * 0.5).max(1.4);
         canvas.draw_line(a.x, a.y, b.x, b.y, w, color);
     }
+}
+
+fn draw_highlighter_polyline(canvas: &mut Canvas, pts: &[StrokePt], color: Rgba, width: f32) {
+    if pts.is_empty() {
+        return;
+    }
+    let w = width.max(10.0);
+    if pts.len() == 1 {
+        let p = pts[0];
+        canvas.fill_round_rect(RectF::new(p.x - w * 0.5, p.y - w * 0.5, w, w), w * 0.5, color);
+        return;
+    }
+    for pair in pts.windows(2) {
+        canvas.draw_line(pair[0].x, pair[0].y, pair[1].x, pair[1].y, w, color);
+    }
+}
+
+fn draw_arrow(canvas: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: Rgba) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = dx.hypot(dy);
+    if len < 2.0 {
+        return;
+    }
+    canvas.draw_line(x0, y0, x1, y1, width, color);
+    let ang = dy.atan2(dx);
+    let head = (width * 3.4).clamp(14.0, 28.0).min(len * 0.45);
+    let spread = 0.48_f32; // ~27.5 deg
+    let lx = x1 - head * (ang - spread).cos();
+    let ly = y1 - head * (ang - spread).sin();
+    let rx = x1 - head * (ang + spread).cos();
+    let ry = y1 - head * (ang + spread).sin();
+    canvas.draw_line(x1, y1, lx, ly, width, color);
+    canvas.draw_line(x1, y1, rx, ry, width, color);
+}
+
+fn build_mosaic_cells(
+    rect: RectF,
+    bg: Option<&BitmapIcon>,
+    sw: f32,
+    sh: f32,
+) -> Vec<(RectF, Rgba)> {
+    const CELL: f32 = 12.0;
+    if rect.w < 2.0 || rect.h < 2.0 || sw <= 1.0 || sh <= 1.0 {
+        return Vec::new();
+    }
+    let cols = ((rect.w / CELL).ceil() as usize).clamp(1, 140);
+    let rows = ((rect.h / CELL).ceil() as usize).clamp(1, 90);
+    let cw = rect.w / (cols as f32);
+    let ch = rect.h / (rows as f32);
+    let mut cells = Vec::with_capacity(cols * rows);
+    for r in 0..rows {
+        for c in 0..cols {
+            let x = rect.x + (c as f32) * cw;
+            let y = rect.y + (r as f32) * ch;
+            let cr = RectF::new(x, y, cw + 0.5, ch + 0.5);
+            let col = if let Some(bmp) = bg {
+                bmp.sample_avg_rgba(x / sw, y / sh, (x + cw) / sw, (y + ch) / sh)
+            } else if (r + c) % 2 == 0 {
+                Rgba::hex(0x64748b)
+            } else {
+                Rgba::hex(0x475569)
+            };
+            cells.push((cr, col));
+        }
+    }
+    cells
 }
 
 fn save_annotated_canvas(canvas: &Canvas) {
@@ -1429,6 +1951,21 @@ fn save_annotated_canvas(canvas: &Canvas) {
 mod tests {
     use super::*;
     use tb520fu_ui::color::Skin;
+
+    #[test]
+    fn tray_menu_keeps_tools_layer_mapped() {
+        let mut tools = CompanionTools::new();
+        let prefs = ShellPrefs::default();
+        let niri = NiriSnapshot::default();
+        assert!(!tools.has_visible_layer(&prefs, &niri));
+        tools.tray_menu = Some(crate::tray::TrayMenuState::new(
+            "x".into(),
+            vec![],
+            100.0,
+            36.0,
+        ));
+        assert!(tools.has_visible_layer(&prefs, &niri));
+    }
 
     #[test]
     fn island_pop_smoothly_retracts_on_dismiss_while_immediately_releasing_input() {
@@ -1474,5 +2011,41 @@ mod tests {
             tools.tick(1.0 / 120.0, &sys, &prefs);
         }
         assert!(!tools.has_visible_layer(&prefs, &niri));
+    }
+
+    #[test]
+    fn annotation_tools_mosaic_arrow_rect_and_clip_popup_layer() {
+        let mut tools = CompanionTools::new();
+        let prefs = ShellPrefs::default();
+        let niri = NiriSnapshot::default();
+        assert!(!tools.has_visible_layer(&prefs, &niri));
+
+        // Clipboard popup keeps tools layer mapped
+        tools.clip_popup.toggle();
+        assert!(tools.has_visible_layer(&prefs, &niri));
+        tools.clip_popup.close();
+        assert!(!tools.has_visible_layer(&prefs, &niri));
+
+        // Annotation shapes + mosaic cell generation
+        tools.annot_open = true;
+        tools.last_screen_w = 1472.0;
+        tools.last_screen_h = 920.0;
+        let mut sys = SysSnapshot::default();
+
+        tools.annot_tool = AnnotTool::Mosaic;
+        assert!(tools.on_touch_down(1, 100.0, 100.0, 1472.0, 920.0, &prefs));
+        assert!(tools.on_touch_motion(1, 160.0, 148.0));
+        let _ = tools.on_touch_up(1, 160.0, 148.0, &mut sys, &niri);
+        assert!(matches!(
+            tools.annot_items.last(),
+            Some(AnnotItem::Mosaic { cells, .. }) if cells.len() >= 16
+        ));
+
+        tools.annot_tool = AnnotTool::Arrow;
+        assert!(tools.on_touch_down(2, 200.0, 200.0, 1472.0, 920.0, &prefs));
+        assert!(tools.on_touch_motion(2, 340.0, 260.0));
+        let _ = tools.on_touch_up(2, 340.0, 260.0, &mut sys, &niri);
+        assert_eq!(tools.annot_items.len(), 2);
+        assert!(matches!(tools.annot_items[1], AnnotItem::Arrow { .. }));
     }
 }

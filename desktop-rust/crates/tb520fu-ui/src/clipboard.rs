@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::hash::{Hash, Hasher};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
@@ -12,9 +12,23 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_source_v1,
 };
 
+const MAX_TEXT_BYTES: usize = 65_536;
+const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+const PIPE_READ_TIMEOUT: Duration = Duration::from_millis(800);
+const PIPE_WRITE_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// Incoming clipboard payload observed via `zwlr-data-control-v1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardItem {
+    Text(String),
+    ImagePng(Vec<u8>),
+}
+
 pub enum ClipboardCmd {
     SetText(String),
     SetTextAck(String, mpsc::SyncSender<bool>),
+    SetPng(Vec<u8>),
+    SetPngAck(Vec<u8>, mpsc::SyncSender<bool>),
 }
 
 #[derive(Clone)]
@@ -24,27 +38,7 @@ pub struct ClipboardCtl {
 }
 
 impl ClipboardCtl {
-    pub fn set_text(&self, text: String) -> bool {
-        let ok = self.tx.send(ClipboardCmd::SetText(text)).is_ok();
-        if ok && self.cmd_wake_fd >= 0 {
-            let one: u64 = 1;
-            unsafe {
-                let _ = libc::write(
-                    self.cmd_wake_fd,
-                    &one as *const u64 as *const libc::c_void,
-                    8,
-                );
-            }
-        }
-        ok
-    }
-
-    /// Set clipboard selection via `zwlr-data-control-v1` and wait up to `8 ms` for flush ack.
-    pub fn set_text_ack(&self, text: String) -> bool {
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if self.tx.send(ClipboardCmd::SetTextAck(text, ack_tx)).is_err() {
-            return false;
-        }
+    fn wake(&self) {
         if self.cmd_wake_fd >= 0 {
             let one: u64 = 1;
             unsafe {
@@ -55,15 +49,78 @@ impl ClipboardCtl {
                 );
             }
         }
+    }
+
+    pub fn set_text(&self, text: String) -> bool {
+        let ok = self.tx.send(ClipboardCmd::SetText(text)).is_ok();
+        if ok {
+            self.wake();
+        }
+        ok
+    }
+
+    /// Set clipboard selection via `zwlr-data-control-v1` and wait up to `8 ms` for flush ack.
+    pub fn set_text_ack(&self, text: String) -> bool {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.tx.send(ClipboardCmd::SetTextAck(text, ack_tx)).is_err() {
+            return false;
+        }
+        self.wake();
         ack_rx
             .recv_timeout(Duration::from_millis(8))
             .unwrap_or(false)
     }
+
+    /// Publish an `image/png` selection via `zwlr-data-control-v1` (zero external `wl-copy` fork).
+    pub fn set_png(&self, png_bytes: Vec<u8>) -> bool {
+        if png_bytes.is_empty() || png_bytes.len() > MAX_IMAGE_BYTES {
+            return false;
+        }
+        let ok = self.tx.send(ClipboardCmd::SetPng(png_bytes)).is_ok();
+        if ok {
+            self.wake();
+        }
+        ok
+    }
+
+    /// Publish an `image/png` selection and wait briefly for compositor flush confirmation.
+    pub fn set_png_ack(&self, png_bytes: Vec<u8>) -> bool {
+        if png_bytes.is_empty() || png_bytes.len() > MAX_IMAGE_BYTES {
+            return false;
+        }
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.tx.send(ClipboardCmd::SetPngAck(png_bytes, ack_tx)).is_err() {
+            return false;
+        }
+        self.wake();
+        ack_rx
+            .recv_timeout(Duration::from_millis(24))
+            .unwrap_or(false)
+    }
 }
 
+#[derive(Default)]
 struct OfferEntry {
     has_utf8: bool,
     has_plain: bool,
+    has_png: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingMime {
+    Utf8,
+    Plain,
+    Png,
+}
+
+impl PendingMime {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Utf8 => "text/plain;charset=utf-8",
+            Self::Plain => "text/plain",
+            Self::Png => "image/png",
+        }
+    }
 }
 
 struct ClipWlState {
@@ -71,9 +128,133 @@ struct ClipWlState {
     seat: Option<wl_seat::WlSeat>,
     dev: Option<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1>,
     active_source: Option<zwlr_data_control_source_v1::ZwlrDataControlSourceV1>,
-    active_text: String,
+    active_bytes: Vec<u8>,
     offers: HashMap<u32, (zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, OfferEntry)>,
-    pending_read: Option<(zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, &'static str)>,
+    pending_read: Option<(zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, PendingMime)>,
+    send_tx: mpsc::SyncSender<(OwnedFd, Vec<u8>)>,
+    accept_images: bool,
+}
+
+fn content_hash(tag: u8, bytes: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tag.hash(&mut h);
+    bytes.len().hash(&mut h);
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// Write `bytes` to a Wayland clipboard pipe `fd` in non-blocking mode with a bounded deadline
+/// so an unresponsive peer can never hang the clipboard sender thread or exhaust OS threads.
+fn write_pipe_bounded(fd: OwnedFd, bytes: &[u8], timeout: Duration) {
+    let raw_fd = fd.as_raw_fd();
+    unsafe {
+        let fl = libc::fcntl(raw_fd, libc::F_GETFL);
+        if fl >= 0 {
+            let _ = libc::fcntl(raw_fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let n = unsafe {
+            libc::write(
+                raw_fd,
+                bytes[off..].as_ptr() as *const libc::c_void,
+                bytes.len() - off,
+            )
+        };
+        if n > 0 {
+            off += n as usize;
+            continue;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            let rem_ms = deadline.saturating_duration_since(now).as_millis().min(500) as i32;
+            let mut pfd = libc::pollfd {
+                fd: raw_fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms.max(1)) };
+            if prc <= 0 || (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                break;
+            }
+            continue;
+        }
+        break;
+    }
+    drop(fd);
+}
+
+/// Read up to `max_bytes` from a Wayland clipboard receive pipe `fd` with a non-blocking deadline.
+fn read_pipe_bounded(fd: OwnedFd, max_bytes: usize, timeout: Duration) -> Option<Vec<u8>> {
+    let raw_fd = fd.as_raw_fd();
+    unsafe {
+        let fl = libc::fcntl(raw_fd, libc::F_GETFL);
+        if fl >= 0 {
+            let _ = libc::fcntl(raw_fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::with_capacity(max_bytes.min(4096));
+    let mut chunk = [0u8; 8192];
+    loop {
+        if out.len() >= max_bytes {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let to_read = (max_bytes - out.len()).min(chunk.len());
+        let n = unsafe {
+            libc::read(
+                raw_fd,
+                chunk.as_mut_ptr() as *mut libc::c_void,
+                to_read,
+            )
+        };
+        if n > 0 {
+            out.extend_from_slice(&chunk[..n as usize]);
+            continue;
+        }
+        if n == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            let rem_ms = deadline.saturating_duration_since(now).as_millis().min(500) as i32;
+            let mut pfd = libc::pollfd {
+                fd: raw_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms.max(1)) };
+            if prc <= 0 {
+                return None;
+            }
+            if (pfd.revents & libc::POLLIN) != 0 {
+                continue;
+            }
+            if (pfd.revents & libc::POLLHUP) != 0 {
+                break;
+            }
+            return None;
+        }
+        return None;
+    }
+    drop(fd);
+    Some(out)
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for ClipWlState {
@@ -140,25 +321,20 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Clip
         match event {
             zwlr_data_control_device_v1::Event::DataOffer { id } => {
                 let oid = id.id().protocol_id();
-                state.offers.insert(
-                    oid,
-                    (
-                        id,
-                        OfferEntry {
-                            has_utf8: false,
-                            has_plain: false,
-                        },
-                    ),
-                );
+                state.offers.insert(oid, (id, OfferEntry::default()));
             }
             zwlr_data_control_device_v1::Event::Selection { id } => {
                 let Some(offer) = id else { return };
                 let oid = offer.id().protocol_id();
                 if let Some((obj, info)) = state.offers.remove(&oid) {
-                    let mime = if info.has_utf8 {
-                        Some("text/plain;charset=utf-8")
+                    // Prefer image/png when offered and image capture is enabled (screenshots / copied images
+                    // rarely also offer text, and if both exist e.g. browser image copy, PNG preserves the image).
+                    let mime = if state.accept_images && info.has_png {
+                        Some(PendingMime::Png)
+                    } else if info.has_utf8 {
+                        Some(PendingMime::Utf8)
                     } else if info.has_plain {
-                        Some("text/plain")
+                        Some(PendingMime::Plain)
                     } else {
                         None
                     };
@@ -168,7 +344,6 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Clip
                         obj.destroy();
                     }
                 }
-                // Clean up any stale unselected offers
                 for (_, (stale, _)) in state.offers.drain() {
                     stale.destroy();
                 }
@@ -197,6 +372,8 @@ impl Dispatch<zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, ()> for ClipWl
                     entry.has_utf8 = true;
                 } else if mime_type == "text/plain" || mime_type == "STRING" {
                     entry.has_plain = true;
+                } else if mime_type == "image/png" {
+                    entry.has_png = true;
                 }
             }
         }
@@ -214,11 +391,8 @@ impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for Clip
     ) {
         match event {
             zwlr_data_control_source_v1::Event::Send { fd, .. } => {
-                let bytes = state.active_text.clone().into_bytes();
-                std::thread::spawn(move || {
-                    let mut f = std::fs::File::from(fd);
-                    let _ = f.write_all(&bytes);
-                });
+                let bytes = state.active_bytes.clone();
+                let _ = state.send_tx.try_send((fd, bytes));
             }
             zwlr_data_control_source_v1::Event::Cancelled => {
                 proxy.destroy();
@@ -235,14 +409,43 @@ impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for Clip
     }
 }
 
-/// Spawn a zero-polling native `zwlr_data_control_manager_v1` Wayland clipboard client!
+/// Spawn a text-only native `zwlr_data_control_manager_v1` client (used by standalone OSK).
 pub fn spawn_native_clipboard(
     on_text: mpsc::Sender<String>,
     wakeup_fd: Option<i32>,
 ) -> ClipboardCtl {
+    let (item_tx, item_rx) = mpsc::channel::<ClipboardItem>();
+    let ctl = spawn_clipboard_impl(item_tx, wakeup_fd, false);
+    let _ = std::thread::Builder::new()
+        .name("tb520fu-clip-txt-fwd".into())
+        .spawn(move || {
+            while let Ok(item) = item_rx.recv() {
+                if let ClipboardItem::Text(t) = item {
+                    if on_text.send(t).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    ctl
+}
+
+/// Spawn a rich (text + `image/png`) zero-polling native `zwlr_data_control_manager_v1` client.
+pub fn spawn_native_clipboard_rich(
+    on_item: mpsc::Sender<ClipboardItem>,
+    wakeup_fd: Option<i32>,
+) -> ClipboardCtl {
+    spawn_clipboard_impl(on_item, wakeup_fd, true)
+}
+
+fn spawn_clipboard_impl(
+    on_item: mpsc::Sender<ClipboardItem>,
+    wakeup_fd: Option<i32>,
+    accept_images: bool,
+) -> ClipboardCtl {
     let (cmd_tx, cmd_rx) = mpsc::channel::<ClipboardCmd>();
     let cmd_wake_fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-    std::thread::Builder::new()
+    let _ = std::thread::Builder::new()
         .name("tb520fu-data-control".into())
         .spawn(move || {
             let Ok(conn) = Connection::connect_to_env() else {
@@ -250,14 +453,24 @@ pub fn spawn_native_clipboard(
             };
             let mut queue = conn.new_event_queue();
             let qh = queue.handle();
+            let (send_tx, send_rx) = mpsc::sync_channel::<(OwnedFd, Vec<u8>)>(16);
+            let _ = std::thread::Builder::new()
+                .name("tb520fu-clip-tx".into())
+                .spawn(move || {
+                    while let Ok((fd, bytes)) = send_rx.recv() {
+                        write_pipe_bounded(fd, &bytes, PIPE_WRITE_TIMEOUT);
+                    }
+                });
             let mut state = ClipWlState {
                 mgr: None,
                 seat: None,
                 dev: None,
                 active_source: None,
-                active_text: String::new(),
+                active_bytes: Vec::new(),
                 offers: HashMap::new(),
                 pending_read: None,
+                send_tx,
+                accept_images,
             };
             let _reg = conn.display().get_registry(&qh, ());
             if queue.roundtrip(&mut state).is_err() {
@@ -269,15 +482,17 @@ pub fn spawn_native_clipboard(
             state.dev = Some(mgr.get_data_device(seat, &qh, ()));
             let _ = queue.roundtrip(&mut state);
 
-            let mut last_sent = String::new();
+            let mut last_hash: u64 = 0;
             loop {
-                // 1. Drain outgoing SetText requests
+                // 1. Drain outgoing SetText / SetPng requests
                 while let Ok(cmd) = cmd_rx.try_recv() {
-                    let (text, ack_opt) = match cmd {
-                        ClipboardCmd::SetText(t) => (t, None),
-                        ClipboardCmd::SetTextAck(t, ack) => (t, Some(ack)),
+                    let (is_png, bytes, ack_opt) = match cmd {
+                        ClipboardCmd::SetText(t) => (false, t.into_bytes(), None),
+                        ClipboardCmd::SetTextAck(t, ack) => (false, t.into_bytes(), Some(ack)),
+                        ClipboardCmd::SetPng(b) => (true, b, None),
+                        ClipboardCmd::SetPngAck(b, ack) => (true, b, Some(ack)),
                     };
-                    if text.is_empty() {
+                    if bytes.is_empty() {
                         if let Some(ack) = ack_opt {
                             let _ = ack.send(false);
                         }
@@ -289,12 +504,17 @@ pub fn spawn_native_clipboard(
                             old.destroy();
                         }
                         let src = mgr.create_data_source(&qh, ());
-                        src.offer("text/plain;charset=utf-8".into());
-                        src.offer("text/plain".into());
-                        src.offer("UTF8_STRING".into());
+                        if is_png {
+                            src.offer("image/png".into());
+                            last_hash = content_hash(2, &bytes);
+                        } else {
+                            src.offer("text/plain;charset=utf-8".into());
+                            src.offer("text/plain".into());
+                            src.offer("UTF8_STRING".into());
+                            last_hash = content_hash(1, &bytes);
+                        }
                         dev.set_selection(Some(&src));
-                        state.active_text = text.clone();
-                        last_sent = text;
+                        state.active_bytes = bytes;
                         state.active_source = Some(src);
                         ok = conn.flush().is_ok();
                     }
@@ -303,25 +523,61 @@ pub fn spawn_native_clipboard(
                     }
                 }
 
-                // 2. Drain incoming selection offers cleanly via pipe
+                // 2. Drain incoming selection offers cleanly via non-blocking bounded pipe
                 if let Some((offer, mime)) = state.pending_read.take() {
                     let mut fds = [0i32; 2];
                     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
                         let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
                         let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-                        offer.receive(mime.to_string(), write_fd.as_fd());
+                        offer.receive(mime.as_str().to_string(), write_fd.as_fd());
                         let _ = conn.flush();
                         drop(write_fd);
                         offer.destroy();
 
-                        let mut f = std::fs::File::from(read_fd);
-                        let mut buf = Vec::with_capacity(512);
-                        let _ = (&mut f).take(65536).read_to_end(&mut buf);
-                        if let Ok(s) = String::from_utf8(buf) {
-                            let trimmed = s.trim().to_string();
-                            if !trimmed.is_empty() && trimmed != last_sent {
-                                last_sent = trimmed.clone();
-                                let _ = on_text.send(trimmed);
+                        let limit = match mime {
+                            PendingMime::Png => MAX_IMAGE_BYTES,
+                            PendingMime::Utf8 | PendingMime::Plain => MAX_TEXT_BYTES,
+                        };
+                        if let Some(buf) = read_pipe_bounded(read_fd, limit, PIPE_READ_TIMEOUT) {
+                            let item_opt = match mime {
+                                PendingMime::Png => {
+                                    // Verify PNG magic header (`\x89PNG\r\n\x1a\n`) before accepting
+                                    if buf.len() > 16
+                                        && buf.starts_with(b"\x89PNG\r\n\x1a\n")
+                                        && buf.len() < MAX_IMAGE_BYTES
+                                    {
+                                        let h = content_hash(2, &buf);
+                                        if h != last_hash {
+                                            last_hash = h;
+                                            Some(ClipboardItem::ImagePng(buf))
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                                PendingMime::Utf8 | PendingMime::Plain => {
+                                    if let Ok(s) = String::from_utf8(buf) {
+                                        let trimmed = s.trim().to_string();
+                                        if !trimmed.is_empty() {
+                                            let h = content_hash(1, trimmed.as_bytes());
+                                            if h != last_hash {
+                                                last_hash = h;
+                                                Some(ClipboardItem::Text(trimmed))
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                            };
+                            if let Some(item) = item_opt {
+                                let _ = on_item.send(item);
                                 if let Some(wfd) = wakeup_fd {
                                     let one: u64 = 1;
                                     unsafe {
@@ -367,7 +623,9 @@ pub fn spawn_native_clipboard(
                             );
                         }
                     }
-                    if rc > 0 && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                    if rc > 0
+                        && (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+                    {
                         let _ = guard.read();
                     }
                 } else {
@@ -377,10 +635,35 @@ pub fn spawn_native_clipboard(
                     break;
                 }
             }
-        })
-        .ok();
+        });
     ClipboardCtl {
         tx: cmd_tx,
         cmd_wake_fd,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_pipe_read_writes_and_respects_timeout() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        write_pipe_bounded(wfd, b"hello-clipboard", Duration::from_millis(200));
+        let got = read_pipe_bounded(rfd, 1024, Duration::from_millis(200)).expect("read bytes");
+        assert_eq!(got, b"hello-clipboard");
+
+        // Unresponsive writer must time out cleanly instead of blocking forever
+        let mut fds2 = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds2.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let rfd2 = unsafe { OwnedFd::from_raw_fd(fds2[0]) };
+        let _wfd2_held = unsafe { OwnedFd::from_raw_fd(fds2[1]) };
+        let t0 = Instant::now();
+        assert!(read_pipe_bounded(rfd2, 1024, Duration::from_millis(40)).is_none());
+        assert!(t0.elapsed() < Duration::from_millis(250));
     }
 }

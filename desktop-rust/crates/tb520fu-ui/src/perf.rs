@@ -65,7 +65,7 @@ pub fn record(name: &str, d: Duration) {
     if !enabled() {
         return;
     }
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let acc = st.spans.entry(name.to_string()).or_default();
     acc.n += 1;
     acc.sum += d;
@@ -85,7 +85,7 @@ pub fn tick(name: &str) {
         return;
     }
     let now = Instant::now();
-    let prev = state().lock().unwrap().last_seen.insert(name.to_string(), now);
+    let prev = state().lock().unwrap_or_else(|e| e.into_inner()).last_seen.insert(name.to_string(), now);
     if let Some(prev) = prev {
         let gap = now - prev;
         if gap < Duration::from_millis(100) {
@@ -99,7 +99,7 @@ pub fn gauge(name: &str, v: u64) {
     if !enabled() {
         return;
     }
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let g = st.gauges.entry(name.to_string()).or_insert((0, 0, 0));
     g.0 += 1;
     g.1 += v;
@@ -118,7 +118,7 @@ pub fn flush_if_due() {
     if !enabled() {
         return;
     }
-    let mut st = state().lock().unwrap();
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     if st.last_flush.elapsed() < Duration::from_secs(1) {
         return;
     }

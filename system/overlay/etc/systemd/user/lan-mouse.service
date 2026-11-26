@@ -1,0 +1,15 @@
+[Unit]
+Description=Lan Mouse (TB520FU side-by-side input sharing)
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionUser=!@system
+
+[Service]
+Type=simple
+Environment=LAN_MOUSE_LOG_LEVEL=info
+ExecStart=/usr/local/bin/lan-mouse daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target niri.service

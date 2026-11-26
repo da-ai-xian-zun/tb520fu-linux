@@ -98,7 +98,7 @@ if [[ "$ARCH" != "aarch64" ]]; then
     exit 1
 fi
 
-for bin in tb520fu-safetyd tb520fu-tuned tb520fu-daemon tb520fu-osk tb520fu-shell tb520fu-settings; do
+for bin in tb520fu-safetyd tb520fu-tuned tb520fu-daemon tb520fu-osk tb520fu-shell tb520fu-lock tb520fu-settings; do
     if [[ ! -x "${HERE}/dist/aarch64/${bin}" ]]; then
         echo "ERROR: Missing prebuilt binary ${HERE}/dist/aarch64/${bin}" >&2
         exit 1
@@ -132,7 +132,7 @@ udevadm control --reload-rules 2>/dev/null || true
 udevadm trigger --subsystem-match=input 2>/dev/null || true
 
 echo "==> [2/7] Installing pure-Rust binaries & stock feather wallpaper..."
-for bin in tb520fu-safetyd tb520fu-tuned tb520fu-daemon tb520fu-osk tb520fu-shell tb520fu-settings; do
+for bin in tb520fu-safetyd tb520fu-tuned tb520fu-daemon tb520fu-osk tb520fu-shell tb520fu-lock tb520fu-settings; do
     install -Dm755 "${HERE}/dist/aarch64/${bin}" "/usr/local/bin/${bin}.new"
     mv -f "/usr/local/bin/${bin}.new" "/usr/local/bin/${bin}"
 done
@@ -235,7 +235,7 @@ EOF
     chown "${TARGET_USER}:${TARGET_USER}" "${FOOT_DIR}/foot.ini"
 fi
 
-# Ensure mpv uses Wayland Vulkan gpu-next + HDR target-colorspace-hint + V4L2 hardware decode by default
+# Ensure mpv uses Wayland Vulkan gpu-next + HDR PQ passthrough + Iris VA-API + profile=fast by default
 MPV_DIR="${TARGET_HOME}/.config/mpv"
 install -d -m755 -o "$TARGET_USER" -g "$TARGET_USER" "$MPV_DIR"
 if [[ ! -f "${MPV_DIR}/mpv.conf" ]] || ! grep -q '^target-colorspace-hint=' "${MPV_DIR}/mpv.conf"; then
@@ -243,7 +243,8 @@ if [[ ! -f "${MPV_DIR}/mpv.conf" ]] || ! grep -q '^target-colorspace-hint=' "${M
 vo=gpu-next
 gpu-context=waylandvk
 target-colorspace-hint=yes
-hwdec=v4l2m2m-copy
+hwdec=vaapi
+profile=fast
 EOF
     chown "${TARGET_USER}:${TARGET_USER}" "${MPV_DIR}/mpv.conf"
 fi

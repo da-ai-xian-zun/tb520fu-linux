@@ -1,11 +1,11 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: TB520FU Port <tb520fu@local>
-Date: Sun, 22 Nov 2026 07:15:51 -0500
-Subject: [PATCH 08/11] media/regulator: add TB520FU cameras
+From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:00:00 +0000
+Subject: [PATCH] media & regulator: add TB520FU cameras
  (GC13A0/GC13A2/SC202CS), CAMSS and WL2868C
 
-Front/rear camera sensor drivers, CAMSS CSID gen3 updates, and WL2868C
-camera PMIC regulator driver with on-demand power gating.
+Add GC13A0, GC13A2, SC202CS camera sensors, DW9768 VCM, CAMSS CSID gen3
+and on-demand WL2868C camera PMIC regulator driver.
 ---
  drivers/media/i2c/Kconfig                     |   30 +
  drivers/media/i2c/Makefile                    |    3 +
@@ -3993,7 +3993,7 @@ index 000000000..f8340c32f
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/media/i2c/sc202cs-y700-regs.h b/drivers/media/i2c/sc202cs-y700-regs.h
 new file mode 100644
-index 000000000..e7e16b93b
+index 000000000..3f4685ab0
 --- /dev/null
 +++ b/drivers/media/i2c/sc202cs-y700-regs.h
 @@ -0,0 +1,126 @@
@@ -4125,7 +4125,7 @@ index 000000000..e7e16b93b
 +#endif /* SC202CS_Y700_REGS_H */
 diff --git a/drivers/media/i2c/sc820cs-y700-regs.h b/drivers/media/i2c/sc820cs-y700-regs.h
 new file mode 100644
-index 000000000..eca927183
+index 000000000..4760f5c8b
 --- /dev/null
 +++ b/drivers/media/i2c/sc820cs-y700-regs.h
 @@ -0,0 +1,448 @@

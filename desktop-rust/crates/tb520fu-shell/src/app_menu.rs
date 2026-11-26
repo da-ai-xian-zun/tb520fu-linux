@@ -19,6 +19,7 @@ pub enum AppMenuEvent {
     ClearSearch,
     ModeChanged,
     AppLaunched,
+    TapBlank,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +45,9 @@ struct PressTrack {
 
 pub struct AppMenuColumn {
     pub apps: Vec<DesktopApp>,
+    /// Bumped on every hot refresh; part of the curtain slide cache key so a
+    /// changed app list invalidates cached slides even with identical query.
+    pub apps_rev: u64,
     pub query: String,
     pub ime_preedit: String,
     pub search_focused: bool,
@@ -64,6 +68,7 @@ impl AppMenuColumn {
         }
         Self {
             apps,
+            apps_rev: 0,
             query: String::new(),
             ime_preedit: String::new(),
             search_focused: false,
@@ -76,6 +81,19 @@ impl AppMenuColumn {
             grid_clip: RectF::default(),
             press: None,
         }
+    }
+
+    /// Replace the scanned app list in place (inotify hot refresh). Keeps the
+    /// user's query / category / scroll position; drops stale press tracking.
+    pub fn set_apps(&mut self, mut apps: Vec<DesktopApp>) {
+        if apps.is_empty() {
+            apps = fallback_demo_apps();
+        }
+        self.apps = apps;
+        self.apps_rev = self.apps_rev.wrapping_add(1);
+        self.press = None;
+        self.scroll_y = self.scroll_y.max(0.0);
+        self.hits.clear();
     }
 
     pub fn filtered_indices(&self, prefs: &ShellPrefs) -> Vec<usize> {
@@ -558,7 +576,7 @@ impl AppMenuColumn {
                 }
             }
         }
-        AppMenuEvent::None
+        AppMenuEvent::TapBlank
     }
 }
 

@@ -1,18 +1,18 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: TB520FU Port <tb520fu@local>
-Date: Sun, 22 Nov 2026 07:15:50 -0500
-Subject: [PATCH 06/11] power/cpufreq: qcom_battmgr Lenovo Qi/bypass extensions
- and EPSS X4 boost
+From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:00:00 +0000
+Subject: [PATCH] power & cpufreq: qcom_battmgr Lenovo Qi/bypass extensions and
+ EPSS X4 boost
 
-qcom_battmgr current sign, USB adapter type, Lenovo 0x60 raw attrs, pen
-battery reporting, suspend notify disable, and qcom-cpufreq-hw EPSS boost.
+Add Lenovo 0x60 battery manager bypass-charging and stylus Qi charging
+extensions and qcom-cpufreq-hw EPSS boost support.
 ---
  drivers/cpufreq/qcom-cpufreq-hw.c   |  62 ++++-
- drivers/power/supply/qcom_battmgr.c | 417 +++++++++++++++++++++++++++-
- 2 files changed, 459 insertions(+), 20 deletions(-)
+ drivers/power/supply/qcom_battmgr.c | 413 +++++++++++++++++++++++++++-
+ 2 files changed, 457 insertions(+), 18 deletions(-)
 
 diff --git a/drivers/cpufreq/qcom-cpufreq-hw.c b/drivers/cpufreq/qcom-cpufreq-hw.c
-index 874ff3fb9..dd3f3ab80 100644
+index 060a46071..df92797ff 100644
 --- a/drivers/cpufreq/qcom-cpufreq-hw.c
 +++ b/drivers/cpufreq/qcom-cpufreq-hw.c
 @@ -43,6 +43,7 @@ struct qcom_cpufreq_soc_data {
@@ -98,7 +98,7 @@ index 874ff3fb9..dd3f3ab80 100644
  	dev_pm_opp_set_sharing_cpus(cpu_dev, policy->cpus);
  
  	return 0;
-@@ -351,9 +365,6 @@ static void qcom_lmh_dcvs_notify(struct qcom_cpufreq_data *data)
+@@ -353,9 +367,6 @@ static void qcom_lmh_dcvs_notify(struct qcom_cpufreq_data *data)
  
  	throttled_freq = freq_hz / HZ_PER_KHZ;
  
@@ -108,7 +108,7 @@ index 874ff3fb9..dd3f3ab80 100644
  	/*
  	 * In the unlikely case policy is unregistered do not enable
  	 * polling or h/w interrupt
-@@ -365,12 +376,25 @@ static void qcom_lmh_dcvs_notify(struct qcom_cpufreq_data *data)
+@@ -367,12 +378,25 @@ static void qcom_lmh_dcvs_notify(struct qcom_cpufreq_data *data)
  	/*
  	 * If h/w throttled frequency is higher than what cpufreq has requested
  	 * for, then stop polling and switch back to interrupt mechanism.
@@ -136,7 +136,7 @@ index 874ff3fb9..dd3f3ab80 100644
  
  out:
  	mutex_unlock(&data->throttle_lock);
-@@ -408,6 +432,7 @@ static const struct qcom_cpufreq_soc_data qcom_soc_data = {
+@@ -410,6 +434,7 @@ static const struct qcom_cpufreq_soc_data qcom_soc_data = {
  	.reg_perf_state = 0x920,
  	.lut_row_size = 32,
  	.lut_max_entries = LUT_MAX_ENTRIES,
@@ -144,7 +144,7 @@ index 874ff3fb9..dd3f3ab80 100644
  };
  
  static const struct qcom_cpufreq_soc_data epss_soc_data = {
-@@ -420,6 +445,7 @@ static const struct qcom_cpufreq_soc_data epss_soc_data = {
+@@ -422,6 +447,7 @@ static const struct qcom_cpufreq_soc_data epss_soc_data = {
  	.reg_perf_state = 0x320,
  	.lut_row_size = 4,
  	.lut_max_entries = LUT_MAX_ENTRIES,
@@ -152,7 +152,7 @@ index 874ff3fb9..dd3f3ab80 100644
  };
  
  static const struct qcom_cpufreq_soc_data shikra_epss_soc_data = {
-@@ -432,6 +458,7 @@ static const struct qcom_cpufreq_soc_data shikra_epss_soc_data = {
+@@ -434,6 +460,7 @@ static const struct qcom_cpufreq_soc_data shikra_epss_soc_data = {
  	.reg_perf_state = 0x320,
  	.lut_row_size = 4,
  	.lut_max_entries = 12,
@@ -160,7 +160,7 @@ index 874ff3fb9..dd3f3ab80 100644
  };
  
  static const struct of_device_id qcom_cpufreq_hw_match[] = {
-@@ -605,6 +632,16 @@ static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
+@@ -608,6 +635,16 @@ static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
  		enable_irq(data->throttle_irq);
  }
  
@@ -177,7 +177,7 @@ index 874ff3fb9..dd3f3ab80 100644
  static struct cpufreq_driver cpufreq_qcom_hw_driver = {
  	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK |
  			  CPUFREQ_HAVE_GOVERNOR_PER_POLICY |
-@@ -620,7 +657,8 @@ static struct cpufreq_driver cpufreq_qcom_hw_driver = {
+@@ -623,7 +660,8 @@ static struct cpufreq_driver cpufreq_qcom_hw_driver = {
  	.fast_switch    = qcom_cpufreq_hw_fast_switch,
  	.name		= "qcom-cpufreq-hw",
  	.ready		= qcom_cpufreq_ready,
@@ -188,7 +188,7 @@ index 874ff3fb9..dd3f3ab80 100644
  
  static unsigned long qcom_cpufreq_hw_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
 diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
-index 7716eb9e1..e86a11102 100644
+index 636d6f6ac..ceb76968d 100644
 --- a/drivers/power/supply/qcom_battmgr.c
 +++ b/drivers/power/supply/qcom_battmgr.c
 @@ -9,7 +9,9 @@
@@ -270,22 +270,20 @@ index 7716eb9e1..e86a11102 100644
  	/*
  	 * @lock is used to prevent concurrent power supply requests to the
  	 * firmware, as it then stops responding.
-@@ -975,7 +1002,13 @@ static const u8 sm8350_usb_prop_map[] = {
+@@ -976,6 +1003,12 @@ static const u8 sm8350_usb_prop_map[] = {
  	[POWER_SUPPLY_PROP_CURRENT_NOW] = USB_CURR_NOW,
  	[POWER_SUPPLY_PROP_CURRENT_MAX] = USB_CURR_MAX,
  	[POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT] = USB_INPUT_CURR_LIMIT,
--	[POWER_SUPPLY_PROP_USB_TYPE] = USB_TYPE,
 +	/*
 +	 * USB_ADAP_TYPE (7) carries the negotiated adapter type (PD/PPS/...),
 +	 * while USB_TYPE (6) stays at the BC1.2 classification (e.g. SDP) even
 +	 * with a PD contract active. The vendor qti_battery_charger driver
 +	 * reports USB_ADAP_TYPE as POWER_SUPPLY_PROP_USB_TYPE; do the same.
 +	 */
-+	[POWER_SUPPLY_PROP_USB_TYPE] = USB_ADAP_TYPE,
+ 	[POWER_SUPPLY_PROP_USB_TYPE] = USB_ADAP_TYPE,
  };
  
- static int qcom_battmgr_usb_sm8350_update(struct qcom_battmgr *battmgr,
-@@ -1217,6 +1250,10 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
+@@ -1218,6 +1251,10 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
  	case NOTIF_WLS_PROPERTY:
  		power_supply_changed(battmgr->wls_psy);
  		break;
@@ -296,7 +294,7 @@ index 7716eb9e1..e86a11102 100644
  	default:
  		dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
  		break;
-@@ -1271,6 +1308,7 @@ static void qcom_battmgr_sc8280xp_callback(struct qcom_battmgr *battmgr,
+@@ -1290,6 +1327,7 @@ static void qcom_battmgr_sc8280xp_callback(struct qcom_battmgr *battmgr,
  
  	switch (opcode) {
  	case BATTMGR_REQUEST_NOTIFICATION:
@@ -304,7 +302,7 @@ index 7716eb9e1..e86a11102 100644
  		battmgr->error = 0;
  		break;
  	case BATTMGR_BAT_INFO:
-@@ -1433,7 +1471,10 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+@@ -1460,7 +1498,10 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
  			battmgr->info.voltage_max = le32_to_cpu(resp->intval.value);
  			break;
  		case BATT_CURR_NOW:
@@ -316,16 +314,7 @@ index 7716eb9e1..e86a11102 100644
  			break;
  		case BATT_TEMP:
  			val = le32_to_cpu(resp->intval.value);
-@@ -1513,7 +1554,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
- 		case USB_INPUT_CURR_LIMIT:
- 			battmgr->usb.current_limit = le32_to_cpu(resp->intval.value);
- 			break;
--		case USB_TYPE:
-+		case USB_ADAP_TYPE:
- 			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
- 			break;
- 		default:
-@@ -1556,7 +1597,26 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+@@ -1583,7 +1624,26 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
  			break;
  		}
  		break;
@@ -352,7 +341,7 @@ index 7716eb9e1..e86a11102 100644
  	case BATTMGR_CHG_CTRL_LIMIT_EN:
  		battmgr->error = 0;
  		break;
-@@ -1569,6 +1629,235 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
+@@ -1596,6 +1656,235 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
  	complete(&battmgr->ack);
  }
  
@@ -588,7 +577,7 @@ index 7716eb9e1..e86a11102 100644
  static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
  {
  	const struct pmic_glink_hdr *hdr = data;
-@@ -1584,21 +1873,98 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
+@@ -1611,21 +1900,98 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
  		qcom_battmgr_sm8350_callback(battmgr, data, len);
  }
  
@@ -691,7 +680,7 @@ index 7716eb9e1..e86a11102 100644
  static void qcom_battmgr_pdr_notify(void *priv, int state)
  {
  	struct qcom_battmgr *battmgr = priv;
-@@ -1616,6 +1982,7 @@ static const struct of_device_id qcom_battmgr_of_variants[] = {
+@@ -1643,6 +2009,7 @@ static const struct of_device_id qcom_battmgr_of_variants[] = {
  	{ .compatible = "qcom,kaanapali-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
  	{ .compatible = "qcom,sc8180x-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
  	{ .compatible = "qcom,sc8280xp-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
@@ -699,7 +688,7 @@ index 7716eb9e1..e86a11102 100644
  	{ .compatible = "qcom,sm8550-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
  	{ .compatible = "qcom,x1e80100-pmic-glink", .data = (void *)QCOM_BATTMGR_X1E80100 },
  	/* Unmatched devices falls back to QCOM_BATTMGR_SM8350 */
-@@ -1640,6 +2007,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+@@ -1667,6 +2034,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
  		return -ENOMEM;
  
  	battmgr->dev = dev;
@@ -707,7 +696,7 @@ index 7716eb9e1..e86a11102 100644
  
  	psy_cfg.drv_data = battmgr;
  	psy_cfg.fwnode = dev_fwnode(&adev->dev);
-@@ -1657,6 +2025,10 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+@@ -1684,6 +2052,10 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
  		battmgr->variant = (unsigned long)match->data;
  	else
  		battmgr->variant = QCOM_BATTMGR_SM8350;
@@ -718,7 +707,7 @@ index 7716eb9e1..e86a11102 100644
  
  	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
  	if (ret < 0)
-@@ -1690,7 +2062,8 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+@@ -1717,7 +2089,8 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
  			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
  					     "failed to register wireless charing power supply\n");
  	} else {
@@ -728,7 +717,7 @@ index 7716eb9e1..e86a11102 100644
  			psy_desc = &sm8550_bat_psy_desc;
  		else
  			psy_desc = &sm8350_bat_psy_desc;
-@@ -1725,6 +2098,31 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+@@ -1752,6 +2125,31 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
  
  	pmic_glink_client_register(battmgr->client);
  
@@ -760,7 +749,7 @@ index 7716eb9e1..e86a11102 100644
  	return 0;
  }
  
-@@ -1738,6 +2136,9 @@ static struct auxiliary_driver qcom_battmgr_driver = {
+@@ -1765,6 +2163,9 @@ static struct auxiliary_driver qcom_battmgr_driver = {
  	.name = "pmic_glink_power_supply",
  	.probe = qcom_battmgr_probe,
  	.id_table = qcom_battmgr_id_table,

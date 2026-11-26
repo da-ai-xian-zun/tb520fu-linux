@@ -70,7 +70,9 @@ impl NiriSnapshot {
     pub fn is_waydroid_visible(&self) -> bool {
         let is_wd = |app_id: &str| {
             let low = app_id.trim().to_ascii_lowercase();
-            low.starts_with("waydroid") || low.contains(".waydroid")
+            // `zui.`：ZUI 容器多窗口（tb520fu-zui-wm）的窗口，`zui.<包名>`、`zui.win.<屏号>`。
+            // 认不出来时 tuned 把容器按后台压（uclamp.max 10%、赶上小核），应用启动慢、滑动卡。
+            low.starts_with("waydroid") || low.contains(".waydroid") || low.starts_with("zui.")
         };
         for w in &self.windows {
             if !is_wd(&w.app_id) {
@@ -296,7 +298,7 @@ fn niri_cmd_sender() -> &'static mpsc::Sender<NiriAsyncCmd> {
                         }
                         NiriAsyncCmd::FlushResize => {
                             let (cw, wh) = if let Some(m) = COALESCE_RESIZE.get() {
-                                let mut g = m.lock().unwrap();
+                                let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
                                 g.queued = false;
                                 (g.col_width_pct.take(), g.win_height.take())
                             } else {
@@ -366,7 +368,7 @@ pub fn set_column_width_pct(pct: f64) {
     let p = pct.clamp(18.0, 100.0);
     let slot = COALESCE_RESIZE.get_or_init(|| Mutex::new(CoalescedResize::default()));
     let should_send = {
-        let mut g = slot.lock().unwrap();
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
         g.col_width_pct = Some(p);
         if !g.queued {
             g.queued = true;
@@ -385,7 +387,7 @@ pub fn set_window_height_pct(win_id: Option<u64>, pct: f64) {
     let p = pct.clamp(18.0, 85.0);
     let slot = COALESCE_RESIZE.get_or_init(|| Mutex::new(CoalescedResize::default()));
     let should_send = {
-        let mut g = slot.lock().unwrap();
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
         g.win_height = Some((win_id, p));
         if !g.queued {
             g.queued = true;
@@ -835,7 +837,7 @@ pub fn spawn_niri_listener(shared: Arc<Mutex<NiriSnapshot>>, wakeup_fd: Option<i
                 }
                 let dp = query_external_dp();
                 {
-                    let mut st = shared.lock().unwrap();
+                    let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
                     st.connected = true;
                     st.external_dp = dp;
                 }
@@ -846,7 +848,7 @@ pub fn spawn_niri_listener(shared: Arc<Mutex<NiriSnapshot>>, wakeup_fd: Option<i
                 let mut last_wd_vis: Option<bool> = None;
                 while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
                     let (changed, need_dp, wd_vis) = {
-                        let mut st = shared.lock().unwrap();
+                        let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
                         let (ch, nd) = handle_event_line(&mut st, line.trim());
                         let wv = if ch { Some(st.is_waydroid_visible()) } else { None };
                         (ch, nd, wv)
@@ -859,7 +861,7 @@ pub fn spawn_niri_listener(shared: Arc<Mutex<NiriSnapshot>>, wakeup_fd: Option<i
                     }
                     if need_dp {
                         let dp = query_external_dp();
-                        shared.lock().unwrap().external_dp = dp;
+                        shared.lock().unwrap_or_else(|e| e.into_inner()).external_dp = dp;
                     }
                     if changed {
                         wake();
@@ -867,7 +869,7 @@ pub fn spawn_niri_listener(shared: Arc<Mutex<NiriSnapshot>>, wakeup_fd: Option<i
                     line.clear();
                 }
 
-                shared.lock().unwrap().connected = false;
+                shared.lock().unwrap_or_else(|e| e.into_inner()).connected = false;
                 std::thread::sleep(Duration::from_secs(2));
             }
         })

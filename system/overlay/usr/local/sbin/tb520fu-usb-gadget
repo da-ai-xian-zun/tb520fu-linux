@@ -1,6 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Bring up the USB ACM gadget for the bring-up root shell on /dev/ttyGS0.
+# Bring up the TB520FU USB composite gadget:
+#   - acm.usb0: serial bring-up/rescue console (/dev/ttyGS0), MUST stay first
+#   - ncm.usb0: USB Ethernet link for side-by-side mode (10.52.0.1/30)
+# Any failure configuring ncm.usb0 falls back cleanly to ACM-only so the
+# serial console is never broken.
 set -eu
 G=/sys/kernel/config/usb_gadget/tb520fu
 
@@ -12,6 +16,18 @@ while [ -z "$(ls /sys/class/udc 2>/dev/null)" ]; do
 done
 UDC=$(ls /sys/class/udc | head -n 1)
 
+add_ncm() {
+    mkdir -p "$G/functions/ncm.usb0"
+    echo 02:52:0f:00:00:01 > "$G/functions/ncm.usb0/dev_addr"
+    echo 02:52:0f:00:00:02 > "$G/functions/ncm.usb0/host_addr"
+    [ -L "$G/configs/c.1/ncm.usb0" ] || ln -s "$G/functions/ncm.usb0" "$G/configs/c.1/"
+}
+
+drop_ncm() {
+    rm -f "$G/configs/c.1/ncm.usb0"
+    rmdir "$G/functions/ncm.usb0" 2>/dev/null || true
+}
+
 if [ ! -d "$G" ]; then
     mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/acm.usb0"
     echo 0x1d6b > "$G/idVendor"
@@ -21,8 +37,19 @@ if [ ! -d "$G" ]; then
     echo "TB520FU Debian console" > "$G/strings/0x409/product"
     echo console > "$G/configs/c.1/strings/0x409/configuration"
     ln -s "$G/functions/acm.usb0" "$G/configs/c.1/"
+    if ! ( add_ncm ); then
+        echo "tb520fu-usb-gadget: ncm.usb0 setup failed, continuing with ACM only" >&2
+        drop_ncm
+    fi
 fi
-[ -n "$(cat "$G/UDC")" ] || echo "$UDC" > "$G/UDC"
+
+if [ -z "$(cat "$G/UDC")" ]; then
+    if ! echo "$UDC" > "$G/UDC"; then
+        echo "tb520fu-usb-gadget: UDC bind with NCM failed, falling back to ACM only" >&2
+        drop_ncm
+        echo "$UDC" > "$G/UDC"
+    fi
+fi
 
 i=0
 while [ ! -c /dev/ttyGS0 ]; do
@@ -30,3 +57,8 @@ while [ ! -c /dev/ttyGS0 ]; do
     [ "$i" -le 20 ] || { echo "/dev/ttyGS0 did not appear" >&2; exit 1; }
     sleep 1
 done
+
+# Bring usb0 IFF_UP early so f_ncm signals link carrier to the host on connect.
+if [ -d /sys/class/net/usb0 ]; then
+    ip link set usb0 up 2>/dev/null || true
+fi

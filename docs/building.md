@@ -16,12 +16,12 @@ Niri 和相机组件在平板上的 Debian 里直接编译。
 
 ## 内核
 
-内核基于上游 Linux `v7.3.3`：
+内核基于上游 Linux `v7.3.6`：
 
 | 目录 | 内容 |
 |---|---|
-| [`kernel/patches/`](../kernel/patches/) | 11 个按子系统拆分的主题补丁（`0001`–`0011`，详见 [`kernel/patches/README.md`](../kernel/patches/README.md)） |
-| [`kernel/configs/`](../kernel/configs/) | 内核配置，当前使用 `config-7.3.3-tb1` |
+| [`kernel/patches/`](../kernel/patches/) | 11 个按子系统拆分的主题补丁（`0001`–`0011`，约 `1.09 MiB`，详见 [`kernel/patches/README.md`](../kernel/patches/README.md)） |
+| [`kernel/configs/`](../kernel/configs/) | 内核配置，当前使用 `config-7.3.6-tb8` |
 | [`kernel/initramfs/`](../kernel/initramfs/) | 内嵌的 initramfs |
 | [`kernel/scripts/`](../kernel/scripts/) | 写入蓝牙地址的 `set-bdaddr.sh` |
 | [`kernel/dts/`](../kernel/dts/)、[`kernel/drivers/`](../kernel/drivers/) | 设备树和几个核心驱动的单独副本，便于阅读（补丁里已包含） |
@@ -29,13 +29,11 @@ Niri 和相机组件在平板上的 Debian 里直接编译。
 取得源码：
 
 ```bash
-tar -xf linux-7.3.3.tar.xz && cd linux-7.3.3
-git init -q && git add -A && git commit -q -m "Linux 7.3.3"
-git am --keep-cr <本仓库>/kernel/patches/*.patch
-cp <本仓库>/kernel/configs/config-7.3.3-tb1 .config
+tar -xf linux-7.3.6.tar.xz && cd linux-7.3.6
+git init -q && git add -A && git commit -q -m "Linux 7.3.6"
+git am <本仓库>/kernel/patches/*.patch
+cp <本仓库>/kernel/configs/config-7.3.6-tb8 .config
 ```
-
-部分厂商驱动的源文件使用 CRLF 行尾，`--keep-cr` 让它们保持原样。
 
 配置里的 `CONFIG_INITRAMFS_SOURCE` 指向源码根目录下的 `initramfs.cpio`，请先用 [`kernel/initramfs/`](../kernel/initramfs/) 生成它。
 

@@ -4,6 +4,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "tb520fu_shell"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tb520fu-shell"
+path = "src/main.rs"
+
+[[bin]]
+name = "tb520fu-lock"
+path = "src/bin/tb520fu-lock.rs"
+
 [dependencies]
 tb520fu-ui = { path = "../tb520fu-ui" }
 tb520fu-sys = { path = "../tb520fu-sys" }

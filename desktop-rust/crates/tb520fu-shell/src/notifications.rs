@@ -22,6 +22,9 @@ pub struct NotifItem {
     pub body: String,
     pub time_hm: String,
     pub created_at: Instant,
+    /// The sender listed the `default` action: tapping the notification invokes it
+    /// (`ActionInvoked(id, "default")`) instead of just opening the notification wing.
+    pub has_default_action: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +48,8 @@ pub enum ShellBusEvent {
     DismissOverlays,
     StartAnnot,
     ToggleQuickNote,
+    ToggleClipboard,
+    ToggleScreenRecord,
     OpenWindowMenu {
         win_id: u64,
         cx: f32,
@@ -66,6 +71,8 @@ pub enum ShellBusEvent {
         value_json: String,
     },
     ConfigReloaded(Box<tb520fu_sys::config::UnifiedConfig>),
+    /// Debounced inotify rescan of the XDG applications dirs (`app_watch`).
+    AppsChanged(Vec<crate::sys_state::DesktopApp>),
     SystemResumed,
 }
 
@@ -74,9 +81,40 @@ pub enum BannerAction {
     None,
     Dismiss,
     OpenNotifications,
+    /// Tapped a notification that carries a `default` action (already invoked).
+    Activated(u32),
 }
 
 static NEXT_NOTIF_ID: AtomicU32 = AtomicU32::new(1);
+
+/// Signals the shell emits on `/org/freedesktop/Notifications` (spec 1.2).
+#[derive(Debug, Clone)]
+enum NotifSignal {
+    ActionInvoked(u32, String),
+    /// reason: 1 expired, 2 dismissed by the user, 3 closed by `CloseNotification`, 4 undefined
+    Closed(u32, u32),
+}
+
+static SIGNAL_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<NotifSignal>> =
+    std::sync::OnceLock::new();
+
+fn emit(sig: NotifSignal) {
+    if let Some(tx) = SIGNAL_TX.get() {
+        let _ = tx.send(sig);
+    }
+}
+
+/// The user activated the notification (banner or notification-centre card): invoke its
+/// `default` action, then report it closed as dismissed by the user.
+pub fn invoke_default_action(id: u32) {
+    emit(NotifSignal::ActionInvoked(id, "default".into()));
+    emit(NotifSignal::Closed(id, 2));
+}
+
+/// The user dismissed the notification (swipe or "clear all") without activating it.
+pub fn notify_dismissed(id: u32) {
+    emit(NotifSignal::Closed(id, 2));
+}
 
 struct FreedesktopNotifIface {
     tx: mpsc::Sender<ShellBusEvent>,
@@ -98,7 +136,7 @@ impl FreedesktopNotifIface {
 impl FreedesktopNotifIface {
     #[zbus(name = "GetCapabilities")]
     fn get_capabilities(&self) -> Vec<String> {
-        vec!["body".into(), "persistence".into()]
+        vec!["actions".into(), "body".into(), "persistence".into()]
     }
 
     #[zbus(name = "GetServerInformation")]
@@ -120,7 +158,7 @@ impl FreedesktopNotifIface {
         _app_icon: String,
         summary: String,
         body: String,
-        _actions: Vec<String>,
+        actions: Vec<String>,
         _hints: HashMap<String, Value<'_>>,
         _expire_timeout: i32,
     ) -> u32 {
@@ -141,6 +179,8 @@ impl FreedesktopNotifIface {
             body,
             time_hm: hm,
             created_at: Instant::now(),
+            // `actions` is a flat [key, label, key, label, ...] list
+            has_default_action: actions.chunks(2).any(|kv| kv[0] == "default"),
         };
         let _ = self.tx.send(ShellBusEvent::NotifAdded(item));
         self.wake();
@@ -151,6 +191,7 @@ impl FreedesktopNotifIface {
     fn close_notification(&self, id: u32) {
         let _ = self.tx.send(ShellBusEvent::NotifClosed(id));
         self.wake();
+        emit(NotifSignal::Closed(id, 3));
     }
 }
 
@@ -260,6 +301,27 @@ pub(crate) async fn register_session_objects(
         .await;
     let _ = conn.request_name("org.freedesktop.Notifications").await;
     let _ = conn.request_name("fyi.tb520fu.Shell").await;
+
+    let (sig_tx, mut sig_rx) = tokio::sync::mpsc::unbounded_channel::<NotifSignal>();
+    if SIGNAL_TX.set(sig_tx).is_ok() {
+        let conn = conn.clone();
+        tokio::task::spawn_local(async move {
+            const PATH: &str = "/org/freedesktop/Notifications";
+            const IFACE: &str = "org.freedesktop.Notifications";
+            while let Some(sig) = sig_rx.recv().await {
+                let _ = match sig {
+                    NotifSignal::ActionInvoked(id, key) => {
+                        conn.emit_signal(None::<zbus::names::BusName<'_>>, PATH, IFACE, "ActionInvoked", &(id, key.as_str()))
+                            .await
+                    }
+                    NotifSignal::Closed(id, reason) => {
+                        conn.emit_signal(None::<zbus::names::BusName<'_>>, PATH, IFACE, "NotificationClosed", &(id, reason))
+                            .await
+                    }
+                };
+            }
+        });
+    }
 }
 
 pub(crate) fn decode_logind_signal(member: &str) -> Option<ShellBusEvent> {
@@ -386,7 +448,13 @@ impl BannerOsdView {
         } else if dy.abs() <= 14.0 {
             self.dismiss();
             self.drag_dy = 0.0;
-            BannerAction::OpenNotifications
+            match &self.active_banner {
+                Some(n) if n.has_default_action => {
+                    invoke_default_action(n.id);
+                    BannerAction::Activated(n.id)
+                }
+                _ => BannerAction::OpenNotifications,
+            }
         } else {
             self.drag_dy = 0.0;
             self.expires_at = Some(Instant::now() + Duration::from_millis(2400));
@@ -530,6 +598,7 @@ mod tests {
             body: "电量 98%".into(),
             time_hm: "20:15".into(),
             created_at: Instant::now(),
+            has_default_action: false,
         });
         for _ in 0..45 {
             banner.step(1.0 / 120.0);
@@ -552,6 +621,7 @@ mod tests {
             body: "10 分钟后开始".into(),
             time_hm: "20:20".into(),
             created_at: Instant::now(),
+            has_default_action: false,
         });
         for _ in 0..45 {
             banner.step(1.0 / 120.0);

@@ -18,6 +18,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/workqueue.h>
+#include <sound/core.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -38,7 +39,7 @@
 #define AW88461_SYSCTRL2_REG		0x05
 #define AW88461_DBGCTRL_REG		0x1f
 #define AW88461_NGCTRL3_REG		0x5e
-#define AW88461_REG_MAX			0x80
+#define AW88461_REG_MAX			0xff
 
 /* SYSST (0x01) bits */
 #define AW88461_SYSST_UVLS		BIT(14)
@@ -118,7 +119,6 @@ struct aw88461 {
 	bool txen_st;
 	bool sw_enable;
 	bool pstream;
-	bool skip_resume_unmute;
 };
 
 static const struct regmap_config aw88461_regmap_config = {
@@ -306,8 +306,11 @@ static int aw88461_dev_reg_update(struct aw88461 *aw,
 		}
 
 		ret = regmap_write(aw->regmap, reg_addr, reg_val);
-		if (ret)
+		if (ret) {
+			dev_err(aw_dev->dev, "reg write 0x%02x=0x%04x failed (%d)\n",
+				reg_addr, reg_val, ret);
 			return ret;
+		}
 	}
 
 	aw88461_dev_set_atten(aw, AW88461_MUTE_VOL);
@@ -445,27 +448,25 @@ static int aw88461_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 		return 0;
 
 	if (mute) {
-		scoped_guard(mutex, &aw->lock) {
+		scoped_guard(mutex, &aw->lock)
 			aw->pstream = false;
-			aw->skip_resume_unmute = false;
-		}
 		cancel_delayed_work_sync(&aw->start_work);
 		guard(mutex)(&aw->lock);
 		aw88461_dev_stop_locked(aw);
 		return 0;
 	}
 
-	guard(mutex)(&aw->lock);
-	if (aw->skip_resume_unmute) {
+	if (snd_power_get_state(dai->component->card->snd_card) != SNDRV_CTL_POWER_D0) {
 		/*
-		 * soc_resume_deferred() unmutes active DAIs before userspace
-		 * calls snd_pcm_prepare() to re-enable the TDM bit clock.
-		 * Defer PA startup until prepare() runs.
+		 * soc_resume_deferred() unmutes active DAIs while card power
+		 * state is SNDRV_CTL_POWER_D2, before userspace calls
+		 * snd_pcm_prepare() to re-enable the TDM bit clock. Defer PA
+		 * startup until prepare() runs in D0.
 		 */
-		aw->skip_resume_unmute = false;
 		return 0;
 	}
 
+	guard(mutex)(&aw->lock);
 	if (aw->aw_pa->fw_status != AW88395_DEV_FW_OK)
 		return 0;
 
@@ -477,8 +478,24 @@ static int aw88461_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 	return 0;
 }
 
+/*
+ * The TDM frame layout (slot count, slot width, which slot this PA plays) is
+ * part of the register profile loaded from the ACF firmware, so there is
+ * nothing to program here. Accept the configuration the machine driver
+ * passes for the shared link, and reject only what the PA cannot receive.
+ */
+static int aw88461_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
+				unsigned int rx_mask, int slots, int slot_width)
+{
+	if (slot_width != 16 && slot_width != 24 && slot_width != 32)
+		return -EINVAL;
+
+	return 0;
+}
+
 static const struct snd_soc_dai_ops aw88461_dai_ops = {
 	.mute_stream = aw88461_mute_stream,
+	.set_tdm_slot = aw88461_set_tdm_slot,
 };
 
 static struct snd_soc_dai_driver aw88461_dai[] = {
@@ -664,6 +681,7 @@ static const struct snd_soc_dapm_route aw88461_audio_map[] = {
 
 /* ---------- Component lifecycle & S3 PM ---------- */
 
+/* Read and parse the ACF once per device; the profiles live as long as it. */
 static int aw88461_load_firmware(struct aw88461 *aw)
 {
 	const struct firmware *cont __free(firmware) = NULL;
@@ -695,16 +713,29 @@ static int aw88461_load_firmware(struct aw88461 *aw)
 		return ret;
 	}
 
-	guard(mutex)(&aw->lock);
 	ret = aw88395_dev_cfg_load(aw_dev, aw_cfg);
 	if (ret) {
 		dev_err(aw_dev->dev, "ACF parse failed (%d)\n", ret);
 		return ret;
 	}
 
+	dev_info(aw_dev->dev, "ch%u loaded %s (%d profiles)\n",
+		 aw_dev->channel, fw_name, aw_dev->prof_info.count);
+	return 0;
+}
+
+/* Bring the PA to a known, powered-down state with profile 0 loaded. */
+static int aw88461_init_chip(struct aw88461 *aw)
+{
+	struct aw_device *aw_dev = aw->aw_pa;
+	int ret;
+
+	guard(mutex)(&aw->lock);
 	ret = regmap_write(aw->regmap, AW88461_ID_REG, AW88461_SOFT_RESET_VAL);
-	if (ret)
+	if (ret) {
+		dev_err(aw_dev->dev, "soft reset failed (%d)\n", ret);
 		return ret;
+	}
 	usleep_range(2000, 2500);
 
 	aw_dev->prof_cur = 0;
@@ -717,9 +748,6 @@ static int aw88461_load_firmware(struct aw88461 *aw)
 	aw_dev->status = AW88461_PW_ON;
 	aw88461_dev_stop_locked(aw);
 
-	dev_info(aw_dev->dev, "ch%u loaded %s (%d profiles, atten=%u, floor=%u)\n",
-		 aw_dev->channel, fw_name, aw_dev->prof_info.count,
-		 aw->ctl_atten, aw88461_clamp_atten(0));
 	return 0;
 }
 
@@ -727,7 +755,7 @@ static int aw88461_codec_probe(struct snd_soc_component *component)
 {
 	struct aw88461 *aw = snd_soc_component_get_drvdata(component);
 
-	return aw88461_load_firmware(aw);
+	return aw88461_init_chip(aw);
 }
 
 static void aw88461_codec_remove(struct snd_soc_component *component)
@@ -745,8 +773,6 @@ static int aw88461_codec_suspend(struct snd_soc_component *component)
 
 	cancel_delayed_work_sync(&aw->start_work);
 	guard(mutex)(&aw->lock);
-	if (aw->pstream)
-		aw->skip_resume_unmute = true;
 	aw88461_dev_stop_locked(aw);
 	return 0;
 }
@@ -841,6 +867,10 @@ static int aw88461_i2c_probe(struct i2c_client *i2c)
 	aw->aw_pa = aw_dev;
 
 	i2c_set_clientdata(i2c, aw);
+
+	ret = aw88461_load_firmware(aw);
+	if (ret)
+		return ret;
 
 	return devm_snd_soc_register_component(&i2c->dev,
 					       &soc_component_dev_aw88461,

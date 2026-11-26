@@ -2454,7 +2454,7 @@ impl Lockscreen {
     }
 }
 
-pub(crate) fn evdev_to_ascii(code: u32, shift: bool, caps: bool) -> Option<char> {
+pub fn evdev_to_ascii(code: u32, shift: bool, caps: bool) -> Option<char> {
     let alpha = shift ^ caps;
     let c = match code {
         2 => if shift { '!' } else { '1' },

@@ -156,7 +156,15 @@ impl BitmapIcon {
 
     pub fn from_png_file_max(path: &std::path::Path, max_dim: u32) -> Option<Self> {
         let file = std::fs::File::open(path).ok()?;
-        let mut decoder = png::Decoder::new(file);
+        Self::from_png_reader_max(file, max_dim)
+    }
+
+    pub fn from_png_bytes_max(data: &[u8], max_dim: u32) -> Option<Self> {
+        Self::from_png_reader_max(std::io::Cursor::new(data), max_dim)
+    }
+
+    fn from_png_reader_max<R: std::io::Read>(reader_src: R, max_dim: u32) -> Option<Self> {
+        let mut decoder = png::Decoder::new(reader_src);
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = decoder.read_info().ok()?;
         let mut buf = vec![0u8; reader.output_buffer_size()];
@@ -215,6 +223,54 @@ impl BitmapIcon {
             }
         }
         Some(Self::from_pixmap(pixmap))
+    }
+
+    /// Sample the average un-premultiplied RGB color inside a normalized `[0..1]` rectangle
+    /// (used for irreversible mosaic redaction blocks over captured screenshots).
+    pub fn sample_avg_rgba(&self, nx0: f32, ny0: f32, nx1: f32, ny1: f32) -> Rgba {
+        let w = self.pixmap.width();
+        let h = self.pixmap.height();
+        if w == 0 || h == 0 {
+            return Rgba::hex(0x4b5563);
+        }
+        let x0 = ((nx0.clamp(0.0, 1.0)) * (w as f32)).floor() as u32;
+        let y0 = ((ny0.clamp(0.0, 1.0)) * (h as f32)).floor() as u32;
+        let x1 = ((nx1.clamp(0.0, 1.0)) * (w as f32)).ceil().max((x0 + 1) as f32) as u32;
+        let y1 = ((ny1.clamp(0.0, 1.0)) * (h as f32)).ceil().max((y0 + 1) as f32) as u32;
+        let x0 = x0.min(w - 1);
+        let y0 = y0.min(h - 1);
+        let x1 = x1.min(w);
+        let y1 = y1.min(h);
+
+        let data = self.pixmap.data();
+        let step_x = ((x1 - x0) / 6).max(1);
+        let step_y = ((y1 - y0) / 6).max(1);
+        let (mut sr, mut sg, mut sb, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+        let mut y = y0;
+        while y < y1 {
+            let mut x = x0;
+            while x < x1 {
+                let i = ((y * w + x) * 4) as usize;
+                let a = data[i + 3] as u64;
+                if a > 0 {
+                    sr += (data[i] as u64 * 255) / a;
+                    sg += (data[i + 1] as u64 * 255) / a;
+                    sb += (data[i + 2] as u64 * 255) / a;
+                    cnt += 1;
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+        if cnt == 0 {
+            Rgba::hex(0x4b5563)
+        } else {
+            Rgba::rgb(
+                (sr / cnt).min(255) as u8,
+                (sg / cnt).min(255) as u8,
+                (sb / cnt).min(255) as u8,
+            )
+        }
     }
 
     pub fn from_photo_file(path: &std::path::Path, max_dim: u32) -> Option<Self> {
@@ -333,7 +389,7 @@ impl BitmapIcon {
 
         if iw <= 512 && ih <= 512 {
             let base_uv = {
-                let mut bank = AtlasBank::global().lock().unwrap();
+                let mut bank = AtlasBank::global().lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(&uv) = bank.bitmaps.get(&self.id) {
                     uv
                 } else {
@@ -361,7 +417,7 @@ impl BitmapIcon {
         } else {
             AtlasBank::global()
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .set_photo(self.id, iw, ih, self.pixmap.data());
             canvas.push_instance(SdfInstance {
                 rect: draw_rect,

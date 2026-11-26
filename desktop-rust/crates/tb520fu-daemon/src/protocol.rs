@@ -143,6 +143,9 @@ pub enum DaemonReq {
     GpuBoost {
         duration_ms: u16,
     },
+    /// Synthetic user input activity (e.g. side-by-side remote pointer/keyboard)
+    /// so dynamic refresh ramps 30 -> 120 Hz and EAS interactive boost fires.
+    InputActivity,
     SetPowerProfile {
         profile: String,
     },
@@ -339,6 +342,7 @@ pub fn request_allowed(tier: PeerTier, req: &DaemonReq) -> bool {
                 | DaemonReq::Edr { .. }
                 | DaemonReq::Haptic { .. }
                 | DaemonReq::GpuBoost { .. }
+                | DaemonReq::InputActivity
         ),
         PeerTier::Denied => false,
     }

@@ -253,10 +253,14 @@ pub fn set_screen_blank(blank: bool) {
             return;
         }
     }
-    // Fallback for GDM / GNOME session if running
+    // Fallback for GDM / GNOME session if running (bounded to 1.5s so S3 sleep/pen-GPIO never hangs)
     let mode = if blank { "3" } else { "0" };
-    let _ = Command::new("/usr/bin/sh")
+    let _ = Command::new("/usr/bin/timeout")
         .args([
+            "-k",
+            "0.5",
+            "1.5",
+            "/usr/bin/sh",
             "-c",
             &format!(
                 "sid=$(/usr/bin/loginctl show-seat seat0 -p ActiveSession --value 2>/dev/null); \

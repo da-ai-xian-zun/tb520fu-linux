@@ -1,20 +1,20 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: TB520FU Port <tb520fu@local>
-Date: Sun, 22 Nov 2026 07:15:50 -0500
-Subject: [PATCH 07/11] usb/pcie/ufs/serial/net: TB520FU Type-C, PS5169, S3
- fixes and virt_wifi netns
+From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:00:00 +0000
+Subject: [PATCH] usb, pcie, ufs, serial & net: TB520FU Type-C/PS5169, S3 fixes
+ and virt_wifi netns
 
-PS5169 orientation-aware redriver, QMP combo DP-only fix, DWC3 UTMI restore,
-UCSI fixes, UFS lane clk leak fix, PCIe D3 fix, GENI DMA suspend IRQ fix,
-Bluetooth conn-params timeout guard, and virt_wifi netns hotfix.
+Add PS5169 orientation-aware mux, QMP DP-only PHY, DWC3 UTMI, UCSI,
+PCIe/UFS/GENI S3 fixes, UFS enable failure diagnostics, Bluetooth
+parameter check and virt_wifi netns fix.
 ---
  drivers/net/wireless/virtual/virt_wifi.c  |  42 +++
  drivers/pci/controller/dwc/pcie-qcom.c    |  20 +
  drivers/pci/pwrctrl/Kconfig               |   1 +
  drivers/phy/phy-nxp-ptn3222.c             |  70 +++-
  drivers/phy/qualcomm/phy-qcom-qmp-combo.c |  24 +-
- drivers/soc/qcom/pmic_glink_altmode.c     |   4 +-
  drivers/tty/serial/qcom_geni_serial.c     | 103 +++--
+ drivers/ufs/core/ufshcd.c                 |  14 +-
  drivers/ufs/host/ufs-qcom.c               |  10 +
  drivers/usb/dwc3/dwc3-qcom.c              | 131 ++++++-
  drivers/usb/typec/mux/Kconfig             |  10 +
@@ -27,7 +27,7 @@ Bluetooth conn-params timeout guard, and virt_wifi netns hotfix.
  drivers/usb/typec/ucsi/ucsi.h             |   3 +
  drivers/usb/typec/ucsi/ucsi_glink.c       | 135 ++++++-
  include/net/bluetooth/hci_core.h          |  13 +
- 19 files changed, 1170 insertions(+), 64 deletions(-)
+ 19 files changed, 1179 insertions(+), 65 deletions(-)
  create mode 100644 drivers/usb/typec/mux/ps5169.c
 
 diff --git a/drivers/net/wireless/virtual/virt_wifi.c b/drivers/net/wireless/virtual/virt_wifi.c
@@ -121,10 +121,10 @@ index 48afc2432..548c791a2 100644
  	unregister_netdevice_notifier(&virt_wifi_notifier);
  }
 diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
-index b58a607b7..db42050ad 100644
+index 13c172bf4..e3cf201ab 100644
 --- a/drivers/pci/controller/dwc/pcie-qcom.c
 +++ b/drivers/pci/controller/dwc/pcie-qcom.c
-@@ -2506,6 +2506,26 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x0302, qcom_fixup_class);
+@@ -2550,6 +2550,26 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x0302, qcom_fixup_class);
  DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1000, qcom_fixup_class);
  DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
  
@@ -312,30 +312,8 @@ index c39ced168..9d0c8e828 100644
  
  out_unlock:
  	mutex_unlock(&qmp->phy_mutex);
-diff --git a/drivers/soc/qcom/pmic_glink_altmode.c b/drivers/soc/qcom/pmic_glink_altmode.c
-index 13c434f8d..465e5d231 100644
---- a/drivers/soc/qcom/pmic_glink_altmode.c
-+++ b/drivers/soc/qcom/pmic_glink_altmode.c
-@@ -451,7 +451,7 @@ static void pmic_glink_altmode_sc8180xp_notify(struct pmic_glink_altmode *altmod
- 	alt_port->mode = mode;
- 	alt_port->hpd_state = hpd_state;
- 	alt_port->hpd_irq = hpd_irq;
--	schedule_work(&alt_port->work);
-+	queue_work(system_freezable_wq, &alt_port->work);
- }
- 
- #define SC8280XP_DPAM_MASK	0x3f
-@@ -502,7 +502,7 @@ static void pmic_glink_altmode_sc8280xp_notify(struct pmic_glink_altmode *altmod
- 		alt_port->tbt_data = *tbt;
- 	}
- 
--	schedule_work(&alt_port->work);
-+	queue_work(system_freezable_wq, &alt_port->work);
- }
- 
- static void pmic_glink_altmode_callback(const void *data, size_t len, void *priv)
 diff --git a/drivers/tty/serial/qcom_geni_serial.c b/drivers/tty/serial/qcom_geni_serial.c
-index a851b8f0e..2ba6ab557 100644
+index dbb1bb716..be8f10875 100644
 --- a/drivers/tty/serial/qcom_geni_serial.c
 +++ b/drivers/tty/serial/qcom_geni_serial.c
 @@ -154,6 +154,7 @@ struct qcom_geni_serial_port {
@@ -518,8 +496,47 @@ index a851b8f0e..2ba6ab557 100644
  
  	return 0;
  }
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 15d1e97e1..7e71d65d5 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -5171,7 +5171,7 @@ EXPORT_SYMBOL_GPL(ufshcd_hba_stop);
+  */
+ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
+ {
+-	int retry;
++	int retry, err;
+ 
+ 	for (retry = 3; retry > 0; retry--) {
+ 		if (ufshcd_is_hba_active(hba))
+@@ -5181,7 +5181,10 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
+ 		/* UniPro link is disabled at this point */
+ 		ufshcd_set_link_off(hba);
+ 
+-		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
++		err = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
++		if (err)
++			dev_err(hba->dev, "hce: PRE_CHANGE failed %d (retry %d)\n",
++				err, retry);
+ 
+ 		/* start controller initialization sequence */
+ 		ufshcd_hba_start(hba);
+@@ -5203,7 +5206,12 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
+ 					      CONTROLLER_ENABLE, 1000, 50))
+ 			break;
+ 
+-		dev_err(hba->dev, "Enabling the controller failed\n");
++		dev_err(hba->dev,
++			"Enabling the controller failed (retry %d, hce=0x%x hcs=0x%x is=0x%x)\n",
++			retry,
++			ufshcd_readl(hba, REG_CONTROLLER_ENABLE),
++			ufshcd_readl(hba, REG_CONTROLLER_STATUS),
++			ufshcd_readl(hba, REG_INTERRUPT_STATUS));
+ 	}
+ 
+ 	if (!retry)
 diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
-index 954be9343..cf0f36be3 100644
+index 08f83d789..7fc6ed5cb 100644
 --- a/drivers/ufs/host/ufs-qcom.c
 +++ b/drivers/ufs/host/ufs-qcom.c
 @@ -356,6 +356,16 @@ static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
@@ -885,7 +902,7 @@ index bea0c1dee..c6ae1a16c 100644
  
 diff --git a/drivers/usb/typec/mux/ps5169.c b/drivers/usb/typec/mux/ps5169.c
 new file mode 100644
-index 000000000..7bcb679e7
+index 000000000..c34184b40
 --- /dev/null
 +++ b/drivers/usb/typec/mux/ps5169.c
 @@ -0,0 +1,435 @@
@@ -1599,7 +1616,7 @@ index c8ebab8ba..2a90607c7 100644
  	if (UCSI_CONSTAT(con, PWR_DIR) != TYPEC_SINK) {
  		val->intval = POWER_SUPPLY_CHARGE_TYPE_UNKNOWN;
 diff --git a/drivers/usb/typec/ucsi/ucsi.c b/drivers/usb/typec/ucsi/ucsi.c
-index c1450639c..a643d9b75 100644
+index 264338fd5..40a202ab1 100644
 --- a/drivers/usb/typec/ucsi/ucsi.c
 +++ b/drivers/usb/typec/ucsi/ucsi.c
 @@ -1329,6 +1329,8 @@ static void ucsi_unregister_partner(struct ucsi_connector *con)
@@ -1664,7 +1681,7 @@ index c1450639c..a643d9b75 100644
  	if (UCSI_CONSTAT(con, CONNECTED)) {
  		if (prev_state)
  			return 0;
-@@ -1575,7 +1606,7 @@ void ucsi_connector_change(struct ucsi *ucsi, u8 num)
+@@ -1576,7 +1607,7 @@ void ucsi_connector_change(struct ucsi *ucsi, u8 num)
  	con = &ucsi->connector[num - 1];
  
  	if (!test_and_set_bit(EVENT_PENDING, &ucsi->flags))
@@ -1673,7 +1690,7 @@ index c1450639c..a643d9b75 100644
  }
  EXPORT_SYMBOL_GPL(ucsi_connector_change);
  
-@@ -1832,7 +1863,7 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
+@@ -1833,7 +1864,7 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
  	if (!name)
  		return -ENOMEM;
  
@@ -1682,7 +1699,7 @@ index c1450639c..a643d9b75 100644
  	kfree(name);
  	if (!con->wq)
  		return -ENOMEM;
-@@ -1949,6 +1980,16 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
+@@ -1950,6 +1981,16 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
  		break;
  	}
  
