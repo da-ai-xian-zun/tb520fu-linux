@@ -13,4 +13,4 @@
 | [Running Stock ZUI in Waydroid](waydroid-zui.en.md) | Work-in-progress stock ZUI container |
 | [Recovery and Troubleshooting](recovery.en.md) | Rescue shell, reflashing a working boot image, and EDL (9008) |
 
-Read [Before You Start](../README.en.md#before-you-start) on the main page before flashing anything.
+Read [Before You Start](../README.md#before-you-start) on the main page before flashing anything.

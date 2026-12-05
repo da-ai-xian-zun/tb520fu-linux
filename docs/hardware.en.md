@@ -2,7 +2,7 @@
 
 # Hardware Notes
 
-How each hardware block works under Linux and its current limitations. For a quick summary table, see [Hardware Status](../README.en.md#hardware-status).
+How each hardware block works under Linux and its current limitations. For a quick summary table, see [Hardware Status](../README.md#hardware-status).
 
 ## Display
 

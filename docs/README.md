@@ -13,4 +13,4 @@
 | [在 Waydroid 中运行原厂 ZUI](waydroid-zui.md) | 开发中的 ZUI 容器 |
 | [出问题怎么办](recovery.md) | 救援 shell、刷回旧镜像、9008 |
 
-刷机前请先读首页的 [开始之前](../README.md#开始之前)。
+刷机前请先读首页的 [开始之前](../README.zh.md#开始之前)。
