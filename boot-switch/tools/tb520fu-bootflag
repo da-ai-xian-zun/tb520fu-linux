@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # 开机标记：让 U-Boot 菜单下一次直接进安卓（只生效一次）。
 #
 # 标记放在 PMK8550 SDAM2 的一个空闲字节里（寄存器 0x7150），断电重启都不丢。
@@ -18,8 +19,10 @@ MAGIC=$((0xa5))
 MAGIC_FB=$((0xa6))
 
 # 动态扫描 spmi_sdam* 匹配 /pmic@0/nvram@7100，避免探测序号漂移
+SYSFS_DIR="${TB520FU_NVMEM_SYSFS_DIR:-/sys/bus/nvmem/devices}"
+SYSTEMCTL="${TB520FU_SYSTEMCTL:-/usr/bin/systemctl}"
 NV=""
-for d in /sys/bus/nvmem/devices/spmi_sdam*; do
+for d in "$SYSFS_DIR"/spmi_sdam*; do
 	[ -e "$d/nvmem" ] || continue
 	node=$(readlink -f "$d/of_node" 2>/dev/null || true)
 	case "$node" in
@@ -31,7 +34,13 @@ for d in /sys/bus/nvmem/devices/spmi_sdam*; do
 done
 [ -n "$NV" ] || { echo "未找到 PMK8550 SDAM2 (*/pmic@0/nvram@7100)，拒绝操作" >&2; exit 1; }
 
-rd() { dd if="$NV" bs=1 skip="$1" count=1 2>/dev/null | od -A n -t u1 | tr -d ' \n'; }
+rd() {
+	_b=$(dd if="$NV" bs=1 skip="$1" count=1 2>/dev/null | od -A n -t u1 | tr -d ' \n')
+	case "$_b" in
+		''|*[!0-9]*) echo "读取 $NV 偏移 $1 失败（空或非数字字节）" >&2; exit 1 ;;
+	esac
+	printf '%s' "$_b"
+}
 wr() {
 	[ "$1" = "$OFF" ] || { echo "安全限制：仅允许写入 0x7150（偏移 $OFF）" >&2; exit 1; }
 	[ "$2" -ge 0 ] && [ "$2" -le 255 ] || { echo "字节值越界：$2" >&2; exit 1; }
@@ -54,7 +63,7 @@ fastboot) wr "$OFF" "$MAGIC_FB" ;;
 clear) wr "$OFF" 0 ;;
 reboot-android)
 	wr "$OFF" "$MAGIC"
-	if ! /usr/bin/systemctl reboot; then
+	if ! "$SYSTEMCTL" reboot; then
 		echo "systemctl reboot 失败，回滚清零 0x7150" >&2
 		wr "$OFF" 0 || true
 		exit 1

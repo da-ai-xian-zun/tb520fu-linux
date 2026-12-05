@@ -760,7 +760,11 @@ impl SysSnapshot {
             && self.bat_pct == other.bat_pct
             && self.bat_charging == other.bat_charging
             && self.usb_online == other.usb_online
-            && (self.bat_watts * 10.0).round() as i32 == (other.bat_watts * 10.0).round() as i32
+            && {
+                let w1 = if self.bat_watts.is_finite() { (self.bat_watts * 10.0).round() as i32 } else { i32::MIN };
+                let w2 = if other.bat_watts.is_finite() { (other.bat_watts * 10.0).round() as i32 } else { i32::MIN };
+                w1 == w2
+            }
             && self.pen_docked == other.pen_docked
             && self.pen_charging == other.pen_charging
             && self.pen_pct == other.pen_pct
@@ -782,6 +786,7 @@ impl SysSnapshot {
             && self.media_playing == other.media_playing
             && self.media_title == other.media_title
             && self.media_artist == other.media_artist
+            && self.screen_recording == other.screen_recording
     }
 
     /// Returns connected peripherals ordered strictly per user spec:
@@ -981,8 +986,8 @@ pub(crate) fn parse_shell_ctrl_line(line: &str) -> Option<ShellBusEvent> {
         "record" | "screen-record" => Some(ShellBusEvent::ToggleScreenRecord),
         "win-menu" => {
             let win_id = parts.next()?.parse::<u64>().ok()?;
-            let cx = parts.next()?.parse::<f32>().ok()?;
-            let ty = parts.next()?.parse::<f32>().ok()?;
+            let cx = parts.next()?.parse::<f32>().ok().filter(|v| v.is_finite())?;
+            let ty = parts.next()?.parse::<f32>().ok().filter(|v| v.is_finite())?;
             let is_floating = parts
                 .next()
                 .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
@@ -996,7 +1001,7 @@ pub(crate) fn parse_shell_ctrl_line(line: &str) -> Option<ShellBusEvent> {
         }
         "curtain-swipe-begin" => Some(ShellBusEvent::CurtainSwipeBegin),
         "curtain-swipe" => {
-            let dy = parts.next()?.parse::<f32>().ok()?;
+            let dy = parts.next()?.parse::<f32>().ok().filter(|v| v.is_finite())?;
             Some(ShellBusEvent::CurtainSwipeUpdate(dy))
         }
         "curtain-swipe-end" => Some(ShellBusEvent::CurtainSwipeEnd),
@@ -1024,6 +1029,24 @@ pub(crate) fn parse_shell_ctrl_line(line: &str) -> Option<ShellBusEvent> {
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod g30_fix_02_ctrl_tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_parser_rejects_nan_infinity_and_ui_visible_tracks_recording() {
+        assert!(parse_shell_ctrl_line("curtain-swipe NaN").is_none());
+        assert!(parse_shell_ctrl_line("curtain-swipe inf").is_none());
+        assert!(parse_shell_ctrl_line("win-menu 7 NaN 20.0 1").is_none());
+        assert!(parse_shell_ctrl_line("win-menu 7 10.0 -inf 0").is_none());
+
+        let a = SysSnapshot::default();
+        let mut b = a.clone();
+        b.screen_recording = true;
+        assert!(!a.ui_visible_eq(&b));
     }
 }
 
@@ -1585,7 +1608,7 @@ fn poll_inprocess_hw_and_clock(prev: &mut SysSnapshot) {
             prev.autobright = st.autobright;
             prev.brightness_pct = st.brightness_pct;
         }
-        prev.lux = (st.lux as f32).round();
+        prev.lux = if st.lux.is_finite() { (st.lux as f32).max(0.0).round() } else { 0.0 };
         prev.torch = st.torch;
         prev.charge_limit = st.charge_limit;
         prev.pen_docked = st.pen_docked;
@@ -1618,8 +1641,8 @@ fn poll_inprocess_hw_and_clock(prev: &mut SysSnapshot) {
     let bat = tb520fu_sys::daemon::read_battery_snapshot(prev.charge_limit);
     prev.bat_pct = bat.percent;
     prev.usb_online = bat.usb_online;
-    prev.bat_watts = bat.watts;
-    prev.bat_temp_c = (bat.temp_c * 2.0).round() * 0.5;
+    prev.bat_watts = if bat.watts.is_finite() { bat.watts } else { 0.0 };
+    prev.bat_temp_c = if bat.temp_c.is_finite() { (bat.temp_c * 2.0).round() * 0.5 } else { 0.0 };
     prev.bat_charging = bat.charging;
 }
 
@@ -2085,19 +2108,54 @@ pub fn spawn_shell_async_runtime(
                     spawn_pogo_touchpad_edge_listener(bus_tx.clone(), wakeup_fd);
 
                     let sock_path = shell_ctrl_sock_path();
-                    let _ = fs::remove_file(&sock_path);
-                    if let Ok(listener) = tokio::net::UnixListener::bind(&sock_path) {
+                    let can_bind = match fs::symlink_metadata(&sock_path) {
+                        Ok(meta) => {
+                            use std::os::unix::fs::FileTypeExt;
+                            meta.file_type().is_socket() && fs::remove_file(&sock_path).is_ok()
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                        Err(_) => false,
+                    };
+                    let bind_res = if can_bind {
+                        let prev_umask = unsafe { libc::umask(0o077) };
+                        let r = tokio::net::UnixListener::bind(&sock_path);
+                        unsafe {
+                            libc::umask(prev_umask);
+                        }
+                        r.ok()
+                    } else {
+                        None
+                    };
+                    if let Some(listener) = bind_res {
                         use std::os::unix::fs::PermissionsExt;
                         let _ = fs::set_permissions(
                             &sock_path,
                             fs::Permissions::from_mode(0o600),
                         );
                         let tx_ctrl = bus_tx.clone();
+                        let my_uid = unsafe { libc::getuid() };
+                        let active_peers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                         tokio::task::spawn_local(async move {
                             const MAX_CTRL_LINE: usize = 4096;
+                            const MAX_CTRL_PEERS: usize = 16;
                             while let Ok((stream, _)) = listener.accept().await {
+                                if stream.peer_cred().ok().map(|c| c.uid()) != Some(my_uid) {
+                                    continue;
+                                }
+                                if active_peers.load(std::sync::atomic::Ordering::Relaxed) >= MAX_CTRL_PEERS {
+                                    continue;
+                                }
+                                active_peers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let peers_ref = active_peers.clone();
                                 let tx_conn = tx_ctrl.clone();
                                 tokio::task::spawn_local(async move {
+                                    struct PeerGuard(Arc<std::sync::atomic::AtomicUsize>);
+                                    impl Drop for PeerGuard {
+                                        fn drop(&mut self) {
+                                            self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                    }
+                                    let _guard = PeerGuard(peers_ref);
                                     use tokio::io::{AsyncBufReadExt, AsyncReadExt};
                                     let mut reader = tokio::io::BufReader::new(stream);
                                     loop {
@@ -3072,12 +3130,147 @@ fn is_hidden_desktop_id(id: &str) -> bool {
         || low.starts_with("waydroid.")
 }
 
+/// Parse an XDG Desktop Entry `Exec=` command string per the FreeDesktop specification:
+/// - Preserves spaces inside double quotes (`"/opt/My App/bin"` -> single argv token);
+/// - Unescapes `\"`, `\\`, `\$`, and `` \` `` inside double quotes, and `\<char>` outside quotes;
+/// - Expands `%%` to a literal `%` without dropping the token;
+/// - Strips `%<alpha>` field codes (`%f`, `%F`, `%u`, `%U`, `%i`, `%c`, `%k`, etc.), omitting
+///   arguments that consisted solely of field codes (even when quoted like `"%u"` or `"%F"`);
+/// - Rejects NUL bytes, unclosed quotes, empty argv, or leading-dash `argv[0]`.
+pub(crate) fn parse_xdg_exec_argv(exec: &str) -> Vec<String> {
+    if exec.contains('\0') {
+        return Vec::new();
+    }
+    let mut argv: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut in_quotes = false;
+    let mut saw_quote_in_tok = false;
+    let mut saw_field_code = false;
+    let mut chars = exec.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            match ch {
+                '"' => {
+                    in_quotes = false;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    } else {
+                        return Vec::new();
+                    }
+                }
+                '%' => match chars.peek().copied() {
+                    Some('%') => {
+                        let _ = chars.next();
+                        cur.push('%');
+                    }
+                    Some(code) if code.is_ascii_alphabetic() => {
+                        let _ = chars.next();
+                        saw_field_code = true;
+                    }
+                    _ => cur.push('%'),
+                },
+                other => cur.push(other),
+            }
+        } else {
+            match ch {
+                c if c.is_ascii_whitespace() => {
+                    if in_token {
+                        let pure_placeholder = cur.is_empty() && saw_field_code;
+                        if !pure_placeholder && (!cur.is_empty() || saw_quote_in_tok) {
+                            argv.push(std::mem::take(&mut cur));
+                        } else {
+                            cur.clear();
+                        }
+                        in_token = false;
+                        saw_quote_in_tok = false;
+                        saw_field_code = false;
+                    }
+                }
+                '"' => {
+                    in_token = true;
+                    in_quotes = true;
+                    saw_quote_in_tok = true;
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    } else {
+                        return Vec::new();
+                    }
+                }
+                '%' => {
+                    in_token = true;
+                    match chars.peek().copied() {
+                        Some('%') => {
+                            let _ = chars.next();
+                            cur.push('%');
+                        }
+                        Some(code) if code.is_ascii_alphabetic() => {
+                            let _ = chars.next();
+                            saw_field_code = true;
+                        }
+                        _ => cur.push('%'),
+                    }
+                }
+                other => {
+                    in_token = true;
+                    cur.push(other);
+                }
+            }
+        }
+    }
+
+    if in_quotes {
+        return Vec::new();
+    }
+    if in_token {
+        let pure_placeholder = cur.is_empty() && saw_field_code;
+        if !pure_placeholder && (!cur.is_empty() || saw_quote_in_tok) {
+            argv.push(cur);
+        }
+    }
+    if argv.first().is_none_or(|bin| bin.is_empty() || bin.starts_with('-')) {
+        return Vec::new();
+    }
+    argv
+}
+
+fn read_bounded_desktop_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const MAX_DESKTOP_BYTES: u64 = 256 * 1024;
+
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_DESKTOP_BYTES {
+        return None;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = String::new();
+    file.take(MAX_DESKTOP_BYTES + 1).read_to_string(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_DESKTOP_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
 fn parse_desktop_file(path: &Path) -> Option<DesktopApp> {
-    let txt = fs::read_to_string(path).ok()?;
     let id = path.file_stem()?.to_string_lossy().into_owned();
     if is_hidden_desktop_id(&id) {
         return None;
     }
+    let txt = read_bounded_desktop_file(path)?;
     let mut in_entry = false;
     let mut name = String::new();
     let mut name_zh = String::new();
@@ -3141,11 +3334,7 @@ fn parse_desktop_file(path: &Path) -> Option<DesktopApp> {
         return None;
     }
 
-    let exec_argv: Vec<String> = exec
-        .split_whitespace()
-        .filter(|tok| !tok.starts_with('%'))
-        .map(|tok| tok.trim_matches('"').to_string())
-        .collect();
+    let exec_argv = parse_xdg_exec_argv(&exec);
     if exec_argv.is_empty() {
         return None;
     }
@@ -3159,6 +3348,42 @@ fn parse_desktop_file(path: &Path) -> Option<DesktopApp> {
         categories,
         icon,
     })
+}
+
+#[cfg(test)]
+mod g30_fix_01_exec_tests {
+    use super::*;
+
+    #[test]
+    fn f_g25_10_xdg_exec_handles_quoted_spaces_quoted_field_codes_and_percent_escapes() {
+        assert_eq!(
+            parse_xdg_exec_argv(r#""/opt/My App/bin/viewer" --open "%u" "100%%" %F"#),
+            vec!["/opt/My App/bin/viewer", "--open", "100%"]
+        );
+        assert_eq!(
+            parse_xdg_exec_argv(r#"/usr/bin/env "MSG=hello \"world\" \\ ok" app --tag=a%%b"#),
+            vec!["/usr/bin/env", r#"MSG=hello "world" \ ok"#, "app", "--tag=a%b"]
+        );
+        assert_eq!(
+            parse_xdg_exec_argv(r#"/usr/local/bin/my\ tool "%%" "%F""#),
+            vec!["/usr/local/bin/my tool", "%"]
+        );
+        // Unclosed quotes, leading-dash binary, or pure field-code commands are rejected
+        assert!(parse_xdg_exec_argv(r#""/usr/bin/unclosed arg"#).is_empty());
+        assert!(parse_xdg_exec_argv("-rf /").is_empty());
+        assert!(parse_xdg_exec_argv(r#""%u" %F"#).is_empty());
+    }
+
+    #[test]
+    fn icon_resolver_and_desktop_reader_reject_traversal_and_oversized_files() {
+        assert!(resolve_desktop_icon("../../etc/passwd", "safe.app").is_none());
+        let big = std::env::temp_dir().join(format!("tb520fu-g30-big-{}.desktop", std::process::id()));
+        let payload = "[Desktop Entry]\nType=Application\nName=Big\nExec=true\n#".to_string()
+            + &"x".repeat(300 * 1024);
+        fs::write(&big, payload).unwrap();
+        assert!(parse_desktop_file(&big).is_none());
+        let _ = fs::remove_file(&big);
+    }
 }
 
 struct GdkPixbufApi {
@@ -3354,7 +3579,13 @@ pub fn resolve_desktop_icon(icon_name: &str, app_id: &str) -> Option<BitmapIcon>
                 })
             })
             .unwrap_or(raw);
-        if stem.is_empty() || stem.ends_with("-symbolic") {
+        if stem.is_empty()
+            || stem.ends_with("-symbolic")
+            || stem.contains('/')
+            || stem.contains('\\')
+            || stem.contains("..")
+            || stem.contains('\0')
+        {
             continue;
         }
 
@@ -3794,5 +4025,177 @@ mod tests {
             "{fb_wire}"
         );
         assert!(!fb_wire.contains("path="), "{fb_wire}");
+    }
+
+    #[test]
+    fn g30_desktop_app_matches_category_across_all_six_tabs() {
+        let dev_app = DesktopApp {
+            id: "org.kde.kate".into(),
+            name: "Kate".into(),
+            exec_argv: vec!["kate".into()],
+            icon_name: "kate".into(),
+            categories: vec!["Development".into(), "TextEditor".into()],
+            icon: None,
+        };
+        let favs = vec!["kate".to_string()];
+        assert!(dev_app.matches_category(AppCategory::All, &favs));
+        assert!(dev_app.matches_category(AppCategory::Fav, &favs));
+        assert!(dev_app.matches_category(AppCategory::Dev, &[]));
+        assert!(dev_app.matches_category(AppCategory::Office, &[]));
+        assert!(!dev_app.matches_category(AppCategory::Media, &[]));
+        assert!(!dev_app.matches_category(AppCategory::System, &[]));
+    }
+
+    #[test]
+    fn g30_hidden_desktop_id_filters_portals_fcitx_and_waydroid_entries() {
+        assert!(is_hidden_desktop_id("org.fcitx.Fcitx5"));
+        assert!(is_hidden_desktop_id("xdg-desktop-portal-gnome"));
+        assert!(is_hidden_desktop_id("waydroid.com.tencent.mm"));
+        assert!(is_hidden_desktop_id("python3.13"));
+        assert!(is_hidden_desktop_id("nvim"));
+        assert!(!is_hidden_desktop_id("firefox-esr"));
+        assert!(!is_hidden_desktop_id("btop"));
+    }
+
+    #[test]
+    fn g30_sys_snapshot_ui_visible_eq_buckets_netspeed_and_ignores_hidden_sensors() {
+        let base = SysSnapshot::default();
+        let mut drift = base.clone();
+        drift.lux += 45.0;
+        drift.bat_temp_c += 1.5;
+        drift.pen_hover = !base.pen_hover;
+        drift.pen_action_seq = 99;
+        drift.net_speed_bps = 500; // still 0 KiB/s bucket
+        drift.bat_watts = 4.22; // rounds to same 4.2W tenth
+        assert!(base.ui_visible_eq(&drift));
+
+        drift.net_speed_bps = 2048;
+        assert!(!base.ui_visible_eq(&drift));
+    }
+
+    #[test]
+    fn g30_shell_prefs_seen_notif_apps_caps_at_32_fifo() {
+        let mut prefs = ShellPrefs::default();
+        assert!(!prefs.record_seen_notif_app("   "));
+        for i in 0..40 {
+            assert!(prefs.record_seen_notif_app(&format!("App-{i:02}")));
+        }
+        assert_eq!(prefs.seen_notif_apps.len(), 32);
+        assert_eq!(prefs.seen_notif_apps.first().map(String::as_str), Some("App-08"));
+        assert_eq!(prefs.seen_notif_apps.last().map(String::as_str), Some("App-39"));
+        assert!(!prefs.record_seen_notif_app("App-39"));
+    }
+
+    #[test]
+    fn g30_shell_prefs_live_captions_survives_unified_pref_roundtrip() {
+        let mut prefs = ShellPrefs::default();
+        assert!(!prefs.live_captions);
+        assert!(prefs.apply_set_pref("live_captions", "true"));
+        assert!(prefs.live_captions);
+        assert!(prefs.apply_set_pref("night_light", "true"));
+        assert!(prefs.live_captions && prefs.night_light);
+        assert!(!prefs.apply_set_pref("live_captions", "\"not-a-bool\""));
+    }
+
+    #[test]
+    fn g30_should_suppress_banner_handles_case_insensitive_mute_and_disabled_schedule() {
+        let mut prefs = ShellPrefs {
+            dnd: false,
+            dnd_fullscreen: false,
+            dnd_schedule_enabled: false,
+            dnd_start: "00:00".into(),
+            dnd_end: "23:59".into(),
+            ..ShellPrefs::default()
+        };
+        // Schedule is disabled -> must NOT suppress
+        assert!(!prefs.should_suppress_banner(12 * 60, false, "Signal"));
+
+        prefs.muted_notif_apps = vec!["signal".into()];
+        assert!(prefs.should_suppress_banner(12 * 60, false, "  SIGNAL "));
+    }
+
+    #[test]
+    fn g30_parse_shell_ctrl_line_rejects_malformed_and_overflow_inputs() {
+        assert!(parse_shell_ctrl_line("").is_none());
+        assert!(parse_shell_ctrl_line("   \n").is_none());
+        assert!(parse_shell_ctrl_line("vol").is_none());
+        assert!(parse_shell_ctrl_line("vol 200").is_none()); // > i8::MAX
+        assert!(parse_shell_ctrl_line("bri -200").is_none()); // < i8::MIN
+        assert!(parse_shell_ctrl_line("win-menu 42 100.0").is_none());
+        assert!(parse_shell_ctrl_line("set-pref only_key").is_none());
+        assert!(parse_shell_ctrl_line("width-presets").is_none());
+        assert!(parse_shell_ctrl_line("width-presets 50").is_none());
+    }
+
+    #[test]
+    fn g30_parse_shell_ctrl_line_covers_all_overlay_toggle_verbs() {
+        assert!(matches!(parse_shell_ctrl_line("console"), Some(ShellBusEvent::ToggleControlCenter)));
+        assert!(matches!(parse_shell_ctrl_line("control-center"), Some(ShellBusEvent::ToggleControlCenter)));
+        assert!(matches!(parse_shell_ctrl_line("notifications"), Some(ShellBusEvent::ToggleNotifications)));
+        assert!(matches!(parse_shell_ctrl_line("close"), Some(ShellBusEvent::DismissOverlays)));
+        assert!(matches!(parse_shell_ctrl_line("dismiss"), Some(ShellBusEvent::DismissOverlays)));
+        assert!(matches!(parse_shell_ctrl_line("annot"), Some(ShellBusEvent::StartAnnot)));
+        assert!(matches!(parse_shell_ctrl_line("quicknote"), Some(ShellBusEvent::ToggleQuickNote)));
+        assert!(matches!(parse_shell_ctrl_line("clipboard"), Some(ShellBusEvent::ToggleClipboard)));
+        assert!(matches!(parse_shell_ctrl_line("record"), Some(ShellBusEvent::ToggleScreenRecord)));
+        assert!(matches!(parse_shell_ctrl_line("screen-record"), Some(ShellBusEvent::ToggleScreenRecord)));
+    }
+
+    #[test]
+    fn g30_extract_mpris_metadata_parses_title_and_multi_artist_array() {
+        let mut dict = zbus::zvariant::Dict::new(
+            <&str as zbus::zvariant::Type>::SIGNATURE,
+            <Value<'_> as zbus::zvariant::Type>::SIGNATURE,
+        );
+        dict.append(Value::from("xesam:title"), Value::Value(Box::new(Value::from("  Blue Bird  "))))
+            .unwrap();
+        let artists = zbus::zvariant::Array::from(vec!["Ikimonogakari", " ", "Guest"]);
+        dict.append(Value::from("xesam:artist"), Value::Value(Box::new(Value::Array(artists))))
+            .unwrap();
+        let owned = OwnedValue::try_from(Value::Dict(dict)).unwrap();
+        let (title, artist) = extract_mpris_metadata(&owned);
+        assert_eq!(title, "Blue Bird");
+        assert_eq!(artist, "Ikimonogakari / Guest");
+    }
+
+    #[test]
+    fn g30_toggle_bt_device_mac_ignores_empty_and_qi_pen_without_spawning() {
+        toggle_bt_device_mac(String::new(), false, false);
+        toggle_bt_device_mac("QI:PEN".into(), true, true);
+    }
+
+    #[test]
+    fn g30_validate_and_stage_set_pref_rejects_bad_value_and_commits_valid() {
+        assert!(!validate_and_stage_set_pref("nonexistent_pref_key", "123"));
+        assert!(validate_and_stage_set_pref("show_seconds", "true"));
+        assert!(live_topbar_flags().0);
+        assert!(validate_and_stage_set_pref("show_seconds", "false"));
+    }
+
+    #[test]
+    fn g30_parse_desktop_file_filters_nodisplay_cli_and_localizes_zh_name() {
+        let dir = std::env::temp_dir().join(format!("tb520fu-g30-desk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let hidden = dir.join("hidden-app.desktop");
+        fs::write(&hidden, "[Desktop Entry]\nType=Application\nName=Hidden\nNoDisplay=true\nExec=true\n").unwrap();
+        assert!(parse_desktop_file(&hidden).is_none());
+
+        let cli = dir.join("cli-only.desktop");
+        fs::write(&cli, "[Desktop Entry]\nType=Application\nName=CLI\nTerminal=true\nCategories=Utility;\nExec=true\n").unwrap();
+        assert!(parse_desktop_file(&cli).is_none());
+
+        let mon = dir.join("sys-mon.desktop");
+        fs::write(
+            &mon,
+            "[Desktop Entry]\nType=Application\nName=Monitor\nName[zh_CN]=系统监视器\nTerminal=true\nCategories=System;Monitor;\nExec=htop %U\n[Desktop Action New]\nName=IgnoredAction\nExec=false\n",
+        )
+        .unwrap();
+        let parsed = parse_desktop_file(&mon).expect("valid monitor desktop entry");
+        assert_eq!(parsed.name, "系统监视器");
+        assert_eq!(parsed.exec_argv, vec!["htop"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

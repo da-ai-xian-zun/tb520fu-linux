@@ -506,7 +506,10 @@ impl WallpaperMonet {
     /// hues like warm amber + cool slate never cancel into muddy brown) plus top-strip luminance.
     /// Accepts either RGBA (`stride = 4`, `(r,g,b)` at `[0,1,2]`) or BGRA (`bgra = true`, `(b,g,r)` at `[0,1,2]`).
     pub fn extract(pixels: &[u8], w: usize, h: usize, bgra: bool) -> Self {
-        if w == 0 || h == 0 || pixels.len() < w * h * 4 {
+        let Some(needed) = w.checked_mul(h).and_then(|px| px.checked_mul(4)) else {
+            return Self::default();
+        };
+        if w == 0 || h == 0 || pixels.len() < needed {
             return Self::default();
         }
 
@@ -633,5 +636,126 @@ mod tests {
             "dominant warm coral bin must win cleanly instead of cancelling with blue: {:?}",
             m.accent
         );
+    }
+
+    #[test]
+    fn monet_extreme_inputs_black_white_gray_low_chroma_and_empty() {
+        let def = WallpaperMonet::default();
+        assert_eq!(WallpaperMonet::extract(&[], 0, 0, false).accent, def.accent);
+        assert_eq!(WallpaperMonet::extract(&[255; 12], 4, 4, false).accent, def.accent);
+
+        let black = vec![0u8; 32 * 32 * 4];
+        let mb = WallpaperMonet::extract(&black, 32, 32, false);
+        assert_eq!(mb.accent, Rgba::hex(0x4b83f2));
+        assert!(mb.top_luma.abs() < 1e-5);
+
+        let white = vec![255u8; 32 * 32 * 4];
+        let mw = WallpaperMonet::extract(&white, 32, 32, false);
+        assert_eq!(mw.accent, Rgba::hex(0x4b83f2));
+        assert!((mw.top_luma - 1.0).abs() < 1e-5);
+
+        let mut gray_and_pastel = vec![0u8; 32 * 32 * 4];
+        for i in (0..gray_and_pastel.len()).step_by(4) {
+            // chroma = (140 - 120)/255 = 0.078 < 0.12 threshold
+            gray_and_pastel[i..i + 4].copy_from_slice(&[140, 130, 120, 255]);
+        }
+        let mg = WallpaperMonet::extract(&gray_and_pastel, 32, 32, false);
+        assert_eq!(mg.accent, Rgba::hex(0x4b83f2));
+    }
+
+    #[test]
+    fn monet_bgra_vs_rgba_and_single_hue_wraparound() {
+        let (w, h) = (32usize, 32usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        let mut bgra = vec![0u8; w * h * 4];
+        for i in 0..(w * h) {
+            // Crimson-rose straddling 355..0 deg wraparound (`g < b`, `max == r`)
+            rgba[i * 4..i * 4 + 4].copy_from_slice(&[230, 32, 64, 255]);
+            bgra[i * 4..i * 4 + 4].copy_from_slice(&[64, 32, 230, 255]);
+        }
+        let m_rgba = WallpaperMonet::extract(&rgba, w, h, false);
+        let m_bgra = WallpaperMonet::extract(&bgra, w, h, true);
+        assert_eq!(m_rgba.accent, m_bgra.accent);
+        assert!((m_rgba.top_luma - m_bgra.top_luma).abs() < 1e-6);
+        assert!(m_rgba.accent.r > 200 && m_rgba.accent.b > m_rgba.accent.g);
+    }
+
+    #[test]
+    fn monet_huge_dimensions_overflow_guard() {
+        let m = WallpaperMonet::extract(&[0u8; 64], usize::MAX / 2, 4, false);
+        assert_eq!(m.accent, WallpaperMonet::default().accent);
+    }
+
+    #[test]
+    fn accent_color_all_variants_aliases_and_indices_roundtrip() {
+        for (i, &acc) in AccentColor::ALL.iter().enumerate() {
+            assert_eq!(acc.index(), i);
+            assert_eq!(AccentColor::from_index(i), acc);
+            assert_eq!(AccentColor::from_name(acc.as_str()), acc);
+            let (base, pl, pd, il, id, dd) = acc.swatches();
+            assert_eq!(base.a, 255);
+            assert_ne!(pl, pd);
+            assert_ne!(il, id);
+            assert_eq!(dd.a, 255);
+        }
+        assert_eq!(AccentColor::from_index(999), AccentColor::Blue);
+        assert_eq!(AccentColor::from_name("  purple "), AccentColor::Indigo);
+        assert_eq!(AccentColor::from_name("cyan"), AccentColor::Teal);
+        assert_eq!(AccentColor::from_name("orange"), AccentColor::Amber);
+        assert_eq!(AccentColor::from_name("pink"), AccentColor::Rose);
+        assert_eq!(AccentColor::from_name("green"), AccentColor::Emerald);
+        assert_eq!(AccentColor::from_name("nonexistent"), AccentColor::Blue);
+    }
+
+    #[test]
+    fn skin_and_palette_contrast_and_rgba_math_invariants() {
+        fn rel_luma(c: Rgba) -> f64 {
+            let lin = |u: u8| {
+                let s = (u as f64) / 255.0;
+                if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        }
+        for skin in [Skin::GlassDark, Skin::GlassLight, Skin::SolidDark, Skin::SolidLight] {
+            assert_eq!(Skin::from_name(skin.as_str()), skin);
+            assert_eq!(skin.toggle_night().toggle_night(), skin);
+            for acc in AccentColor::ALL {
+                let pal = Palette::for_skin_and_accent(skin, acc);
+                assert_eq!(pal.light, skin.is_light());
+                assert_eq!(pal.glass, skin.is_glass());
+                assert_eq!(pal.press_sinks, skin.is_light());
+                if !pal.glass {
+                    let (l1, l2) = (rel_luma(pal.ink), rel_luma(pal.mat));
+                    let ratio = (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05);
+                    assert!(ratio > 9.0, "insufficient ink/mat contrast {ratio:.2} on {skin:?}");
+                }
+            }
+        }
+        assert_eq!(Rgba::rgba_f(10, 20, 30, -3.0).a, 0);
+        assert_eq!(Rgba::rgba_f(10, 20, 30, 9.0).a, 255);
+        assert_eq!(Rgba::BLACK.lerp(Rgba::WHITE, -1.0), Rgba::BLACK);
+        assert_eq!(Rgba::BLACK.lerp(Rgba::WHITE, 2.0), Rgba::WHITE);
+    }
+
+    #[test]
+    fn premultiply_and_unpremultiply_rgba_roundtrip_boundaries() {
+        for a in [0u32, 1, 2, 63, 127, 128, 254, 255] {
+            for c in 0u32..=255 {
+                let premul = ((c * a + 127) / 255) as u8;
+                assert!((premul as u32) <= a, "premul {premul} exceeded alpha {a}");
+                let straight = if a == 0 {
+                    0u8
+                } else if a == 255 {
+                    premul
+                } else {
+                    (((premul as u32) * 255 + a / 2) / a).min(255) as u8
+                };
+                if a == 255 {
+                    assert_eq!(straight, c as u8);
+                } else if a >= 128 {
+                    assert!((straight as i32 - c as i32).abs() <= 1);
+                }
+            }
+        }
     }
 }

@@ -139,7 +139,6 @@ impl Default for ClipboardHistoryState {
 
 impl ClipboardHistoryState {
     pub fn new() -> Self {
-        let path = Self::default_path();
         let mut s = Self {
             open: false,
             entries: Vec::with_capacity(MAX_HISTORY_ITEMS),
@@ -151,7 +150,7 @@ impl ClipboardHistoryState {
             hits: Vec::with_capacity(64),
             drag: None,
             last_screen_w: 1472.0,
-            persist_path: Some(path),
+            persist_path: Self::default_path(),
         };
         s.load_persisted();
         s
@@ -174,19 +173,32 @@ impl ClipboardHistoryState {
         }
     }
 
-    fn default_path() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        PathBuf::from(home).join(".config/tb520fu/clipboard_history.json")
+    fn default_path() -> Option<PathBuf> {
+        let home = std::env::var("HOME").ok()?;
+        let t = home.trim();
+        if t.is_empty() || t == "/tmp" || t.starts_with("/tmp/") {
+            return None;
+        }
+        let p = PathBuf::from(t);
+        p.is_absolute().then(|| p.join(".config/tb520fu/clipboard_history.json"))
     }
 
     fn load_persisted(&mut self) {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
         let Some(p) = &self.persist_path else { return };
-        let Ok(raw) = fs::read_to_string(p) else { return };
+        let Ok(f) = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(p) else {
+            return;
+        };
+        let mut raw = String::new();
+        if f.take(4 * 1024 * 1024 + 1).read_to_string(&mut raw).is_err() || raw.len() > 4 * 1024 * 1024 {
+            return;
+        }
         let Ok(saved) = serde_json::from_str::<Vec<SavedTextEntry>>(&raw) else {
             return;
         };
         for item in saved.into_iter().take(MAX_HISTORY_ITEMS) {
-            if item.text.trim().is_empty() {
+            if item.text.trim().is_empty() || item.text.len() > 256 * 1024 {
                 continue;
             }
             let id = self.next_id;
@@ -204,7 +216,8 @@ impl ClipboardHistoryState {
     fn save_persisted(&self) {
         let Some(p) = &self.persist_path else { return };
         if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
+            use std::os::unix::fs::DirBuilderExt;
+            let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
         }
         let saved: Vec<SavedTextEntry> = self
             .entries
@@ -220,13 +233,24 @@ impl ClipboardHistoryState {
             .collect();
         if let Ok(json) = serde_json::to_string(&saved) {
             let tmp = p.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                #[cfg(unix)]
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                if let Ok(mut f) = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&tmp)
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+                    if f.write_all(json.as_bytes()).is_ok() && f.sync_all().is_ok() {
+                        let _ = fs::rename(&tmp, p);
+                    } else {
+                        let _ = fs::remove_file(&tmp);
+                    }
                 }
-                let _ = fs::rename(&tmp, p);
             }
         }
     }
@@ -265,6 +289,9 @@ impl ClipboardHistoryState {
     }
 
     pub fn push_text(&mut self, text: String) {
+        if text.len() > 256 * 1024 {
+            return;
+        }
         let trimmed = text.trim().to_string();
         if trimmed.is_empty() {
             return;
@@ -292,13 +319,13 @@ impl ClipboardHistoryState {
     }
 
     pub fn push_png(&mut self, png: Vec<u8>) {
-        if png.len() < 24 || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if png.len() < 24 || png.len() > 8 * 1024 * 1024 || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
             return;
         }
         let hash = hash_bytes(&png);
         let mut was_pinned = false;
         self.entries.retain(|e| {
-            if matches!(&e.kind, ClipKind::Image { hash: h, .. } if *h == hash) {
+            if matches!(&e.kind, ClipKind::Image { hash: h, png: existing, .. } if *h == hash && existing == &png) {
                 was_pinned |= e.pinned;
                 false
             } else {
@@ -306,6 +333,9 @@ impl ClipboardHistoryState {
             }
         });
         let (width, height) = png_dimensions(&png);
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return;
+        }
         let thumb = BitmapIcon::from_png_bytes_max(&png, 256);
         let id = self.next_id;
         self.next_id += 1;
@@ -627,8 +657,16 @@ impl ClipboardHistoryState {
             // Register main row hit first, then pin/del buttons on top (iter().rev() matches top first)
             let hit_row = RectF::new(rr.x, vis_top, rr.w, vis_bot - vis_top);
             self.hits.push((hit_row, ClipHit::Select(entry.id)));
-            self.hits.push((pin_r, ClipHit::TogglePin(entry.id)));
-            self.hits.push((del_r, ClipHit::Delete(entry.id)));
+            if let Some(vp) = pin_r.intersect(list_r) {
+                if vp.h >= 12.0 {
+                    self.hits.push((vp, ClipHit::TogglePin(entry.id)));
+                }
+            }
+            if let Some(vd) = del_r.intersect(list_r) {
+                if vd.h >= 12.0 {
+                    self.hits.push((vd, ClipHit::Delete(entry.id)));
+                }
+            }
         }
         canvas.set_clip_round_rect(None);
     }
@@ -724,6 +762,35 @@ impl ClipboardHistoryState {
 }
 
 #[cfg(test)]
+mod g25_fix_03_tests {
+    use super::*;
+    use tb520fu_ui::color::Skin;
+
+    #[test]
+    fn partially_scrolled_row_buttons_never_escape_list_viewport_into_header() {
+        let mut st = ClipboardHistoryState::new_in_memory();
+        for i in 0..12 {
+            let mut png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10".to_vec();
+            png.extend_from_slice(&(i as u32).to_be_bytes());
+            st.push_png(png);
+        }
+        st.toggle();
+        st.scroll_y = 50.0; // top image row has only 26px visible inside list_r
+        let pal = Palette::for_skin(Skin::GlassDark);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let mut canvas = Canvas::new(1472, 920, 1.0);
+        st.render(&mut canvas, &icons, &mut text, &pal, 1472.0, 920.0);
+
+        for &(r, hit) in &st.hits {
+            if matches!(hit, ClipHit::Delete(_) | ClipHit::TogglePin(_)) {
+                assert!(r.y >= st.list_clip.y - 0.01 && r.y + r.h <= st.list_clip.y + st.list_clip.h + 0.01);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tb520fu_ui::color::Skin;
@@ -797,4 +864,115 @@ mod tests {
         }
         assert_eq!(st.entries().len(), MAX_IMAGE_ITEMS);
     }
+
+    #[test]
+    fn rejects_empty_whitespace_oversized_text_and_malformed_png() {
+        let mut st = ClipboardHistoryState::new_in_memory();
+        st.push_text(String::new());
+        st.push_text("   \n\t\r  ".into());
+        st.push_text("x".repeat(256 * 1024 + 1));
+        assert!(st.entries().is_empty());
+
+        st.push_png(vec![1, 2, 3]);
+        st.push_png(b"not-a-png-header-at-all-24b!".to_vec());
+        st.push_png(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x00\x00\x00\x00\x10".to_vec());
+        st.push_png(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x10\x01\x00\x00\x00\x10".to_vec());
+        assert!(st.entries().is_empty());
+    }
+
+    #[test]
+    fn persistence_roundtrip_enforces_0600_permissions_and_skips_images() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "tb520fu_clip_persist_{}_{}.json",
+            std::process::id(),
+            now_epoch()
+        ));
+        let _ = fs::remove_file(&path);
+        let mut st = ClipboardHistoryState::new_in_memory();
+        st.persist_path = Some(path.clone());
+        st.push_text("alpha".into());
+        st.push_text("beta".into());
+        st.entries[0].pinned = true;
+        st.save_persisted();
+        st.push_png(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x08\x00\x00\x00\x08".to_vec());
+
+        let mode = fs::metadata(&path).expect("saved json").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let mut loaded = ClipboardHistoryState::new_in_memory();
+        loaded.persist_path = Some(path.clone());
+        loaded.load_persisted();
+        assert_eq!(loaded.entries().len(), 2);
+        assert!(loaded.entries()[0].pinned);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn history_cap_evicts_oldest_unpinned_first_preserving_pinned_items() {
+        let mut st = ClipboardHistoryState::new_in_memory();
+        st.push_text("pinned-forever".into());
+        st.entries[0].pinned = true;
+        for i in 0..(MAX_HISTORY_ITEMS + 6) {
+            st.push_text(format!("item-{i}"));
+        }
+        assert_eq!(st.entries().len(), MAX_HISTORY_ITEMS);
+        assert!(st.entries()[0].pinned);
+        assert!(matches!(&st.entries()[0].kind, ClipKind::Text(t) if t == "pinned-forever"));
+    }
+
+    #[test]
+    fn touch_scroll_threshold_prevents_accidental_selection_and_outside_tap_closes() {
+        let mut st = ClipboardHistoryState::new_in_memory();
+        for i in 0..14 {
+            st.push_text(format!("scroll-row-{i}"));
+        }
+        st.toggle();
+        let pal = Palette::for_skin(Skin::GlassDark);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let mut canvas = Canvas::new(1472, 920, 1.0);
+        st.render(&mut canvas, &icons, &mut text, &pal, 1472.0, 920.0);
+        assert!(st.max_scroll > 50.0);
+
+        let (cx, cy) = st.list_clip.center();
+        assert!(st.on_touch_down(0, cx, cy));
+        assert!(st.on_touch_motion(0, cx, cy - 48.0));
+        assert_eq!(st.on_touch_up(0, cx, cy - 48.0), ClipPopupAction::None);
+        assert!(st.open && st.scroll_y > 0.0);
+        assert!(st.on_touch_down(0, 12.0, 12.0));
+        assert!(!st.open);
+    }
+
+    #[test]
+    fn rel_time_and_byte_formatters_cover_all_units_and_clock_skew() {
+        assert_eq!(format_rel_time(2000, 1900), "刚刚");
+        assert_eq!(format_rel_time(1000, 1044), "刚刚");
+        assert_eq!(format_rel_time(1000, 1045), "1 分钟前");
+        assert_eq!(format_rel_time(1000, 8200), "2 小时前");
+        assert_eq!(format_rel_time(1000, 173_800), "2 天前");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MB");
+    }
+
+    #[test]
+    fn single_item_delete_removes_target_and_keeps_neighbors() {
+        let mut st = ClipboardHistoryState::new_in_memory();
+        st.push_text("keep-me".into());
+        st.push_text("delete-me".into());
+        st.toggle();
+        let pal = Palette::for_skin(Skin::GlassLight);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let mut canvas = Canvas::new(1472, 920, 1.0);
+        st.render(&mut canvas, &icons, &mut text, &pal, 1472.0, 920.0);
+
+        let target_id = st.entries()[0].id;
+        let (dx, dy) = st.hits.iter().find(|(_, h)| matches!(h, ClipHit::Delete(id) if *id == target_id)).expect("del").0.center();
+        assert!(st.on_touch_down(0, dx, dy));
+        assert_eq!(st.on_touch_up(0, dx, dy), ClipPopupAction::Changed);
+        assert_eq!(st.entries().len(), 1);
+    }
+
 }

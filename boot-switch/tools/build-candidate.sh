@@ -49,9 +49,14 @@ cp "$PORT/androidboot.c" "$PORT/bootflag.c" "$SRC/arch/arm/mach-snapdragon/"
 cp "$PORT/sm8650-lenovo-tb520fu-u-boot.dtsi" "$SRC/arch/arm/dts/"
 cp "$PORT/sm8650-lenovo-tb520fu.dts" "$SRC/dts/upstream/src/arm64/qcom/"
 export CROSS_COMPILE=aarch64-linux-gnu-
-make -C "$SRC" O=.output-bootflag qcom_defconfig tb520fu.config </dev/null >/dev/null
-make -C "$SRC" O=.output-bootflag -j"$(nproc)" 2>&1 | grep -E 'error|Error|undefined|warning' || true
 UBOOT="$SRC/.output-bootflag/u-boot.bin"
+rm -f "$UBOOT"
+make -C "$SRC" O=.output-bootflag qcom_defconfig tb520fu.config </dev/null >/dev/null
+if ! make -C "$SRC" O=.output-bootflag -j"$(nproc)" >"$WORK/uboot-build.log" 2>&1; then
+	grep -E 'error|Error|undefined|warning' "$WORK/uboot-build.log" >&2 || tail -n 40 "$WORK/uboot-build.log" >&2
+	exit 1
+fi
+grep -E 'error|Error|undefined|warning' "$WORK/uboot-build.log" || true
 [ -f "$UBOOT" ] || { echo "U-Boot 没编出来"; exit 1; }
 [ "$(stat -c %s "$UBOOT")" -lt "$PAYLOAD" ]
 grep -q '^CONFIG_TB520FU_BOOTFLAG=y' "$SRC/.output-bootflag/.config" || { echo "bootflag 没打开"; exit 1; }
@@ -80,9 +85,12 @@ print('载荷 %d 字节，U-Boot %d 字节，其余与基准相同' % (len(new),
 PY
 
 # 3. 打包、签名，和基准镜像同样的参数。
+IMG_TMP="$IMG.tmp.$$"
+trap 'rm -f "$IMG_TMP"' EXIT
+mkdir -p "$(dirname "$IMG")"
 python3 "$MKBOOTIMG" --header_version 4 --kernel "$WORK/combined.Image" \
-	--cmdline "max_loop=64 log_buf_len=16M" --output "$IMG"
-"$AVBTOOL" add_hash_footer --image "$IMG" --partition_name boot \
+	--cmdline "max_loop=64 log_buf_len=16M" --output "$IMG_TMP"
+"$AVBTOOL" add_hash_footer --image "$IMG_TMP" --partition_name boot \
 	--partition_size "$BOOT_SIZE" --key "$KEY" --algorithm SHA256_RSA4096 \
 	--rollback_index "$RI" \
 	--prop com.android.build.boot.os_version:14 \
@@ -90,11 +98,12 @@ python3 "$MKBOOTIMG" --header_version 4 --kernel "$WORK/combined.Image" \
 	--prop com.android.build.boot.security_patch:2026-08-05
 
 # 4. 验签，并确认 AVB 信息除了摘要和盐以外和基准一样。
-ln -sf "$(realpath "$IMG")" "$WORK/boot.img"
-"$AVBTOOL" verify_image --image "$WORK/boot.img" --key "$KEY"
+"$AVBTOOL" verify_image --image "$IMG_TMP" --key "$KEY"
 info() { "$AVBTOOL" info_image --image "$1" | grep -vE '^\s*(Salt|Digest):'; }
-diff <(info "$BASE") <(info "$IMG") && echo "AVB 信息与基准一致（摘要和盐除外）"
-cmp -n 4096 "$BASE" "$IMG" && echo "boot 头与基准一致"
+diff <(info "$BASE") <(info "$IMG_TMP") && echo "AVB 信息与基准一致（摘要和盐除外）"
+cmp -n 4096 "$BASE" "$IMG_TMP" && echo "boot 头与基准一致"
+mv -f "$IMG_TMP" "$IMG"
+ln -sf "$(realpath "$IMG")" "$WORK/boot.img"
 echo "size   $(stat -c %s "$IMG") (expected $BOOT_SIZE)"
 echo "sha256 $(sha256sum "$IMG" | cut -c1-64)"
 echo "base   $(sha256sum "$BASE" | cut -c1-64)"

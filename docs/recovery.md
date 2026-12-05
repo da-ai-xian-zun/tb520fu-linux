@@ -1,3 +1,5 @@
+[English](recovery.en.md)
+
 # 出问题怎么办
 
 按从轻到重排列。

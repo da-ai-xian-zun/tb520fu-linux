@@ -1,8 +1,10 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # User Wayland session wrapper for greetd on TB520FU.
 # 1. Reaps any orphaned niri.service left behind by a prior greetd restart/crash
 #    so /usr/local/bin/niri-session never aborts with "A niri session is already running."
 # 2. Tears down niri.service cleanly if greetd terminates the session scope (SIGTERM/SIGHUP).
+set -u
 
 export PATH="/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 export XDG_SESSION_TYPE=wayland
@@ -13,7 +15,7 @@ UID_NUM="$(id -u)"
 
 if command -v systemctl >/dev/null 2>&1; then
     if systemctl --user -q is-active niri.service || pgrep -u "$UID_NUM" -x niri >/dev/null 2>&1; then
-        systemctl --user stop tb520fu-idle.service tb520fu-shell.service niri.service 2>/dev/null || true
+        systemctl --user stop tb520fu-asr.service tb520fu-asr.socket tb520fu-idle.service tb520fu-shell.service niri.service 2>/dev/null || true
         systemctl --user start --job-mode=replace-irreversibly niri-shutdown.target 2>/dev/null || true
         i=0
         while [ "$i" -lt 30 ]; do
@@ -37,7 +39,7 @@ cleanup_session() {
         kill -TERM "$SESSION_PID" 2>/dev/null || true
     fi
     if command -v systemctl >/dev/null 2>&1; then
-        systemctl --user stop tb520fu-idle.service tb520fu-shell.service niri.service 2>/dev/null || true
+        systemctl --user stop tb520fu-asr.service tb520fu-asr.socket tb520fu-idle.service tb520fu-shell.service niri.service 2>/dev/null || true
         systemctl --user start --job-mode=replace-irreversibly niri-shutdown.target 2>/dev/null || true
         systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP NIRI_SOCKET 2>/dev/null || true
     fi
@@ -45,7 +47,12 @@ cleanup_session() {
 }
 trap cleanup_session INT TERM HUP
 
-/usr/local/bin/niri-session "$@" &
+NIRI_SESSION="/usr/local/bin/niri-session"
+if [ ! -x "$NIRI_SESSION" ]; then
+    NIRI_SESSION="niri-session"
+fi
+
+"$NIRI_SESSION" "$@" &
 SESSION_PID=$!
 wait "$SESSION_PID"
 RC=$?

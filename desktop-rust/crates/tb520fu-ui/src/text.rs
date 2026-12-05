@@ -63,7 +63,7 @@ pub struct TextEngine {
     emoji_font_system: Option<FontSystem>,
     ui_sans: &'static str,
     has_mid_weights: bool,
-    /// Global font size multiplier (Wave 2 `appearance.font_scale`), applied to
+    /// Global font size multiplier (`appearance.font_scale`), applied to
     /// every measure/draw entry point. 1.0 = unchanged.
     pub font_scale: f32,
     pub swash_cache: SwashCache,
@@ -300,7 +300,6 @@ impl TextEngine {
         weight: FontWeight,
         scale: f32,
     ) -> (String, f32) {
-        let px_size = px_size * self.font_scale.max(0.5);
         let single_line: String = text
             .chars()
             .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
@@ -560,5 +559,75 @@ impl TextEngine {
                 ..Default::default()
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ellipsize_long_cjk_mixed_ascii_and_4byte_emoji_never_splits_utf8() {
+        let mut eng = TextEngine::new();
+        let rich = "🔥🚀👨‍👩‍👧‍👦 Lenovo 拯救者 Y700 平板桌面系统设置\r\n第二行内容 — 120Hz 触控测试！";
+        for max_w in [0.0, 1.5, 4.0, 12.0, 28.0, 64.0, 140.0, 300.0, 4000.0] {
+            let (out, w) = eng.ellipsize(rich, max_w, 15.0, FontWeight::Medium, 1.75);
+            assert!(!out.contains('\n') && !out.contains('\r'));
+            if max_w <= 2.0 {
+                assert!(out.is_empty() && w == 0.0);
+            } else {
+                assert!(!out.is_empty());
+                let (ell_w, _) = eng.measure("…", 15.0, FontWeight::Medium, 1.75);
+                if max_w > ell_w {
+                    assert!(w <= max_w + 0.01, "ellipsized width {w} exceeded {max_w} for {out:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ellipsize_font_scale_double_application_check() {
+        let mut eng = TextEngine::new();
+        // `ellipsize` must not double-apply `font_scale` (already scaled inside `measure`).
+        eng.font_scale = 1.5;
+        let sample = "系统设置面板";
+        let (true_w, _) = eng.measure(sample, 14.0, FontWeight::Normal, 1.0);
+        let budget = true_w + 6.0;
+        let (fitted, fitted_w) = eng.ellipsize(sample, budget, 14.0, FontWeight::Normal, 1.0);
+        assert_eq!(fitted, sample);
+        assert!((fitted_w - true_w).abs() < 0.5);
+    }
+
+    #[test]
+    fn measure_and_draw_degenerate_inputs_and_alignments() {
+        let mut eng = TextEngine::new();
+        assert_eq!(eng.measure("", 16.0, FontWeight::Normal, 1.0), (0.0, 16.0));
+        assert_eq!(eng.measure("测试", 0.0, FontWeight::Bold, 1.0), (0.0, 0.0));
+        assert_eq!(eng.measure("测试", -8.0, FontWeight::Bold, -1.0), (0.0, 0.0));
+
+        let mut c = Canvas::new(240, 80, 1.5);
+        eng.draw_in_rect(&mut c, "", RectF::new(0.0, 0.0, 100.0, 24.0), 14.0, FontWeight::Normal, Rgba::WHITE, Align::Left);
+        eng.draw_in_rect(&mut c, "Hi", RectF::new(0.0, 0.0, 100.0, 24.0), 14.0, FontWeight::Normal, Rgba::TRANSPARENT, Align::Left);
+        eng.draw_ellipsized(&mut c, "Hi", RectF::new(0.0, 0.0, 1.5, 24.0), 14.0, FontWeight::Normal, Rgba::WHITE, Align::Center);
+        eng.draw_wrapped(&mut c, "多行文本自动折行测试", RectF::new(0.0, 0.0, 80.0, 40.0), 14.0, FontWeight::Normal, Rgba::WHITE, 0);
+        assert!(c.instances.is_empty());
+
+        for align in [Align::Left, Align::Center, Align::Right] {
+            eng.draw_in_rect(&mut c, "对齐 ABC 🚀", RectF::new(8.0, 8.0, 140.0, 28.0), 14.0, FontWeight::SemiBold, Rgba::WHITE, align);
+        }
+        eng.draw_wrapped(&mut c, "第一行长文本自动折行到第二行继续渲染", RectF::new(8.0, 8.0, 60.0, 60.0), 13.0, FontWeight::Medium, Rgba::WHITE, 2);
+        assert!(!c.instances.is_empty());
+    }
+
+    #[test]
+    fn shape_cache_eviction_above_1536_entries_preserves_metrics() {
+        let mut eng = TextEngine::new();
+        let before = eng.measure("缓存基准-0", 14.0, FontWeight::Normal, 1.25);
+        for i in 0..1545 {
+            let _ = eng.measure(&format!("条目-{i}"), 14.0, FontWeight::Normal, 1.25);
+        }
+        assert!(eng.shape_cache.len() < 32, "shape_cache must evict cleanly past 1536 entries");
+        let after = eng.measure("缓存基准-0", 14.0, FontWeight::Normal, 1.25);
+        assert_eq!(before, after);
     }
 }

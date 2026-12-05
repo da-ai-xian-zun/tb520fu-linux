@@ -548,4 +548,222 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn metrics_and_keys_in_bounds_across_modes_orientations_and_hadj() {
+        let screens = [(1472, 920), (920, 1472), (2944, 1840), (320, 240)];
+        let modes = [KbMode::Dock, KbMode::Split, KbMode::Float];
+        let layouts = [KbLayout::Main, KbLayout::Num];
+        let langs = [Lang::Zh, Lang::En, Lang::Ja];
+        for &(sw, sh) in &screens {
+            for &hadj in &[0.5_f32, 1.0, 1.5] {
+                for &mode in &modes {
+                    let m = KbMetrics::compute(mode, hadj, sw, sh);
+                    assert!(m.u >= 0.80 && m.u <= 1.25);
+                    assert!(m.kb_w > 0.0 && m.kb_h > 0.0 && m.key_h > 0.0 && m.band_h > 0.0);
+                    assert!(m.surf_w >= m.kb_w as u32 && m.surf_h >= m.kb_h as u32);
+                    assert_eq!(m.portrait, sw.max(480) < sh.max(360));
+
+                    let m_clamped_low = KbMetrics::compute(mode, 0.80, sw, sh);
+                    let m_clamped_high = KbMetrics::compute(mode, 1.25, sw, sh);
+                    if hadj < 0.80 {
+                        assert_eq!(m.key_h, m_clamped_low.key_h);
+                    } else if hadj > 1.25 {
+                        assert_eq!(m.key_h, m_clamped_high.key_h);
+                    }
+
+                    for &lay in &layouts {
+                        for &lang in &langs {
+                            let keys = build_keys(mode, lay, lang, &m);
+                            assert!(!keys.is_empty());
+                            for (i, k) in keys.iter().enumerate() {
+                                assert!(k.rect.w > 0.0 && k.rect.h > 0.0, "non-positive key {}", k.id);
+                                assert!(
+                                    k.rect.x >= -0.5 && k.rect.x + k.rect.w <= m.kb_w + 0.5,
+                                    "key {} x out of [0, {}]: {:?}",
+                                    k.id,
+                                    m.kb_w,
+                                    k.rect
+                                );
+                                assert!(
+                                    k.rect.y >= m.band_h - 0.5
+                                        && k.rect.y + k.rect.h <= m.band_h + m.key_h + 1.0,
+                                    "key {} y out of band..band+key_h: {:?}",
+                                    k.id,
+                                    k.rect
+                                );
+                                for (j, other) in keys.iter().enumerate() {
+                                    if i != j {
+                                        let (cx, cy) = k.rect.center();
+                                        assert!(
+                                            !other.rect.contains(cx, cy),
+                                            "key {} center overlaps {} in {:?}/{:?}/{:?} {}x{}",
+                                            k.id,
+                                            other.id,
+                                            mode,
+                                            lay,
+                                            lang,
+                                            sw,
+                                            sh
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn functional_keys_present_and_uniquely_hittable_in_landscape_and_portrait() {
+        for &(sw, sh) in &[(1472, 920), (920, 1472)] {
+            for &mode in &[KbMode::Dock, KbMode::Split, KbMode::Float] {
+                for &lang in &[Lang::Zh, Lang::En, Lang::Ja] {
+                    let m = KbMetrics::compute(mode, 1.0, sw, sh);
+                    let keys = build_keys(mode, KbLayout::Main, lang, &m);
+                    for req in ["space", "del", "enter", "lang", "sym", "123"] {
+                        let found = keys.iter().find(|k| k.id == req);
+                        assert!(found.is_some(), "missing {req} in {mode:?} {lang:?} {sw}x{sh}");
+                        let r = found.unwrap().rect;
+                        let (cx, cy) = r.center();
+                        let hit = keys.iter().find(|k| k.rect.contains(cx, cy)).unwrap();
+                        assert_eq!(hit.id, req);
+                    }
+                    let expected_r2_lead = match lang {
+                        Lang::Zh => ("sep", KeyKind::Sep),
+                        Lang::En => ("shift", KeyKind::Shift),
+                        Lang::Ja => ("chouon", KeyKind::Punct),
+                    };
+                    assert!(keys
+                        .iter()
+                        .any(|k| k.id == expected_r2_lead.0 && k.kind == expected_r2_lead.1));
+                    if mode == KbMode::Dock && lang == Lang::En {
+                        assert!(keys.iter().any(|k| k.id == "at" && k.ch == "@"));
+                    }
+                    if mode == KbMode::Split {
+                        assert!(keys.iter().any(|k| k.id == "space2" && k.kind == KeyKind::Space));
+                        assert!(keys.iter().any(|k| k.id == "g2" && k.k == "g"));
+                        assert!(keys.iter().any(|k| k.id == "v2" && k.k == "v"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_portrait_wings_respect_center_click_through_gap() {
+        let m = KbMetrics::compute(KbMode::Split, 1.0, 920, 1472);
+        assert!(m.portrait);
+        let keys = build_keys(KbMode::Split, KbLayout::Main, Lang::Zh, &m);
+        let regions = m.input_regions(KbMode::Split, true, 0.0);
+        assert_eq!(regions.len(), 3);
+        let center_x = m.kb_w * 0.5;
+        let mid_y = m.band_h + m.key_h * 0.5;
+        assert!(!regions.iter().any(|r| r.contains(center_x, mid_y)));
+        for k in &keys {
+            let (cx, cy) = k.rect.center();
+            assert!(
+                regions.iter().any(|r| r.contains(cx, cy)),
+                "portrait split key {} at ({cx}, {cy}) outside active wings {:?}",
+                k.id,
+                regions
+            );
+        }
+    }
+
+    #[test]
+    fn num_layout_spans_and_digit_mapping() {
+        let m = KbMetrics::compute(KbMode::Dock, 1.0, 1472, 920);
+        let keys = build_keys(KbMode::Dock, KbLayout::Num, Lang::Zh, &m);
+        let list_k = keys.iter().find(|k| k.id == "list").expect("list key");
+        let d1_k = keys.iter().find(|k| k.id == "d1").expect("d1 key");
+        assert_eq!(list_k.kind, KeyKind::List);
+        assert!(list_k.rect.h > d1_k.rect.h * 2.5, "list sidebar spans 3 rows");
+        for d in 0..=9 {
+            let id = format!("d{d}");
+            let expected = d.to_string();
+            let kd = keys.iter().find(|k| k.id == id).expect(&id);
+            assert_eq!(kd.kind, KeyKind::Digit);
+            assert_eq!(kd.ch, expected);
+        }
+        assert!(keys.iter().any(|k| k.id == "back" && k.kind == KeyKind::Back));
+        assert!(keys.iter().any(|k| k.id == "dot" && k.ch == "."));
+        assert!(keys.iter().any(|k| k.id == "at" && k.ch == "@"));
+    }
+
+    #[test]
+    fn input_regions_cover_slide_animation_and_panel_override() {
+        let m_split = KbMetrics::compute(KbMode::Split, 1.0, 1472, 920);
+        assert!(m_split.input_regions(KbMode::Split, true, m_split.kb_h + 5.0).is_empty());
+        assert_eq!(m_split.input_regions(KbMode::Split, false, 0.0).len(), 1);
+        let half_slid = m_split.input_regions(KbMode::Split, true, m_split.band_h + 10.0);
+        assert_eq!(half_slid.len(), 3);
+
+        let m_float = KbMetrics::compute(KbMode::Float, 1.0, 1472, 920);
+        assert!(m_float.fpad > 0.0);
+        let r_float = m_float.input_regions(KbMode::Float, false, 0.0);
+        assert_eq!(r_float.len(), 1);
+        assert_eq!(r_float[0].x, m_float.fpad);
+        assert_eq!(r_float[0].y, m_float.fpad);
+        assert_eq!(r_float[0].w, m_float.kb_w);
+        assert_eq!(r_float[0].h, m_float.kb_h);
+    }
+
+    #[test]
+    fn hint_for_and_alternates_for_zh_vs_en() {
+        assert_eq!(hint_for("q", true), Some("1"));
+        assert_eq!(hint_for("h", true), Some("“"));
+        assert_eq!(hint_for("h", false), Some("'"));
+        assert_eq!(hint_for("b", true), Some("："));
+        assert_eq!(hint_for("b", false), Some(":"));
+        assert_eq!(hint_for("m", true), Some("/"));
+        assert_eq!(hint_for("m", false), Some("\\"));
+        assert_eq!(hint_for("unknown", false), None);
+
+        let alts_a_en = alternates_for("a", false);
+        assert_eq!(&alts_a_en[0..3], &["~", "A", "a"]);
+        assert!(alts_a_en.iter().any(|s| s == "ä"));
+
+        let alts_a_zh = alternates_for("a", true);
+        assert_eq!(alts_a_zh, vec!["~", "A", "a"]);
+
+        let alts_p_en = alternates_for("p", false);
+        assert_eq!(alts_p_en, vec!["P", "p", "0"]);
+    }
+
+    #[test]
+    fn lang_cycle_and_punctuation_localization() {
+        assert!(Lang::Zh.is_cjk() && Lang::Ja.is_cjk() && !Lang::En.is_cjk());
+        assert_eq!(Lang::Zh.next(), Lang::En);
+        assert_eq!(Lang::En.next(), Lang::Zh);
+        assert_eq!(Lang::Ja.next(), Lang::Zh);
+        assert_eq!(KbMode::Dock.as_str(), "dock");
+        assert_eq!(KbMode::Split.as_str(), "split");
+        assert_eq!(KbMode::Float.as_str(), "float");
+
+        let m = KbMetrics::compute(KbMode::Dock, 1.0, 1472, 920);
+        let k_zh = build_keys(KbMode::Dock, KbLayout::Main, Lang::Zh, &m);
+        let k_ja = build_keys(KbMode::Dock, KbLayout::Main, Lang::Ja, &m);
+        let k_en = build_keys(KbMode::Dock, KbLayout::Main, Lang::En, &m);
+        assert_eq!(k_zh.iter().find(|k| k.id == "comma").unwrap().ch, "，");
+        assert_eq!(k_zh.iter().find(|k| k.id == "period").unwrap().ch, "。");
+        assert_eq!(k_ja.iter().find(|k| k.id == "comma").unwrap().ch, "、");
+        assert_eq!(k_ja.iter().find(|k| k.id == "period").unwrap().ch, "。");
+        assert_eq!(k_en.iter().find(|k| k.id == "comma").unwrap().ch, ",");
+        assert_eq!(k_en.iter().find(|k| k.id == "period").unwrap().ch, ".");
+    }
+
+    #[test]
+    fn emoji_and_symbol_tables_non_empty() {
+        assert!(!NUM_LIST.is_empty());
+        for &(name, items) in SYM_CATS {
+            assert!(!name.is_empty() && !items.is_empty());
+            assert!(items.iter().all(|s| !s.is_empty()));
+        }
+        for &(name, raw) in EMOJI_CATS {
+            assert!(!name.is_empty() && !raw.is_empty());
+        }
+    }
 }

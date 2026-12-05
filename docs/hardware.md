@@ -1,3 +1,5 @@
+[English](hardware.en.md)
+
 # 硬件说明
 
 各硬件在 Linux 下的用法和限制。支持情况总表见 [首页](../README.md#支持情况)。
@@ -62,7 +64,8 @@ Android 和 Linux 使用同一个蓝牙地址，所以手写笔的配对可以�
 ## 休眠与电源
 
 - 支持挂起到内存（S3）。电源键、键盘保护套、定时器可以唤醒，唤醒后屏幕自动点亮。
-- 合上键盘保护套时休眠；默认空闲 5 分钟锁屏，不会自动休眠。
+- 电池供电下合上键盘保护套进入 S3 休眠；外接电源供电时合盖默认仅锁屏并熄灭背光（[`system/overlay/etc/systemd/logind.conf.d/10-tb520fu-lid.conf`](../system/overlay/etc/systemd/logind.conf.d/10-tb520fu-lid.conf)，避免容器后台唤醒闹钟与强制休眠反复抢占）。默认空闲 5 分钟锁屏，不会自动休眠。
+- 被动监控服务 `tb520fu-ufs-watch.service`（[`tools/ufs-watch.sh`](../tools/ufs-watch.sh)）将每次唤醒后的 UFS 链路计数与内核日志记入 `/dev/shm` 内存盘，可通过 `usb0` 链路的 TCP `19999` 端口零磁盘 I/O 导出；压测复现脚本见 [`tools/ufs-resume-stress.sh`](../tools/ufs-resume-stress.sh)。
 - CPU 最高 3.3 GHz（X4 大核），温控沿用原厂规则。
 - 充电协议由设备固件处理，USB PD 快充与 Android 下相同。系统设置的“电池与电源”里可以打开旁路供电：充到 90% 后停止充电，改由电源直接供电，降到 85% 再恢复充电。
 
@@ -75,7 +78,7 @@ Android 和 Linux 使用同一个蓝牙地址，所以手写笔的配对可以�
 ## USB‑C
 
 - 自动切换主机和设备模式：接 U 盘、键盘接收器、USB 声卡等外设时作为主机（USB 3），接电脑时作为设备。
-- 作为设备时只有 USB 2 速度，并提供一个串口控制台。
+- 作为设备时为 USB 2 速率，同时提供串口控制台（ACM）与点对点 USB 网卡（NCM，`usb0`），供并肩键鼠/剪贴板共享及故障日志导出使用。
 
 ## 传感器
 

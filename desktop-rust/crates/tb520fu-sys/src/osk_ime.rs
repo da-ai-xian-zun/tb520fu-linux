@@ -133,19 +133,24 @@ pub fn parse_fcitx_trigger_idx(raw: &str) -> usize {
     let mut section = "";
     for line in raw.lines() {
         let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             section = trimmed;
             continue;
         }
         if section == "[Hotkey/TriggerKeys]" {
-            if let Some((_, v)) = trimmed.split_once('=') {
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() != "0" {
+                    continue;
+                }
                 let vl = v.trim().to_ascii_lowercase();
-                if vl.contains("super+space") {
-                    return 2;
-                }
-                if vl == "shift_l" || vl == "shift" {
-                    return 1;
-                }
+                return match vl.as_str() {
+                    "super+space" => 2,
+                    "shift_l" | "shift" => 1,
+                    _ => 0,
+                };
             }
         }
     }
@@ -249,5 +254,37 @@ mod tests {
         let next_ini = update_fcitx_trigger_ini(fcitx_ini, 2);
         assert_eq!(parse_fcitx_trigger_idx(&next_ini), 2);
         assert!(next_ini.contains("EnumerateWithTriggerKeys=True"));
+    }
+
+    #[test]
+    fn parse_fcitx_trigger_idx_covers_valid_empty_unknown_and_suspects() {
+        // 构造样例：三种标准触发键、大小写及空白容错
+        assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n0=Control+space\n"), 0);
+        assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n0=Shift_L\n"), 1);
+        assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n0 = shift \n"), 1);
+        assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n0=Super+space\n"), 2);
+        assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n0=SUPER+SPACE\n"), 2);
+
+        // 构造样例：空输出、无对应 section、离开目标 section 后的同名键、未知热键值
+        assert_eq!(parse_fcitx_trigger_idx(""), 0);
+        assert_eq!(parse_fcitx_trigger_idx("   \n\t\n"), 0);
+        assert_eq!(parse_fcitx_trigger_idx("[Hotkey]\n0=Super+space\n"), 0);
+        assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n[Other]\n0=Super+space\n"), 0);
+        assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n0=Zenkaku_Hankaku\n"), 0);
+        assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\nno_equals_line\n"), 0);
+
+        // 构造样例：跳过 '#' 注释行、仅检查主槽位 0= 并精确匹配单修饰键组合
+        assert_eq!(
+            parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n# 0=Super+space\n0=Control+space\n"),
+            0
+        );
+        assert_eq!(
+            parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n0=Control+space\n1=Shift_L\n"),
+            0
+        );
+        assert_eq!(
+            parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n0=Control+Super+space\n"),
+            0
+        );
     }
 }

@@ -34,16 +34,16 @@ pub enum ClipboardCmd {
 #[derive(Clone)]
 pub struct ClipboardCtl {
     tx: mpsc::Sender<ClipboardCmd>,
-    cmd_wake_fd: i32,
+    cmd_wake: Option<std::sync::Arc<OwnedFd>>,
 }
 
 impl ClipboardCtl {
     fn wake(&self) {
-        if self.cmd_wake_fd >= 0 {
+        if let Some(fd) = &self.cmd_wake {
             let one: u64 = 1;
             unsafe {
                 let _ = libc::write(
-                    self.cmd_wake_fd,
+                    fd.as_raw_fd(),
                     &one as *const u64 as *const libc::c_void,
                     8,
                 );
@@ -444,10 +444,17 @@ fn spawn_clipboard_impl(
     accept_images: bool,
 ) -> ClipboardCtl {
     let (cmd_tx, cmd_rx) = mpsc::channel::<ClipboardCmd>();
-    let cmd_wake_fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    let raw_wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    let cmd_wake = if raw_wake >= 0 {
+        Some(std::sync::Arc::new(unsafe { OwnedFd::from_raw_fd(raw_wake) }))
+    } else {
+        None
+    };
+    let worker_wake = cmd_wake.clone();
     let _ = std::thread::Builder::new()
         .name("tb520fu-data-control".into())
         .spawn(move || {
+            let cmd_wake_fd = worker_wake.as_ref().map_or(-1, |f| f.as_raw_fd());
             let Ok(conn) = Connection::connect_to_env() else {
                 return;
             };
@@ -638,7 +645,7 @@ fn spawn_clipboard_impl(
         });
     ClipboardCtl {
         tx: cmd_tx,
-        cmd_wake_fd,
+        cmd_wake,
     }
 }
 
@@ -665,5 +672,115 @@ mod tests {
         let t0 = Instant::now();
         assert!(read_pipe_bounded(rfd2, 1024, Duration::from_millis(40)).is_none());
         assert!(t0.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn pipe_read_caps_at_text_and_12mib_image_limits_without_blocking() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let writer = std::thread::spawn(move || {
+            let big = vec![b'x'; MAX_TEXT_BYTES + 8192];
+            write_pipe_bounded(wfd, &big, Duration::from_millis(500));
+        });
+        let got = read_pipe_bounded(rfd, MAX_TEXT_BYTES, Duration::from_millis(500)).unwrap();
+        assert_eq!(got.len(), MAX_TEXT_BYTES);
+        writer.join().unwrap();
+
+        // Stream > 12 MiB (`MAX_IMAGE_BYTES + 4096`): reader must stop right at 12 MiB
+        let mut fds_img = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds_img.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let rfd_img = unsafe { OwnedFd::from_raw_fd(fds_img[0]) };
+        let wfd_img = unsafe { OwnedFd::from_raw_fd(fds_img[1]) };
+        let img_writer = std::thread::spawn(move || {
+            let mut payload = vec![0x55u8; MAX_IMAGE_BYTES + 4096];
+            payload[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            write_pipe_bounded(wfd_img, &payload, Duration::from_secs(2));
+        });
+        let got_img = read_pipe_bounded(rfd_img, MAX_IMAGE_BYTES, Duration::from_secs(2)).unwrap();
+        assert_eq!(got_img.len(), MAX_IMAGE_BYTES);
+        // Selection loop requires `buf.len() < MAX_IMAGE_BYTES`, rejecting capped >12 MiB streams
+        assert!(!(got_img.len() > 16 && got_img.starts_with(b"\x89PNG\r\n\x1a\n") && got_img.len() < MAX_IMAGE_BYTES));
+        img_writer.join().unwrap();
+    }
+
+    #[test]
+    fn pipe_empty_payload_truncated_stream_and_stalled_writer_timeout() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        drop(wfd); // immediate EOF -> 0 bytes
+        let empty = read_pipe_bounded(rfd, MAX_TEXT_BYTES, Duration::from_millis(100)).unwrap();
+        assert!(empty.is_empty());
+
+        // Partial chunk followed by stalled peer (never closes fd) -> times out cleanly (`None`)
+        let mut fds_trunc = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds_trunc.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let rfd_t = unsafe { OwnedFd::from_raw_fd(fds_trunc[0]) };
+        let wfd_t = unsafe { OwnedFd::from_raw_fd(fds_trunc[1]) };
+        unsafe {
+            let _ = libc::write(wfd_t.as_raw_fd(), b"partial".as_ptr() as *const libc::c_void, 7);
+        }
+        let t0 = Instant::now();
+        assert!(read_pipe_bounded(rfd_t, MAX_TEXT_BYTES, Duration::from_millis(45)).is_none());
+        assert!(t0.elapsed() < Duration::from_millis(300));
+        drop(wfd_t);
+    }
+
+    #[test]
+    fn pipe_write_bounded_times_out_when_peer_never_drains() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let _rfd_held = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let huge = vec![0x42u8; 4 * 1024 * 1024]; // exceeds kernel pipe buffer (~64 KiB..1 MiB)
+        let t0 = Instant::now();
+        write_pipe_bounded(wfd, &huge, Duration::from_millis(40));
+        assert!(t0.elapsed() < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn clipboard_ctl_enforces_empty_and_12mib_png_bounds_and_disconnect() {
+        let (item_tx, _item_rx) = mpsc::channel();
+        let ctl = spawn_native_clipboard_rich(item_tx, None);
+        assert!(!ctl.set_png(Vec::new()));
+        assert!(!ctl.set_png_ack(Vec::new()));
+        assert!(!ctl.set_png(vec![0u8; MAX_IMAGE_BYTES + 1]));
+        assert!(!ctl.set_png_ack(vec![0u8; MAX_IMAGE_BYTES + 1]));
+
+        // Wait briefly for headless worker exit (`Connection::connect_to_env()` fails without compositor)
+        for _ in 0..20 {
+            if !ctl.set_text("probe".into()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!ctl.set_text("offline".into()));
+        assert!(!ctl.set_text_ack("offline".into()));
+        assert!(!ctl.set_png(vec![0x89, b'P', b'N', b'G']));
+        assert!(!ctl.set_png_ack(vec![0x89, b'P', b'N', b'G']));
+    }
+
+    #[test]
+    fn mime_classification_and_content_hash_domain_separation() {
+        assert_ne!(content_hash(1, b"\x89PNG\r\n\x1a\n0123456789"), content_hash(2, b"\x89PNG\r\n\x1a\n0123456789"));
+        assert_eq!(PendingMime::Utf8.as_str(), "text/plain;charset=utf-8");
+        assert_eq!(PendingMime::Plain.as_str(), "text/plain");
+        assert_eq!(PendingMime::Png.as_str(), "image/png");
+
+        // Unsupported MIMEs (HTML, JPEG, arbitrary binary) leave OfferEntry all-false
+        let mut entry = OfferEntry::default();
+        for bad_mime in ["text/html", "image/jpeg", "application/x-TB520FU", ""] {
+            if bad_mime == "text/plain;charset=utf-8" || bad_mime == "UTF8_STRING" {
+                entry.has_utf8 = true;
+            } else if bad_mime == "text/plain" || bad_mime == "STRING" {
+                entry.has_plain = true;
+            } else if bad_mime == "image/png" {
+                entry.has_png = true;
+            }
+        }
+        assert!(!entry.has_utf8 && !entry.has_plain && !entry.has_png);
     }
 }

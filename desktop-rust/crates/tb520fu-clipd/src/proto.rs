@@ -50,37 +50,102 @@ pub struct LayoutInfo {
     pub outputs: Vec<OutputGeom>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// Protocol v2 request messages sent AFTER a completed mutual HMAC-SHA256 handshake.
+/// Shared secret `auth` is never transmitted in request JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Req {
     /// Push text or image bytes (followed immediately by `len` raw bytes on the TCP stream).
     PushBlob {
-        auth: String,
         mime: String,
         digest: String,
         len: u64,
     },
     /// Push a lazy file manifest (file bytes are only pulled on `FetchFile` when pasted).
     PushFiles {
-        auth: String,
         digest: String,
         manifest: FileManifest,
     },
     /// Pull one file's raw bytes from an exported manifest batch.
     FetchFile {
-        auth: String,
         token: String,
         rel_path: String,
     },
     /// Query local `lan-mouse` layout (position, output filter, connected Wayland outputs).
-    GetLayout { auth: String },
+    GetLayout,
     /// Apply local `lan-mouse` edge position and optional output filter (`""` = all outer edges).
+    SetLayout {
+        position: String,
+        #[serde(default)]
+        output_filter: Option<String>,
+    },
+}
+
+/// Legacy v1 wire request carrying plaintext `auth` per request.
+/// Accepted ONLY by the server when `--accept-v1` is explicitly enabled during a rolling upgrade.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum ReqV1 {
+    PushBlob {
+        auth: String,
+        mime: String,
+        digest: String,
+        len: u64,
+    },
+    PushFiles {
+        auth: String,
+        digest: String,
+        manifest: FileManifest,
+    },
+    FetchFile {
+        auth: String,
+        token: String,
+        rel_path: String,
+    },
+    GetLayout {
+        auth: String,
+    },
     SetLayout {
         auth: String,
         position: String,
         #[serde(default)]
         output_filter: Option<String>,
     },
+}
+
+impl ReqV1 {
+    pub fn into_parts(self) -> (String, Req) {
+        match self {
+            Self::PushBlob {
+                auth,
+                mime,
+                digest,
+                len,
+            } => (auth, Req::PushBlob { mime, digest, len }),
+            Self::PushFiles {
+                auth,
+                digest,
+                manifest,
+            } => (auth, Req::PushFiles { digest, manifest }),
+            Self::FetchFile {
+                auth,
+                token,
+                rel_path,
+            } => (auth, Req::FetchFile { token, rel_path }),
+            Self::GetLayout { auth } => (auth, Req::GetLayout),
+            Self::SetLayout {
+                auth,
+                position,
+                output_filter,
+            } => (
+                auth,
+                Req::SetLayout {
+                    position,
+                    output_filter,
+                },
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -350,7 +415,10 @@ pub fn build_file_manifest(
         export_map: &mut HashMap<String, PathBuf>,
         total_bytes: &mut u64,
     ) -> Result<(), ()> {
-        let meta = fs::metadata(src).map_err(|_| ())?;
+        let meta = fs::symlink_metadata(src).map_err(|_| ())?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
         if entries.len() >= MAX_MANIFEST_FILES {
             return Err(());
         }
@@ -373,7 +441,7 @@ pub fn build_file_manifest(
             Ok(())
         } else if meta.is_file() {
             let sz = meta.len();
-            if *total_bytes + sz > MAX_MANIFEST_TOTAL_BYTES {
+            if sz > MAX_MANIFEST_TOTAL_BYTES.saturating_sub(*total_bytes) {
                 return Err(());
             }
             *total_bytes += sz;
@@ -435,8 +503,33 @@ pub fn build_file_manifest(
     ))
 }
 
+
+#[cfg(test)]
+mod g32_fix01_proto_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    #[test]
+    fn build_manifest_skips_symlinks_preventing_outside_exfiltration() {
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("clipd-fix01-sym-{ns}"));
+        let secret = dir.join("secret.key");
+        let shared = dir.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        fs::write(&secret, b"private-token").unwrap();
+        fs::write(shared.join("public.txt"), b"hello").unwrap();
+        symlink(&secret, shared.join("leak.key")).unwrap();
+        symlink(&shared, shared.join("cycle")).unwrap();
+        let (m, map) = build_file_manifest(&[shared], "t-sym".into()).unwrap();
+        assert!(!map.contains_key("shared/leak.key"));
+        assert_eq!(map.len(), 1);
+        assert_eq!(m.total_bytes, 5);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
@@ -467,5 +560,61 @@ mod tests {
             sanitize_rel_path("docs/说明.md"),
             Some(PathBuf::from("docs/说明.md"))
         );
+    }
+
+    #[test]
+    fn v2_req_omits_auth_while_preserving_batch_token() {
+        let req = Req::FetchFile {
+            token: "190ab-1".into(),
+            rel_path: "doc.txt".into(),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(!json.contains("\"auth\""));
+        assert!(json.contains("\"token\":\"190ab-1\""));
+        let decoded: Req = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, req);
+
+        // Legacy v1 decoder must reject auth-less v2 JSON so `--accept-v1` cannot bypass auth.
+        assert!(serde_json::from_str::<ReqV1>(&json).is_err());
+    }
+}
+
+#[cfg(test)]
+mod g32_proto_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    #[test]
+    fn sha256_multi_block_and_chunked_equivalence() {
+        let msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let expected = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+        assert_eq!(sha256_hex(&[msg]), expected);
+        assert_eq!(sha256_hex(&[&msg[..13], &msg[13..41], &msg[41..]]), expected);
+    }
+    #[test]
+    fn uri_list_handles_localhost_gnome_copy_comments_and_bad_utf8() {
+        let payload = b"copy\n# comment line\nfile://localhost/tmp/a%20b.txt\nfile:///tmp/c.png\nhttps://example.org/skip\n";
+        let paths = parse_uri_list(payload);
+        assert_eq!(paths, vec![PathBuf::from("/tmp/a b.txt"), PathBuf::from("/tmp/c.png")]);
+        assert!(parse_uri_list(&[0xff, 0xfe, 0xfd]).is_empty());
+        assert!(sanitize_rel_path("").is_none());
+        assert!(sanitize_rel_path("a\0b").is_none());
+        assert!(sanitize_rel_path("./file.txt").is_none());
+    }
+    #[test]
+    fn build_manifest_disambiguates_duplicate_basenames() {
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("clipd-proto-dup-{ns}"));
+        fs::create_dir_all(dir.join("d1")).unwrap();
+        fs::create_dir_all(dir.join("d2")).unwrap();
+        let f1 = dir.join("d1/report.txt");
+        let f2 = dir.join("d2/report.txt");
+        fs::write(&f1, b"one").unwrap();
+        fs::write(&f2, b"two-bytes").unwrap();
+        let (m, map) = build_file_manifest(&[f1.clone(), f2.clone()], "tok-1".into()).unwrap();
+        assert_eq!(m.roots, vec!["report.txt", "report.txt_2"]);
+        assert_eq!(m.total_bytes, 12);
+        assert_eq!(map.get("report.txt"), Some(&f1));
+        assert_eq!(map.get("report.txt_2"), Some(&f2));
+        let _ = fs::remove_dir_all(dir);
     }
 }

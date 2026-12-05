@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+[package]
+name = "tb520fu-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "tb520fu-mcp"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tb520fu-sys = { path = "../tb520fu-sys" }
+tokio = { workspace = true, features = ["io-std"] }
+zbus.workspace = true

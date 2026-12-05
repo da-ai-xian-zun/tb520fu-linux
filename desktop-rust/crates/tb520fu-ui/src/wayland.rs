@@ -162,6 +162,8 @@ pub enum UiEvent {
     },
     PointerActivity {
         surface: SurfaceId,
+        x: f32,
+        y: f32,
     },
     PointerSecondaryClick {
         surface: SurfaceId,
@@ -208,8 +210,17 @@ struct ShmSlot {
 
 unsafe impl Send for ShmSlot {}
 
+const MAX_SHM_POOL_BYTES: usize = 256 * 1024 * 1024;
+
 impl ShmSlot {
     fn new(shm: &wl_shm::WlShm, qh: &QueueHandle<WlState>, id: SurfaceId, slot_idx: usize, cap: usize) -> std::io::Result<Self> {
+        let cap = cap.max(4096);
+        if cap > MAX_SHM_POOL_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "shm pool capacity exceeds 256 MiB bound",
+            ));
+        }
         let name = c"tb520fu-shm";
         let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         if raw < 0 {
@@ -254,9 +265,31 @@ impl ShmSlot {
         phys_w: u32,
         phys_h: u32,
     ) -> std::io::Result<&wl_buffer::WlBuffer> {
-        let needed = (phys_w as usize) * (phys_h as usize) * 4;
+        if phys_w == 0 || phys_h == 0 || phys_w > i32::MAX as u32 / 4 || phys_h > i32::MAX as u32 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid shm surface dimensions",
+            ));
+        }
+        let stride = phys_w
+            .checked_mul(4)
+            .filter(|&st| st <= i32::MAX as u32)
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "shm stride overflow")
+            })?;
+        let needed = (phys_w as usize)
+            .checked_mul(phys_h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .filter(|&n| n <= MAX_SHM_POOL_BYTES)
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "shm buffer exceeds max pool size")
+            })?;
         if needed > self.cap {
-            let new_cap = needed.next_power_of_two().max(needed);
+            let new_cap = needed
+                .checked_next_power_of_two()
+                .unwrap_or(needed)
+                .min(MAX_SHM_POOL_BYTES)
+                .max(needed);
             if unsafe { libc::ftruncate(self.fd.as_fd().as_raw_fd(), new_cap as libc::off_t) } < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -278,7 +311,7 @@ impl ShmSlot {
                 0,
                 phys_w as i32,
                 phys_h as i32,
-                (phys_w * 4) as i32,
+                stride as i32,
                 wl_shm::Format::Argb8888,
                 qh,
                 (surf_id, slot_idx),
@@ -685,7 +718,10 @@ impl WaylandApp {
 
         wl_surface.commit();
 
-        let init_cap = ((cfg.width.max(64) * cfg.height.max(64)) as usize * 4).max(65536);
+        let init_cap = (cfg.width.max(64) as usize)
+            .saturating_mul(cfg.height.max(64) as usize)
+            .saturating_mul(4)
+            .clamp(65536, 16 * 1024 * 1024);
         let s0 = ShmSlot::new(shm, &self.qh, id, 0, init_cap).map_err(|e| e.to_string())?;
         let s1 = ShmSlot::new(shm, &self.qh, id, 1, init_cap).map_err(|e| e.to_string())?;
 
@@ -991,7 +1027,12 @@ impl WaylandApp {
 
         let phys_w = canvas.phys_w;
         let phys_h = canvas.phys_h;
-        let byte_len = (phys_w as usize) * (phys_h as usize) * 4;
+        let Some(byte_len) = (phys_w as usize)
+            .checked_mul(phys_h as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
+        };
         if ms.slots[slot_idx]
             .ensure_buffer(&self.qh, id, slot_idx, phys_w, phys_h)
             .is_err()
@@ -1044,7 +1085,12 @@ impl WaylandApp {
         } else {
             return false;
         };
-        let byte_len = (phys_w as usize) * (phys_h as usize) * 4;
+        let Some(byte_len) = (phys_w as usize)
+            .checked_mul(phys_h as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
+        };
         if ms.slots[slot_idx]
             .ensure_buffer(&self.qh, id, slot_idx, phys_w, phys_h)
             .is_err()
@@ -1279,10 +1325,16 @@ impl WaylandApp {
         let mut ids = Vec::new();
         let outputs = self.state.outputs.clone();
         for out in &outputs {
-            let id = self
+            match self
                 .state
-                .attach_lock_surface_for_output(&out.output, out.global_name, &self.qh)?;
-            ids.push(id);
+                .attach_lock_surface_for_output(&out.output, out.global_name, &self.qh)
+            {
+                Ok(id) => ids.push(id),
+                Err(e) => {
+                    self.abort_session_lock(&ids);
+                    return Err(e);
+                }
+            }
         }
         let _ = self.conn.flush();
         Ok(ids)
@@ -1531,7 +1583,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
                         state.destroy_surface_inner(sid);
                         state.events.push(UiEvent::LockSurfaceRemoved { surface: sid });
                     }
-                    removed.output.release();
+                    if removed.output.version() >= 3 {
+                        removed.output.release();
+                    }
                 }
             }
             _ => {}
@@ -1544,6 +1598,14 @@ impl WlState {
         if let Some(vk_mtx) = VkRenderer::global() {
             vk_mtx.lock().unwrap_or_else(|e| e.into_inner()).destroy_wsi_surface(id);
         }
+        if let Some(inh) = self.idle_inhibitors.remove(&id) {
+            inh.destroy();
+        }
+        if self.pointer_focus == Some(id) {
+            self.pointer_focus = None;
+            self.pointer_down = false;
+        }
+        self.touch_focus.retain(|_, sid| *sid != id);
         if let Some(ms) = self.surfaces.remove(&id) {
             self.wl_id_to_surf.remove(&ms.wl_surface.id().protocol_id());
             if let Some(fx) = ms.bg_effect {
@@ -1656,20 +1718,44 @@ impl Dispatch<wl_seat::WlSeat, ()> for WlState {
             capabilities: WEnum::Value(caps),
         } = event
         {
-            if caps.contains(wl_seat::Capability::Touch) && state.touch.is_none() {
-                state.touch = Some(seat.get_touch(qh, ()));
-            }
-            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
-                let ptr = seat.get_pointer(qh, ());
-                if let Some(mgr) = &state.cursor_shape_mgr {
-                    if state.cursor_shape_dev.is_none() {
-                        state.cursor_shape_dev = Some(mgr.get_pointer(&ptr, qh, ()));
-                    }
+            if caps.contains(wl_seat::Capability::Touch) {
+                if state.touch.is_none() {
+                    state.touch = Some(seat.get_touch(qh, ()));
                 }
-                state.pointer = Some(ptr);
+            } else if let Some(t) = state.touch.take() {
+                if t.version() >= 3 {
+                    t.release();
+                }
+                state.touch_focus.clear();
             }
-            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
-                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            if caps.contains(wl_seat::Capability::Pointer) {
+                if state.pointer.is_none() {
+                    let ptr = seat.get_pointer(qh, ());
+                    if let Some(mgr) = &state.cursor_shape_mgr {
+                        if state.cursor_shape_dev.is_none() {
+                            state.cursor_shape_dev = Some(mgr.get_pointer(&ptr, qh, ()));
+                        }
+                    }
+                    state.pointer = Some(ptr);
+                }
+            } else if let Some(p) = state.pointer.take() {
+                if let Some(csd) = state.cursor_shape_dev.take() {
+                    csd.destroy();
+                }
+                if p.version() >= 3 {
+                    p.release();
+                }
+                state.pointer_focus = None;
+                state.pointer_down = false;
+            }
+            if caps.contains(wl_seat::Capability::Keyboard) {
+                if state.keyboard.is_none() {
+                    state.keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+            } else if let Some(k) = state.keyboard.take() {
+                if k.version() >= 3 {
+                    k.release();
+                }
             }
         }
     }
@@ -1949,9 +2035,23 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WlState {
                             .last_pointer_activity
                             .map(|t| now.duration_since(t).as_millis() >= 150)
                             .unwrap_or(true);
-                        if due {
+                        let px = surface_x as f32;
+                        let py = surface_y as f32;
+                        let at_edge = state.surfaces.get(&sid).is_some_and(|ms| {
+                            let w = ms.logical_w as f32;
+                            let h = ms.logical_h as f32;
+                            px <= 2.0
+                                || py <= 2.0
+                                || (w > 4.0 && px >= w - 2.5)
+                                || (h > 4.0 && py >= h - 2.5)
+                        });
+                        if due || at_edge {
                             state.last_pointer_activity = Some(now);
-                            state.events.push(UiEvent::PointerActivity { surface: sid });
+                            state.events.push(UiEvent::PointerActivity {
+                                surface: sid,
+                                x: px,
+                                y: py,
+                            });
                         }
                     }
                 }

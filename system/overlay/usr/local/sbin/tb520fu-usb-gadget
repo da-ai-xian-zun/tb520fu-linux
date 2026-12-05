@@ -5,22 +5,40 @@
 #   - ncm.usb0: USB Ethernet link for side-by-side mode (10.52.0.1/30)
 # Any failure configuring ncm.usb0 falls back cleanly to ACM-only so the
 # serial console is never broken.
+# Note: /bin/sh on Debian 13 is dash (no pipefail); keep POSIX `set -eu`.
 set -eu
-G=/sys/kernel/config/usb_gadget/tb520fu
+
+G="${TB520FU_GADGET_DIR:-/sys/kernel/config/usb_gadget/tb520fu}"
+UDC_DIR="${TB520FU_UDC_DIR:-/sys/class/udc}"
+TTY_DEV="${TB520FU_TTYGS0_DEV:-/dev/ttyGS0}"
+NET_USB0="${TB520FU_NET_USB0_DIR:-/sys/class/net/usb0}"
+IP_BIN="${TB520FU_IP_BIN:-ip}"
+UDC_WAIT="${TB520FU_UDC_WAIT:-60}"
+TTY_WAIT="${TB520FU_TTY_WAIT:-20}"
+
+first_udc() {
+    for entry in "$UDC_DIR"/*; do
+        if [ -e "$entry" ] || [ -L "$entry" ]; then
+            printf '%s\n' "${entry##*/}"
+            return 0
+        fi
+    done
+    return 1
+}
 
 i=0
-while [ -z "$(ls /sys/class/udc 2>/dev/null)" ]; do
+UDC=""
+while ! UDC="$(first_udc)" || [ -z "$UDC" ]; do
     i=$((i + 1))
-    [ "$i" -le 60 ] || { echo "no USB device controller after 60s" >&2; exit 1; }
+    [ "$i" -le "$UDC_WAIT" ] || { echo "no USB device controller after ${UDC_WAIT}s" >&2; exit 1; }
     sleep 1
 done
-UDC=$(ls /sys/class/udc | head -n 1)
 
 add_ncm() {
-    mkdir -p "$G/functions/ncm.usb0"
-    echo 02:52:0f:00:00:01 > "$G/functions/ncm.usb0/dev_addr"
-    echo 02:52:0f:00:00:02 > "$G/functions/ncm.usb0/host_addr"
-    [ -L "$G/configs/c.1/ncm.usb0" ] || ln -s "$G/functions/ncm.usb0" "$G/configs/c.1/"
+    mkdir -p "$G/functions/ncm.usb0" &&
+    echo 02:52:0f:00:00:01 > "$G/functions/ncm.usb0/dev_addr" &&
+    echo 02:52:0f:00:00:02 > "$G/functions/ncm.usb0/host_addr" &&
+    { [ -L "$G/configs/c.1/ncm.usb0" ] || ln -s "$G/functions/ncm.usb0" "$G/configs/c.1/"; }
 }
 
 drop_ncm() {
@@ -28,7 +46,7 @@ drop_ncm() {
     rmdir "$G/functions/ncm.usb0" 2>/dev/null || true
 }
 
-if [ ! -d "$G" ]; then
+if [ ! -d "$G" ] || [ ! -L "$G/configs/c.1/acm.usb0" ]; then
     mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/acm.usb0"
     echo 0x1d6b > "$G/idVendor"
     echo 0x0104 > "$G/idProduct"
@@ -36,29 +54,41 @@ if [ ! -d "$G" ]; then
     echo Lenovo > "$G/strings/0x409/manufacturer"
     echo "TB520FU Debian console" > "$G/strings/0x409/product"
     echo console > "$G/configs/c.1/strings/0x409/configuration"
-    ln -s "$G/functions/acm.usb0" "$G/configs/c.1/"
-    if ! ( add_ncm ); then
+    [ -L "$G/configs/c.1/acm.usb0" ] || ln -s "$G/functions/acm.usb0" "$G/configs/c.1/"
+    if ! add_ncm; then
         echo "tb520fu-usb-gadget: ncm.usb0 setup failed, continuing with ACM only" >&2
         drop_ncm
     fi
 fi
 
-if [ -z "$(cat "$G/UDC")" ]; then
-    if ! echo "$UDC" > "$G/UDC"; then
+CUR_UDC=""
+if [ -f "$G/UDC" ]; then
+    IFS= read -r CUR_UDC < "$G/UDC" || true
+fi
+if [ -z "$CUR_UDC" ]; then
+    if ! printf '%s\n' "$UDC" > "$G/UDC"; then
         echo "tb520fu-usb-gadget: UDC bind with NCM failed, falling back to ACM only" >&2
         drop_ncm
-        echo "$UDC" > "$G/UDC"
+        printf '%s\n' "$UDC" > "$G/UDC"
     fi
 fi
 
+tty_ready() {
+    if [ "${TB520FU_TEST_MODE:-0}" = "1" ]; then
+        [ -e "$TTY_DEV" ]
+    else
+        [ -c "$TTY_DEV" ]
+    fi
+}
+
 i=0
-while [ ! -c /dev/ttyGS0 ]; do
+while ! tty_ready; do
     i=$((i + 1))
-    [ "$i" -le 20 ] || { echo "/dev/ttyGS0 did not appear" >&2; exit 1; }
+    [ "$i" -le "$TTY_WAIT" ] || { echo "$TTY_DEV did not appear" >&2; exit 1; }
     sleep 1
 done
 
 # Bring usb0 IFF_UP early so f_ncm signals link carrier to the host on connect.
-if [ -d /sys/class/net/usb0 ]; then
-    ip link set usb0 up 2>/dev/null || true
+if [ -d "$NET_USB0" ]; then
+    "$IP_BIN" link set usb0 up 2>/dev/null || true
 fi

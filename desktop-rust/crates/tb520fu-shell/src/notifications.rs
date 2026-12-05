@@ -87,6 +87,29 @@ pub enum BannerAction {
 
 static NEXT_NOTIF_ID: AtomicU32 = AtomicU32::new(1);
 
+pub(crate) fn alloc_notif_id(counter: &AtomicU32) -> u32 {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let id = if cur == 0 { 1 } else { cur };
+        let next = if id == u32::MAX { 1 } else { id + 1 };
+        match counter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return id,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
 /// Signals the shell emits on `/org/freedesktop/Notifications` (spec 1.2).
 #[derive(Debug, Clone)]
 enum NotifSignal {
@@ -165,22 +188,23 @@ impl FreedesktopNotifIface {
         let id = if replaces_id != 0 {
             replaces_id
         } else {
-            NEXT_NOTIF_ID.fetch_add(1, Ordering::Relaxed)
+            alloc_notif_id(&NEXT_NOTIF_ID)
         };
         let (hm, _, _) = format_local_clock();
+        let app_trimmed = truncate_utf8_bytes(&app_name, 128);
         let item = NotifItem {
             id,
-            app_name: if app_name.is_empty() {
+            app_name: if app_trimmed.is_empty() {
                 "系统通知".into()
             } else {
-                app_name
+                app_trimmed
             },
-            summary,
-            body,
+            summary: truncate_utf8_bytes(&summary, 512),
+            body: truncate_utf8_bytes(&body, 4096),
             time_hm: hm,
             created_at: Instant::now(),
             // `actions` is a flat [key, label, key, label, ...] list
-            has_default_action: actions.chunks(2).any(|kv| kv[0] == "default"),
+            has_default_action: actions.chunks(2).take(64).any(|kv| kv[0] == "default"),
         };
         let _ = self.tx.send(ShellBusEvent::NotifAdded(item));
         self.wake();
@@ -189,6 +213,9 @@ impl FreedesktopNotifIface {
 
     #[zbus(name = "CloseNotification")]
     fn close_notification(&self, id: u32) {
+        if id == 0 {
+            return;
+        }
         let _ = self.tx.send(ShellBusEvent::NotifClosed(id));
         self.wake();
         emit(NotifSignal::Closed(id, 3));
@@ -579,6 +606,28 @@ impl BannerOsdView {
 }
 
 #[cfg(test)]
+mod g25_fix_04_tests {
+    use super::*;
+
+    #[test]
+    fn notif_id_never_wraps_to_zero_and_payloads_truncate_on_char_boundary() {
+        let ctr = AtomicU32::new(u32::MAX);
+        assert_eq!(alloc_notif_id(&ctr), u32::MAX);
+        assert_eq!(alloc_notif_id(&ctr), 1);
+
+        let (tx, rx) = mpsc::channel();
+        let iface = FreedesktopNotifIface { tx, wakeup_fd: None };
+        iface.close_notification(0);
+        assert!(rx.try_recv().is_err(), "CloseNotification(0) must be ignored");
+
+        let huge_body = "中".repeat(2000);
+        let _ = iface.notify("App".into(), 0, String::new(), "S".repeat(800), huge_body, vec![], HashMap::new(), -1);
+        let Ok(ShellBusEvent::NotifAdded(item)) = rx.try_recv() else { panic!("expected item"); };
+        assert!(item.summary.len() <= 512 && item.body.len() <= 4096);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tb520fu_ui::color::Skin;
@@ -631,4 +680,103 @@ mod tests {
         banner.on_touch_motion(1, 230.0, 18.0);
         assert_eq!(banner.on_touch_up(1, 230.0, 18.0), BannerAction::Dismiss);
     }
+
+    #[test]
+    fn decode_logind_signal_maps_lock_unlock_and_rejects_unknown() {
+        assert!(matches!(decode_logind_signal("Lock"), Some(ShellBusEvent::LockRequested)));
+        assert!(matches!(decode_logind_signal("Unlock"), Some(ShellBusEvent::UnlockRequested)));
+        assert!(decode_logind_signal("").is_none());
+        assert!(decode_logind_signal("PrepareForSleep").is_none());
+    }
+
+    #[test]
+    fn banner_default_action_tap_returns_activated_and_down_drag_restores_timeout() {
+        let mut banner = BannerOsdView::default();
+        banner.push_banner_with_timeout(
+            NotifItem {
+                id: 88,
+                app_name: "Telegram".into(),
+                summary: "新消息".into(),
+                body: "今晚八点评审".into(),
+                time_hm: "19:45".into(),
+                created_at: Instant::now(),
+                has_default_action: true,
+            },
+            100,
+        );
+        banner.reveal.snap(1.0);
+        let mut canvas = Canvas::new(920, 208, 2.0);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let pal = Palette::for_skin(Skin::GlassLight);
+        let _ = banner.render(&mut canvas, &icons, &mut text, &pal);
+
+        assert!(banner.on_touch_down(0, 230.0, 40.0));
+        assert!(banner.on_touch_motion(0, 230.0, 68.0));
+        assert_eq!(banner.on_touch_up(0, 230.0, 68.0), BannerAction::None);
+        assert!(banner.expires_at.is_some());
+
+        assert!(banner.on_touch_down(1, 230.0, 40.0));
+        assert_eq!(banner.on_touch_up(1, 231.0, 41.0), BannerAction::Activated(88));
+    }
+
+    #[test]
+    fn banner_ignores_touches_while_retracted_and_clears_after_fadeout() {
+        let mut banner = BannerOsdView::default();
+        assert!(!banner.on_touch_down(0, 230.0, 40.0));
+        banner.push_banner_with_timeout(
+            NotifItem {
+                id: 3,
+                app_name: "邮件".into(),
+                summary: "周报".into(),
+                body: String::new(),
+                time_hm: "09:00".into(),
+                created_at: Instant::now(),
+                has_default_action: false,
+            },
+            1500,
+        );
+        assert!(!banner.on_touch_down(0, 230.0, 40.0));
+        banner.reveal.snap(1.0);
+        banner.dismiss();
+        for _ in 0..120 {
+            banner.step(1.0 / 60.0);
+        }
+        assert!(!banner.is_visible() && banner.active_banner.is_none());
+    }
+
+    #[test]
+    fn freedesktop_notify_populates_default_app_name_and_key_value_action_pairs() {
+        let (tx, rx) = mpsc::channel();
+        let iface = FreedesktopNotifIface { tx, wakeup_fd: None };
+        let id1 = iface.notify(
+            String::new(),
+            0,
+            String::new(),
+            "标题".into(),
+            "正文".into(),
+            vec!["reply".into(), "default".into()],
+            HashMap::new(),
+            -1,
+        );
+        assert!(id1 > 0);
+        let Ok(ShellBusEvent::NotifAdded(item1)) = rx.try_recv() else { panic!("expected NotifAdded"); };
+        assert_eq!(item1.app_name, "系统通知");
+        assert!(!item1.has_default_action);
+
+        let id2 = iface.notify(
+            "日历".into(),
+            42,
+            String::new(),
+            "提醒".into(),
+            String::new(),
+            vec!["dismiss".into(), "忽略".into(), "default".into(), "打开".into()],
+            HashMap::new(),
+            5000,
+        );
+        assert_eq!(id2, 42);
+        let Ok(ShellBusEvent::NotifAdded(item2)) = rx.try_recv() else { panic!("expected NotifAdded"); };
+        assert!(item2.has_default_action);
+    }
+
 }

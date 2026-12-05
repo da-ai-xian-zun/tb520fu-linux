@@ -430,3 +430,108 @@ impl BitmapIcon {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::Skin;
+
+    #[test]
+    fn origin_pill_slider_clamps_out_of_bounds_drag_and_restores_clip() {
+        let mut canvas = Canvas::new(400, 120, 1.5);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let pal = Palette::for_skin(Skin::GlassDark);
+        let parent_clip = (RectF::new(4.0, 4.0, 250.0, 70.0), [10.0; 4]);
+        canvas.set_clip_round_rect(Some(parent_clip));
+        let expected_clip = canvas.save_clip();
+
+        // Unfilled / negative drag (`<= 0.005`) emits track + single foreground pass without active fill
+        draw_origin_pill_slider(
+            &mut canvas, &icons, &mut text, &pal,
+            RectF::new(10.0, 10.0, 220.0, 48.0), -3.5, "sun", "亮度", "0%", 1.0,
+        );
+        let n_zero = canvas.instances.len();
+        assert!(n_zero >= 2);
+        assert_eq!(canvas.save_clip(), expected_clip);
+
+        // Over-drag (`frac = 4.2 > 1.0`) clamps to 100% fill and restores outer clip
+        canvas.instances.clear();
+        draw_origin_pill_slider(
+            &mut canvas, &icons, &mut text, &pal,
+            RectF::new(10.0, 10.0, 220.0, 48.0), 4.2, "volume", "音量", "100%", 1.0,
+        );
+        assert!(canvas.instances.len() > n_zero);
+        assert_eq!(canvas.save_clip(), expected_clip);
+
+        // Zero-sized rect must not panic
+        draw_origin_pill_slider(
+            &mut canvas, &icons, &mut text, &pal,
+            RectF::new(0.0, 0.0, 0.0, 0.0), 0.5, "wifi", "无线", "50%", 1.0,
+        );
+    }
+
+    #[test]
+    fn bitmap_icon_png_decode_downscale_and_invalid_bytes() {
+        assert!(BitmapIcon::from_png_bytes_max(b"", 512).is_none());
+        assert!(BitmapIcon::from_png_bytes_max(b"\x89PNG\r\n\x1a\ncorrupt", 512).is_none());
+
+        let mut png_buf = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_buf, 8, 8);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let mut raw = vec![0u8; 8 * 8 * 4];
+            for i in (0..raw.len()).step_by(4) {
+                raw[i..i + 4].copy_from_slice(&[200, 100, 50, 128]);
+            }
+            w.write_image_data(&raw).unwrap();
+        }
+        let icon = BitmapIcon::from_png_bytes_max(&png_buf, 4).expect("decode + downscale 8x8 -> 4x4");
+        assert_eq!((icon.pixmap.width(), icon.pixmap.height()), (4, 4));
+        // Premultiplied R channel: 200 * 128 / 255 ~= 100
+        let d = icon.pixmap.data();
+        assert!((d[0] as i32 - 100).abs() <= 1 && d[3] == 128);
+    }
+
+    #[test]
+    fn bitmap_icon_sample_avg_rgba_and_opaque_corners() {
+        let mut pm = Pixmap::new(8, 8).unwrap();
+        let buf = pm.data_mut();
+        for i in (0..buf.len()).step_by(4) {
+            // Premultiplied (100, 50, 25, 128) -> unpremultiplied ~(199, 99, 49)
+            buf[i..i + 4].copy_from_slice(&[100, 50, 25, 128]);
+        }
+        let bmp = BitmapIcon::from_pixmap(pm);
+        assert!(!bmp.has_opaque_corners()); // alpha 128 < 200
+        let avg = bmp.sample_avg_rgba(-2.0, -1.0, 3.0, 5.0);
+        assert!((avg.r as i32 - 199).abs() <= 2 && (avg.g as i32 - 99).abs() <= 2);
+
+        let transparent = BitmapIcon::from_pixmap(Pixmap::new(4, 4).unwrap());
+        assert_eq!(transparent.sample_avg_rgba(0.2, 0.2, 0.8, 0.8), Rgba::hex(0x4b5563));
+
+        let mut opaque_pm = Pixmap::new(6, 6).unwrap();
+        opaque_pm.data_mut().fill(255);
+        assert!(BitmapIcon::from_pixmap(opaque_pm).has_opaque_corners());
+    }
+
+    #[test]
+    fn bitmap_icon_contain_vs_cover_and_photo_slot_routing() {
+        let mut canvas = Canvas::new(200, 200, 1.0);
+        let small = BitmapIcon::from_pixmap(Pixmap::new(64, 32).unwrap());
+        small.draw(&mut canvas, RectF::new(0.0, 0.0, 100.0, 0.0), 1.0);
+        small.draw(&mut canvas, RectF::new(0.0, 0.0, 100.0, 100.0), 0.0);
+        assert!(canvas.instances.is_empty());
+
+        small.draw(&mut canvas, RectF::new(0.0, 0.0, 100.0, 100.0), 0.8);
+        assert_eq!(canvas.instances.last().unwrap().params[0], MODE_RGBA_ATLAS);
+        assert_eq!(canvas.instances.last().unwrap().rect, [0.0, 25.0, 100.0, 50.0]); // letterboxed contain
+
+        let large = BitmapIcon::from_pixmap(Pixmap::new(600, 300).unwrap());
+        large.draw_cover(&mut canvas, RectF::new(10.0, 20.0, 100.0, 100.0), 1.0);
+        let inst = canvas.instances.last().unwrap();
+        assert_eq!(inst.params[0], MODE_PHOTO_BLIT);
+        assert!((inst.uv_rect[0] - 0.25).abs() < 1e-4 && (inst.uv_rect[2] - 0.75).abs() < 1e-4);
+    }
+}

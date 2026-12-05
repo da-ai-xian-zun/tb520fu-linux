@@ -46,7 +46,7 @@ pub fn build_swayidle_exec(cfg: &IdleConfig) -> String {
     }
     if cfg.suspend_secs > 0 {
         let total = if cfg.lock_secs > 0 {
-            cfg.lock_secs + cfg.suspend_secs
+            cfg.lock_secs.saturating_add(cfg.suspend_secs)
         } else {
             cfg.suspend_secs
         };
@@ -207,5 +207,69 @@ mod tests {
             build_swayidle_exec(&c2),
             "/usr/bin/swayidle -w timeout 300 'loginctl lock-session' timeout 900 'systemctl suspend' before-sleep 'loginctl lock-session'"
         );
+    }
+
+    const REAL_CONFIG_TOML: &str = include_str!("testdata/config.toml");
+
+    #[test]
+    fn swayidle_exec_and_unit_text_cover_zero_disabled_negative_and_extremes() {
+        // 平板真实样本：从真实 config.toml 提取 IdleConfig（lock_secs=600, suspend_secs=0）
+        let real_idle = config::parse_config_str(REAL_CONFIG_TOML).unwrap().to_idle_config();
+        assert_eq!(real_idle, IdleConfig { lock_secs: 600, suspend_secs: 0 });
+        assert_eq!(
+            build_swayidle_exec(&real_idle),
+            "/usr/bin/swayidle -w timeout 600 'loginctl lock-session' before-sleep 'loginctl lock-session'"
+        );
+
+        // 构造样例：0 分钟、负数（-1 永不锁屏）、仅开休眠、大数不分行校验
+        let cases = [
+            (
+                IdleConfig { lock_secs: 0, suspend_secs: 0 },
+                "/usr/bin/swayidle -w before-sleep 'loginctl lock-session'",
+            ),
+            (
+                IdleConfig { lock_secs: -1, suspend_secs: 0 },
+                "/usr/bin/swayidle -w before-sleep 'loginctl lock-session'",
+            ),
+            (
+                IdleConfig { lock_secs: 0, suspend_secs: 600 },
+                "/usr/bin/swayidle -w timeout 600 'systemctl suspend' before-sleep 'loginctl lock-session'",
+            ),
+            (
+                IdleConfig { lock_secs: -1, suspend_secs: 300 },
+                "/usr/bin/swayidle -w timeout 300 'systemctl suspend' before-sleep 'loginctl lock-session'",
+            ),
+            (
+                IdleConfig { lock_secs: i32::MIN, suspend_secs: i32::MIN },
+                "/usr/bin/swayidle -w before-sleep 'loginctl lock-session'",
+            ),
+            (
+                IdleConfig { lock_secs: i32::MAX, suspend_secs: 0 },
+                "/usr/bin/swayidle -w timeout 2147483647 'loginctl lock-session' before-sleep 'loginctl lock-session'",
+            ),
+            (
+                IdleConfig { lock_secs: 0, suspend_secs: i32::MAX },
+                "/usr/bin/swayidle -w timeout 2147483647 'systemctl suspend' before-sleep 'loginctl lock-session'",
+            ),
+            (
+                IdleConfig { lock_secs: 86_400, suspend_secs: 86_400 },
+                "/usr/bin/swayidle -w timeout 86400 'loginctl lock-session' timeout 172800 'systemctl suspend' before-sleep 'loginctl lock-session'",
+            ),
+        ];
+        for (cfg, expected_exec) in cases {
+            assert_eq!(build_swayidle_exec(&cfg), expected_exec);
+            let unit = render_idle_unit_text(&cfg);
+            assert_eq!(unit.lines().count(), 14, "unit line count changed for {cfg:?}");
+            assert!(unit.ends_with('\n'));
+            assert_eq!(unit.lines().filter(|l| l.starts_with("ExecStart=")).count(), 1);
+        }
+
+        // 构造样例：极大秒数饱和加法保护（不 panic 且不回绕为负秒数）
+        let sat_unit = render_idle_unit_text(&IdleConfig {
+            lock_secs: i32::MAX,
+            suspend_secs: 60,
+        });
+        assert!(sat_unit.contains(&format!("timeout {} 'systemctl suspend'", i32::MAX)));
+        assert!(!sat_unit.contains("timeout -"));
     }
 }

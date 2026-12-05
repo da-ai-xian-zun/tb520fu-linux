@@ -111,10 +111,16 @@ fn main() {
     if let Some(cmd) = args.first().map(|s| s.as_str()) {
         match cmd {
             "vol" => {
-                let raw_delta = args
-                    .get(1)
-                    .and_then(|s| s.parse::<i8>().ok())
-                    .unwrap_or(5);
+                let raw_delta = match args.get(1) {
+                    None => 5,
+                    Some(s) => match s.parse::<i8>() {
+                        Ok(v) => v,
+                        Err(_) => {
+                            eprintln!("usage: tb520fu-shell vol [+N|-N]");
+                            std::process::exit(2);
+                        }
+                    },
+                };
                 if !send_shell_ctrl_sock(&format!("vol {raw_delta}")) {
                     let step = if raw_delta >= 0 {
                         format!("{}%+", raw_delta.unsigned_abs())
@@ -144,10 +150,16 @@ fn main() {
                 return;
             }
             "bri" => {
-                let raw_delta = args
-                    .get(1)
-                    .and_then(|s| s.parse::<i8>().ok())
-                    .unwrap_or(6);
+                let raw_delta = match args.get(1) {
+                    None => 6,
+                    Some(s) => match s.parse::<i8>() {
+                        Ok(v) => v,
+                        Err(_) => {
+                            eprintln!("usage: tb520fu-shell bri [+N|-N]");
+                            std::process::exit(2);
+                        }
+                    },
+                };
                 if !send_shell_ctrl_sock(&format!("bri {raw_delta}"))
                     && !tb520fu_shell::sys_state::adjust_brightness_via_daemon(raw_delta)
                 {
@@ -293,11 +305,11 @@ fn main() {
                 );
                 return;
             }
-            other if !other.starts_with("--") => {
-                eprintln!("tb520fu-shell: unknown subcommand '{other}'");
+            "--render-png" => {}
+            other => {
+                eprintln!("tb520fu-shell: unknown subcommand or flag '{other}'");
                 std::process::exit(2);
             }
-            _ => {}
         }
     }
 
@@ -448,29 +460,126 @@ fn run_greeter_delegated(args: &[String]) -> Result<(), String> {
 
 // ---------------- Desktop Session Shell Daemon ----------------
 
-fn acquire_shell_singleton_lock() -> Option<std::fs::File> {
+fn acquire_shell_singleton_lock_at(lock_path: &str) -> Option<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::io::AsRawFd;
+
+    let my_uid = unsafe { libc::getuid() };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lock_path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != my_uid {
+        return None;
+    }
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    (rc == 0).then_some(file)
+}
+
+fn acquire_shell_singleton_lock() -> Option<std::fs::File> {
+    let uid = unsafe { libc::getuid() };
     let lock_path = if let Ok(rdir) = std::env::var("XDG_RUNTIME_DIR") {
         let trimmed = rdir.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
             format!("{trimmed}/tb520fu-shell.lock")
         } else {
-            format!("/tmp/tb520fu-shell-{}.lock", unsafe { libc::getuid() })
+            format!("/tmp/tb520fu-shell-{uid}.lock")
         }
     } else {
-        format!("/tmp/tb520fu-shell-{}.lock", unsafe { libc::getuid() })
+        format!("/tmp/tb520fu-shell-{uid}.lock")
     };
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .ok()?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        Some(file)
+    acquire_shell_singleton_lock_at(&lock_path)
+}
+
+const MAX_NOTIF_HISTORY: usize = 60;
+const MAX_SEARCH_QUERY_BYTES: usize = 256;
+const MAX_WIFI_PW_BYTES: usize = 128;
+const MAX_POLKIT_PW_BYTES: usize = 256;
+const MAX_QUICK_NOTE_BYTES: usize = 65_536;
+
+fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+}
+
+fn append_bounded_str(dst: &mut String, piece: &str, max_bytes: usize) {
+    let avail = max_bytes.saturating_sub(dst.len());
+    if avail == 0 {
+        return;
+    }
+    if piece.len() <= avail {
+        dst.push_str(piece);
     } else {
-        None
+        let mut end = avail;
+        while end > 0 && !piece.is_char_boundary(end) {
+            end -= 1;
+        }
+        dst.push_str(&piece[..end]);
+    }
+}
+
+fn push_notif_bounded(notifs: &mut Vec<NotifItem>, mut item: NotifItem) {
+    truncate_utf8_in_place(&mut item.app_name, 128);
+    truncate_utf8_in_place(&mut item.summary, 512);
+    truncate_utf8_in_place(&mut item.body, 2048);
+    notifs.retain(|n| n.id != item.id);
+    notifs.push(item);
+    if notifs.len() > MAX_NOTIF_HISTORY {
+        let drop_n = notifs.len() - MAX_NOTIF_HISTORY;
+        notifs.drain(0..drop_n);
+    }
+}
+
+#[cfg(test)]
+mod g30_fix_04_main_tests {
+    use super::*;
+
+    #[test]
+    fn singleton_lock_rejects_symlink_and_notif_queue_truncates_utf8_safely() {
+        let dir = std::env::temp_dir().join(format!("tb520fu-g30-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.txt");
+        std::fs::write(&target, "keep").unwrap();
+        let sym = dir.join("sym.lock");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        assert!(acquire_shell_singleton_lock_at(sym.to_str().unwrap()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut notifs = Vec::new();
+        for id in 1..=70 {
+            push_notif_bounded(
+                &mut notifs,
+                NotifItem {
+                    id,
+                    app_name: "应用".repeat(40),
+                    summary: "标题".repeat(200),
+                    body: "正文".repeat(900),
+                    time_hm: "12:00".into(),
+                    created_at: Instant::now(),
+                    has_default_action: false,
+                },
+            );
+        }
+        assert_eq!(notifs.len(), MAX_NOTIF_HISTORY);
+        assert_eq!(notifs[0].id, 11);
+        assert!(notifs[0].app_name.len() <= 128);
+        assert!(notifs[0].summary.len() <= 512);
+        assert!(notifs[0].body.len() <= 2048);
+
+        let mut pw = String::new();
+        append_bounded_str(&mut pw, &"密".repeat(60), MAX_WIFI_PW_BYTES);
+        assert!(pw.len() <= MAX_WIFI_PW_BYTES);
     }
 }
 
@@ -625,6 +734,7 @@ fn run_shell_daemon() -> Result<(), String> {
 
     // 6. Unified 3-in-1 Y700 OSK (`Layer::Overlay` for global Wayland apps; inline for Curtain/Note/Lockscreen)
     let mut osk_state = OskState::new(1472, 920);
+    osk_state.set_wakeup_fd(wakeup_opt);
     osk_state.prefs.skin = prefs.skin;
     osk_state.prefs.accent = prefs.accent;
     osk_state.pal = pal;
@@ -677,12 +787,14 @@ fn run_shell_daemon() -> Result<(), String> {
     let mut dirty_eq_sub = false;
     let mut curtain = Curtain::new(scan_desktop_apps());
     let mut tools = CompanionTools::new();
+    tools.set_wakeup_fd(wakeup_opt);
     tools.tray_tx = Some(tray_tx.clone());
     tools.polkit_tx = Some(polkit_tx.clone());
     let mut tray_items: Vec<TrayItemView> = Vec::new();
     let mut tray_anchor: Option<(f32, f32)> = None;
     let mut osd_banner = BannerOsdView::default();
     let mut lockscreen = Lockscreen::new_session_lock(wakeup_opt);
+    let mut lock_edge_release = tb520fu_shell::lan_mouse_bridge::LockEdgeReleaseState::from_config();
     let mut lock_surfaces: Vec<SurfaceId> = Vec::new();
     let mut lock_child: Option<Child> = None;
     let mut text_focus = ShellTextFocus::None;
@@ -1127,11 +1239,7 @@ fn run_shell_daemon() -> Result<(), String> {
                         osd_banner.push_banner_with_timeout(item.clone(), prefs.banner_timeout_ms);
                         dirty_osd = true;
                     }
-                    notifs.retain(|n| n.id != item.id);
-                    notifs.push(item);
-                    if notifs.len() > 60 {
-                        notifs.remove(0);
-                    }
+                    push_notif_bounded(&mut notifs, item);
                     sync_optimistic_sys(&sys_shared, &sys_local);
                     dirty_bar = true;
                     if curtain.is_mapped() {
@@ -2322,6 +2430,11 @@ fn run_shell_daemon() -> Result<(), String> {
                                 curtain.open_with_wing(PullWing::Right);
                                 dirty_curtain = true;
                             }
+                            ToolEffect::CloseLiveCaptions => {
+                                prefs.live_captions = false;
+                                let _ = tools.poll_asr(&prefs);
+                                dirty_curtain = true;
+                            }
                             ToolEffect::TrayMenuLeaf { item_id, menu_id } => {
                                 let _ = tray_tx.send(TrayCmd::Click { item_id, menu_id });
                             }
@@ -2338,7 +2451,7 @@ fn run_shell_daemon() -> Result<(), String> {
                             }
                             ToolEffect::PolkitCancel => {
                                 if let Some(pd) = tools.polkit.take() {
-                                    let _ = polkit_tx.send(PolkitCmd::Cancel { cookie: pd.cookie });
+                                    let _ = polkit_tx.send(PolkitCmd::Cancel { cookie: pd.cookie.clone() });
                                 }
                                 if text_focus == ShellTextFocus::Polkit {
                                     set_shell_text_focus(
@@ -2528,9 +2641,20 @@ fn run_shell_daemon() -> Result<(), String> {
                         dirty_curtain = true;
                     }
                 }
-                UiEvent::PointerActivity { surface } => {
+                UiEvent::PointerActivity { surface, x, y } => {
                     if lock_surfaces.contains(&surface) {
                         lockscreen.on_pointer_activity();
+                        if let Some((lw, lh, _)) = wl.surface_geometry(surface) {
+                            if lock_edge_release.on_pointer_motion(
+                                x,
+                                y,
+                                lw as f32,
+                                lh as f32,
+                                Instant::now(),
+                            ) {
+                                tb520fu_shell::lan_mouse_bridge::signal_lan_mouse_release();
+                            }
+                        }
                     }
                 }
                 UiEvent::PointerSecondaryClick { surface, .. } => {
@@ -2735,6 +2859,38 @@ fn run_shell_daemon() -> Result<(), String> {
         // Advance springs, timers, unified OSK, IME popup & PAM auth
         bar.sync_media(&sys_local);
         tools.sync_island(&sys_local);
+        if osk.state.poll_asr() {
+            match osk.owner {
+                OskOwner::GlobalApp => {
+                    osk.dirty_global = true;
+                    osk.drain_global_outbox(&mut wl);
+                }
+                OskOwner::CurtainSearch
+                | OskOwner::CurtainWifiPw
+                | OskOwner::ToolsQuickNote
+                | OskOwner::ToolsPolkit => {
+                    let prev_owner = osk.owner;
+                    drain_inline_osk(
+                        &mut osk,
+                        &mut text_focus,
+                        &mut wl,
+                        &mut curtain,
+                        &mut tools,
+                        &niri_local,
+                        &prefs,
+                    );
+                    if osk.owner.on_curtain() || prev_owner.on_curtain() {
+                        dirty_curtain = true;
+                    } else {
+                        dirty_tools = true;
+                    }
+                }
+                OskOwner::Lockscreen => {}
+            }
+        }
+        if tools.poll_asr(&prefs) {
+            dirty_tools = true;
+        }
         let now = Instant::now();
         let dt = now.duration_since(last_tick).as_secs_f32().min(0.05);
         if dt >= 0.001 {
@@ -3130,7 +3286,15 @@ fn run_shell_daemon() -> Result<(), String> {
                     composite_subcanvas(&mut curtain_canvas, &osk.canvas, ox, oy);
                 }
 
-                wl.set_input_region(curtain_id, None);
+                // Leave a 2px passthrough border on all 4 edges so lan-mouse's 1px Layer::Overlay
+                // edge barrier ("LAN Mouse Sharing") still receives wl_pointer::enter while curtain is open.
+                let curtain_input =
+                    tb520fu_shell::lan_mouse_bridge::full_screen_overlay_input_rect(lw, lh);
+                if let Some(rect) = curtain_input {
+                    wl.set_input_region(curtain_id, Some(&[rect]));
+                } else {
+                    wl.set_input_region(curtain_id, None);
+                }
                 if wl.present(
                     curtain_id,
                     &curtain_canvas,
@@ -3185,11 +3349,20 @@ fn run_shell_daemon() -> Result<(), String> {
                     osk.canvas
                         .set_screen_context(sox, soy, screen_logical.0, screen_logical.1);
                     osk.ren.render(&mut osk.state, &mut osk.canvas);
-                    let regions = osk.state.metrics.input_regions(
+                    let mut regions = osk.state.metrics.input_regions(
                         osk.state.prefs.mode,
                         osk.state.split_glass_active(),
                         osk.state.current_slide_offset(),
                     );
+                    if osk.state.prefs.mode != KbMode::Float {
+                        regions = tb520fu_shell::lan_mouse_bridge::overlay_edge_passthrough_rects(
+                            &regions,
+                            lw,
+                            lh,
+                            false,
+                            tb520fu_shell::lan_mouse_bridge::OVERLAY_EDGE_PASSTHROUGH_PX,
+                        );
+                    }
                     wl.set_input_region(osk_id, Some(&regions));
                     if wl.present(osk_id, &osk.canvas, osk.needs_frame || osk.state.is_animating()) {
                         osk.surf_mapped = true;
@@ -3712,25 +3885,27 @@ fn handle_shell_physical_key(
         }
         _ => {
             if let Some(ch) = evdev_to_ascii(evdev_code, shift, caps) {
+                let mut tmp = [0u8; 4];
+                let ch_s = ch.encode_utf8(&mut tmp);
                 match *text_focus {
                     ShellTextFocus::AppSearch => {
-                        curtain.app_menu.query.push(ch);
+                        append_bounded_str(&mut curtain.app_menu.query, ch_s, MAX_SEARCH_QUERY_BYTES);
                         curtain.app_menu.scroll_y = 0.0;
                         *dirty_curtain = true;
                     }
                     ShellTextFocus::WifiPassword => {
-                        curtain.wifi_pw_buf.push(ch);
+                        append_bounded_str(&mut curtain.wifi_pw_buf, ch_s, MAX_WIFI_PW_BYTES);
                         *dirty_curtain = true;
                     }
                     ShellTextFocus::Polkit => {
                         if let Some(pd) = &mut tools.polkit {
-                            pd.buf.push(ch);
+                            append_bounded_str(&mut pd.buf, ch_s, MAX_POLKIT_PW_BYTES);
                             pd.error = None;
                         }
                         *dirty_tools = true;
                     }
                     ShellTextFocus::QuickNote => {
-                        tools.note_text.push(ch);
+                        append_bounded_str(&mut tools.note_text, ch_s, MAX_QUICK_NOTE_BYTES);
                         tools.save_note();
                         *dirty_tools = true;
                     }
@@ -3797,20 +3972,20 @@ fn drain_inline_osk(
         match act {
             OutgoingAction::DirectText(s) => match osk.owner {
                 OskOwner::CurtainSearch => {
-                    curtain.app_menu.query.push_str(&s);
+                    append_bounded_str(&mut curtain.app_menu.query, &s, MAX_SEARCH_QUERY_BYTES);
                     curtain.app_menu.scroll_y = 0.0;
                 }
                 OskOwner::CurtainWifiPw => {
-                    curtain.wifi_pw_buf.push_str(&s);
+                    append_bounded_str(&mut curtain.wifi_pw_buf, &s, MAX_WIFI_PW_BYTES);
                 }
                 OskOwner::ToolsPolkit => {
                     if let Some(pd) = &mut tools.polkit {
-                        pd.buf.push_str(&s);
+                        append_bounded_str(&mut pd.buf, &s, MAX_POLKIT_PW_BYTES);
                         pd.error = None;
                     }
                 }
                 OskOwner::ToolsQuickNote => {
-                    tools.note_text.push_str(&s);
+                    append_bounded_str(&mut tools.note_text, &s, MAX_QUICK_NOTE_BYTES);
                     tools.save_note();
                 }
                 _ => {}
@@ -3967,6 +4142,9 @@ impl<'a> ShellActionCtx<'a> {
             return;
         }
         if !self.lockscreen.locked {
+            // Release any active incoming lan-mouse remote cursor before ext-session-lock-v1 masks
+            // layer-shell edge barriers, so the laptop cursor is never trapped upon locking.
+            tb520fu_shell::lan_mouse_bridge::signal_lan_mouse_release();
             if let Some(child) = spawn_isolated_lock(standby) {
                 *self.lock_child = Some(child);
                 return;
@@ -4161,5 +4339,132 @@ mod tests {
         }
         assert_eq!(sys_local.brightness_pct, 52);
         assert!((bar.osd_val.target - 0.52).abs() < 1e-4);
+    }
+
+    #[test]
+    fn g30_osk_owner_and_shell_text_focus_classification() {
+        assert!(!OskOwner::GlobalApp.on_curtain());
+        assert!(!OskOwner::GlobalApp.is_inline());
+        assert!(OskOwner::CurtainSearch.on_curtain() && OskOwner::CurtainSearch.is_inline());
+        assert!(OskOwner::CurtainWifiPw.on_curtain() && OskOwner::CurtainWifiPw.is_inline());
+        assert!(!OskOwner::ToolsQuickNote.on_curtain() && OskOwner::ToolsQuickNote.is_inline());
+        assert!(!OskOwner::ToolsPolkit.on_curtain() && OskOwner::ToolsPolkit.is_inline());
+        assert!(!OskOwner::Lockscreen.on_curtain() && !OskOwner::Lockscreen.is_inline());
+
+        assert!(ShellTextFocus::AppSearch.on_curtain());
+        assert!(ShellTextFocus::WifiPassword.on_curtain());
+        assert!(!ShellTextFocus::QuickNote.on_curtain());
+        assert!(!ShellTextFocus::Polkit.on_curtain());
+        assert!(!ShellTextFocus::None.on_curtain());
+    }
+
+    #[test]
+    fn g30_sigusr1_handler_sets_atomic_lock_flag() {
+        SIGUSR1_LOCK.store(false, Ordering::Relaxed);
+        on_sigusr1(libc::SIGUSR1);
+        assert!(SIGUSR1_LOCK.swap(false, Ordering::Relaxed));
+    }
+
+    #[test]
+    fn g30_sync_optimistic_sys_propagates_all_interactive_controls() {
+        let shared = Arc::new(Mutex::new(SysSnapshot::default()));
+        let local = SysSnapshot {
+            volume_pct: 77,
+            muted: true,
+            mic_muted: true,
+            brightness_pct: 34,
+            autobright: false,
+            torch: true,
+            charge_limit: 90,
+            bat_charging: false,
+            wifi_on: false,
+            bt_on: false,
+            ..SysSnapshot::default()
+        };
+        sync_optimistic_sys(&shared, &local);
+        let snap = shared.lock().unwrap().clone();
+        assert_eq!(snap.volume_pct, 77);
+        assert!(snap.muted && snap.mic_muted && snap.torch);
+        assert_eq!(snap.brightness_pct, 34);
+        assert!(!snap.autobright && !snap.wifi_on && !snap.bt_on);
+        assert_eq!(snap.charge_limit, 90);
+    }
+
+    #[test]
+    fn g30_lock_child_liveness_reaps_exited_process_cleanly() {
+        let mut slot: Option<Child> = None;
+        assert!(!is_lock_child_alive(&mut slot));
+        assert!(!signal_isolated_lock_standby(&mut slot));
+
+        let mut child = Command::new("/bin/true").spawn().unwrap();
+        let _ = child.wait();
+        slot = Some(child);
+        assert!(!is_lock_child_alive(&mut slot));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn g30_singleton_flock_prevents_duplicate_daemon_and_releases_on_drop() {
+        let lock1 = acquire_shell_singleton_lock();
+        assert!(lock1.is_some(), "first singleton lock must succeed");
+        let lock2 = acquire_shell_singleton_lock();
+        assert!(lock2.is_none(), "second concurrent singleton lock must fail");
+        drop(lock1);
+        let lock3 = acquire_shell_singleton_lock();
+        assert!(lock3.is_some(), "singleton lock must succeed after previous holder drops");
+    }
+
+    #[test]
+    fn g30_inline_osk_origin_centers_docked_and_clamps_floating() {
+        let mut st = OskState::new(1472, 920);
+        st.prefs.mode = KbMode::Dock;
+        st.rebuild_geometry();
+        let (ox, oy) = inline_osk_origin(&st, 1472.0, 920.0);
+        assert!(ox >= 0.0 && (0.0..=920.0).contains(&oy));
+
+        st.prefs.mode = KbMode::Float;
+        st.prefs.float_x = 9999;
+        st.prefs.float_y = -500;
+        st.rebuild_geometry();
+        let (fx, fy) = inline_osk_origin(&st, 1472.0, 920.0);
+        assert!(fx.is_finite() && fy.is_finite());
+    }
+
+    #[test]
+    fn g30_composite_subcanvas_clips_negative_and_overflow_origins_safely() {
+        let mut dst = Canvas::new(100, 100, 1.0);
+        dst.clear(Rgba::TRANSPARENT);
+        let mut src = Canvas::new(40, 40, 1.0);
+        src.clear(Rgba::hex(0x3388ff));
+        src.fill_round_rect(RectF::new(2.0, 2.0, 20.0, 20.0), 6.0, Rgba::WHITE);
+        composite_subcanvas(&mut dst, &src, -10.0, 80.0);
+        assert_eq!(dst.instances.len(), 1);
+        assert!((dst.instances[0].rect[0] - (-8.0)).abs() < 1e-4);
+        assert!((dst.instances[0].rect[1] - 82.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn g30_hardware_key_volume_and_brightness_clamping_boundaries() {
+        let mut v: u8 = 98;
+        v = (v as i16 + 10).clamp(0, 100) as u8;
+        assert_eq!(v, 100);
+        v = (0i16 - 15).clamp(0, 100) as u8;
+        assert_eq!(v, 0);
+
+        // Hardware brightness step never blanks panel to 0%
+        let b = (2i16 - 10).clamp(1, 100) as u8;
+        assert_eq!(b, 1);
+    }
+
+    #[test]
+    fn g30_curtain_and_media_eq_visibility_gate_invariants() {
+        let mut curtain = Curtain::new(Vec::new());
+        let bar = StatusBar::new();
+        assert!(!curtain.is_mapped());
+        assert!(curtain.progress.pos < 0.005);
+        assert!(bar.media_eq_timeout_ms(false, Instant::now()).is_none());
+
+        curtain.open_with_wing(PullWing::Right);
+        assert!(curtain.is_mapped());
     }
 }

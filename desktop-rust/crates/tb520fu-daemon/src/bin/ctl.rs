@@ -24,6 +24,23 @@ fn send_ipc(req: &DaemonReq) -> Result<DaemonStatus, String> {
     serde_json::from_str(&reply).map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
+mod fix04_ctl_tests {
+    use super::*;
+
+    #[test]
+    fn ctl_rejects_zero_brightness_out_of_range_hbm_and_typo_limit() {
+        assert!(run_ctl(&["brightness".into(), "0".into()]).is_err());
+        assert!(run_ctl(&["brightness".into(), "101".into()]).is_err());
+        assert!(run_ctl(&["hbm".into(), "3".into()]).is_err());
+        assert!(run_ctl(&["edr".into(), "-5".into()]).is_err());
+        assert!(run_ctl(&["edr".into(), "1024".into(), "9".into()]).is_err());
+        assert!(run_ctl(&["charge-limit".into(), "off".into()]).is_err());
+        assert!(run_ctl(&["charge-limit".into(), "50".into()]).is_err());
+        assert!(run_ctl(&["torch".into(), "invalid".into()]).is_err());
+    }
+}
+
 fn run_ctl(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
     if sub == "safety-status" {
@@ -55,6 +72,7 @@ fn run_ctl(args: &[String]) -> Result<(), String> {
             let pct: u8 = args
                 .get(1)
                 .and_then(|s| s.parse().ok())
+                .filter(|p| (1..=100).contains(p))
                 .ok_or("usage: tb520fu-daemon ctl brightness <1..100>")?;
             DaemonReq::SetBrightness { percent: pct }
         }
@@ -62,6 +80,7 @@ fn run_ctl(args: &[String]) -> Result<(), String> {
             let lv: u8 = args
                 .get(1)
                 .and_then(|s| s.parse().ok())
+                .filter(|&l| l <= 2)
                 .ok_or("usage: tb520fu-daemon ctl hbm <0..2>")?;
             DaemonReq::SetHbm { level: lv }
         }
@@ -70,14 +89,19 @@ fn run_ctl(args: &[String]) -> Result<(), String> {
                 None | Some("off") => None,
                 Some(v) => Some(
                     v.parse::<i64>()
-                        .map_err(|_| "usage: tb520fu-daemon ctl edr <raw|off> [hbm]")?,
+                        .ok()
+                        .filter(|&r| r >= 0)
+                        .ok_or("usage: tb520fu-daemon ctl edr <raw|off> [hbm]")?,
                 ),
             };
-            let hbm = args
-                .get(2)
-                .and_then(|s| s.parse::<u8>().ok())
-                .unwrap_or(0)
-                .min(2);
+            let hbm = match args.get(2) {
+                None => 0,
+                Some(s) => s
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&l| l <= 2)
+                    .ok_or("usage: tb520fu-daemon ctl edr <raw|off> [0..2]")?,
+            };
             DaemonReq::Edr {
                 raw,
                 hbm,
@@ -91,13 +115,18 @@ fn run_ctl(args: &[String]) -> Result<(), String> {
         "torch" => match args.get(1).map(|s| s.as_str()) {
             Some("on") => DaemonReq::SetTorch { enabled: true },
             Some("off") => DaemonReq::SetTorch { enabled: false },
-            _ => DaemonReq::ToggleTorch,
+            None | Some("toggle") => DaemonReq::ToggleTorch,
+            _ => return Err("usage: tb520fu-daemon ctl torch [on|off|toggle]".into()),
         },
         "charge-limit" => {
-            let lim: u8 = args
-                .get(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(BYPASS_CHARGE_LIMIT_PCT);
+            let lim: u8 = match args.get(1) {
+                None => BYPASS_CHARGE_LIMIT_PCT,
+                Some(s) => s
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|l| (60..=100).contains(l))
+                    .ok_or("usage: tb520fu-daemon ctl charge-limit [60..100]")?,
+            };
             DaemonReq::SetChargeLimit { limit: lim }
         }
         "maintenance" => {
@@ -131,4 +160,31 @@ fn main() {
          - tb520fu-tuned.service   (policy & sensors: SM8650 EAS, PowerProfiles, ALS/EDR/HBM, dynamic refresh)"
     );
     std::process::exit(2);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn svec(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn g31_ctl_rejects_unknown_subcommand_and_invalid_profile() {
+        let err = run_ctl(&svec(&["bogus-cmd"])).unwrap_err();
+        assert!(err.contains("unknown subcommand"));
+        let err_p = run_ctl(&svec(&["profile", "overclock"])).unwrap_err();
+        assert!(err_p.contains("usage: tb520fu-daemon ctl profile"));
+    }
+
+    #[test]
+    fn g31_ctl_rejects_non_numeric_brightness_hbm_and_edr() {
+        assert!(run_ctl(&svec(&["brightness"])).is_err());
+        assert!(run_ctl(&svec(&["brightness", "nan"])).is_err());
+        assert!(run_ctl(&svec(&["hbm"])).is_err());
+        assert!(run_ctl(&svec(&["hbm", "high"])).is_err());
+        assert!(run_ctl(&svec(&["edr", "invalid_raw"])).is_err());
+    }
 }

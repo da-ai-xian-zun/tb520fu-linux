@@ -108,6 +108,7 @@ fn parse_desktop_content(desktop_id: &str, raw: &str) -> Option<ParsedDesktop> {
     let mut hidden = false;
     let mut no_display = false;
     let mut name_en = String::new();
+    let mut name_zh_cn = String::new();
     let mut name_zh = String::new();
     let mut mimes = Vec::new();
 
@@ -133,7 +134,8 @@ fn parse_desktop_content(desktop_id: &str, raw: &str) -> Option<ParsedDesktop> {
             "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
             "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
             "Name" if name_en.is_empty() => name_en = val.to_string(),
-            "Name[zh_CN]" | "Name[zh]" if name_zh.is_empty() => name_zh = val.to_string(),
+            "Name[zh_CN]" if name_zh_cn.is_empty() => name_zh_cn = val.to_string(),
+            "Name[zh]" if name_zh.is_empty() => name_zh = val.to_string(),
             "MimeType" => {
                 mimes = val
                     .split(';')
@@ -149,7 +151,9 @@ fn parse_desktop_content(desktop_id: &str, raw: &str) -> Option<ParsedDesktop> {
     if !is_app || hidden {
         return None;
     }
-    let name = if !name_zh.is_empty() {
+    let name = if !name_zh_cn.is_empty() {
+        name_zh_cn
+    } else if !name_zh.is_empty() {
         name_zh
     } else if !name_en.is_empty() {
         name_en
@@ -217,12 +221,16 @@ pub fn parse_mimeapps_defaults(raw: &str) -> HashMap<String, String> {
             continue;
         }
         if let Some((mime, apps)) = trimmed.split_once('=') {
+            let mime_key = mime.trim().to_ascii_lowercase();
+            if mime_key.is_empty() {
+                continue;
+            }
             if let Some(first) = apps
                 .split(';')
                 .map(str::trim)
                 .find(|s| !s.is_empty())
             {
-                map.insert(mime.trim().to_ascii_lowercase(), first.to_string());
+                map.insert(mime_key, first.to_string());
             }
         }
     }
@@ -439,5 +447,71 @@ video/mp4=mpv.desktop;
             Some("nvim.desktop")
         );
         assert!(next.contains("[Added Associations]\nvideo/mp4=mpv.desktop;"));
+    }
+
+    const REAL_MIMEAPPS: &str = include_str!("testdata/mimeapps.list");
+
+    #[test]
+    fn parses_real_mimeapps_and_handles_sections_duplicates_and_lists() {
+        // 平板真实样本：mimeapps.list（含分号结尾与无分号混排的 7 条默认关联）
+        let real_map = parse_mimeapps_defaults(REAL_MIMEAPPS);
+        assert_eq!(real_map.len(), 7);
+        assert_eq!(real_map.get("x-scheme-handler/clash").map(String::as_str), Some("clash-verge.desktop"));
+        assert_eq!(real_map.get("x-scheme-handler/https").map(String::as_str), Some("google-chrome.desktop"));
+        assert_eq!(real_map.get("text/html").map(String::as_str), Some("google-chrome.desktop"));
+
+        // 构造样例：多 section 隔离、重复键覆盖、分号多候选列表、大小写归一与空值忽略
+        assert!(parse_mimeapps_defaults("").is_empty());
+        let complex = "\
+orphan/mime=ignored.desktop
+# comment=ignored.desktop
+[Added Associations]
+image/png=gimp.desktop;
+
+[Default Applications]
+IMAGE/PNG = ; org.gnome.Loupe.desktop ; gimp.desktop;
+application/pdf = evince.desktop
+application/pdf = org.gnome.Papers.desktop;
+video/mp4 = ; ;
+malformed_line_without_equals
+
+[Removed Associations]
+application/pdf=acroread.desktop
+
+[Default Applications]
+audio/flac=io.bassi.Amberol.desktop
+";
+        let m = parse_mimeapps_defaults(complex);
+        assert_eq!(m.len(), 3);
+        assert_eq!(m.get("image/png").map(String::as_str), Some("org.gnome.Loupe.desktop"));
+        assert_eq!(m.get("application/pdf").map(String::as_str), Some("org.gnome.Papers.desktop"));
+        assert_eq!(m.get("audio/flac").map(String::as_str), Some("io.bassi.Amberol.desktop"));
+        assert!(!m.contains_key("video/mp4"));
+
+        // 构造样例：跳过空 MIME 键（"=foo.desktop"）
+        let empty_key = parse_mimeapps_defaults("[Default Applications]\n=foo.desktop\n");
+        assert!(empty_key.is_empty());
+    }
+
+    #[test]
+    fn desktop_entry_parsing_covers_localization_flags_and_invalid_entries() {
+        // 构造样例：缺省 Name 回退文件名、忽略 [Desktop Action]、NoDisplay 保留、Hidden 与非 Application 过滤
+        let fallback = "[Desktop Entry]\nType=Application\nNoDisplay=true\nMimeType=VIDEO/MP4;;audio/mpeg;\n[Desktop Action new]\nName=Action Name\n";
+        let p = parse_desktop_content("mpv.desktop", fallback).unwrap();
+        assert_eq!(p.name, "mpv");
+        assert!(p.no_display);
+        assert_eq!(p.mimes, vec!["video/mp4", "audio/mpeg"]);
+
+        assert!(parse_desktop_content("hidden.desktop", "[Desktop Entry]\nType=Application\nHidden=true\nName=Hidden\n").is_none());
+        assert!(parse_desktop_content("link.desktop", "[Desktop Entry]\nType=Link\nName=Web\n").is_none());
+        assert!(parse_desktop_content("notype.desktop", "[Desktop Entry]\nName=NoType\n").is_none());
+        assert!(parse_desktop_content("empty.desktop", "").is_none());
+
+        // 构造样例：Name[zh_CN] 优先级高于泛化 Name[zh]，不受键出现顺序影响
+        let zh_order = "[Desktop Entry]\nType=Application\nName=Viewer\nName[zh]=檢視器\nName[zh_CN]=查看器\n";
+        let pz = parse_desktop_content("viewer.desktop", zh_order).unwrap();
+        assert_eq!(pz.name, "查看器");
+        let zh_fallback = "[Desktop Entry]\nType=Application\nName=Viewer\nName[zh]=通用中文名\n";
+        assert_eq!(parse_desktop_content("viewer.desktop", zh_fallback).unwrap().name, "通用中文名");
     }
 }

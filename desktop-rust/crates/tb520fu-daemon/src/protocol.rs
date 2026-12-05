@@ -235,28 +235,68 @@ pub enum PeerTier {
 
 pub fn lookup_group_gid(name: &str) -> Option<u32> {
     let cname = CString::new(name).ok()?;
-    unsafe {
-        let gr = libc::getgrnam(cname.as_ptr());
-        if gr.is_null() {
-            None
-        } else {
-            Some((*gr).gr_gid)
+    let mut buf = vec![0u8; 4096];
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut res: *mut libc::group = std::ptr::null_mut();
+    loop {
+        let rc = unsafe {
+            libc::getgrnam_r(
+                cname.as_ptr(),
+                &mut grp,
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 65_536 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
         }
+        return if rc == 0 && !res.is_null() {
+            Some(grp.gr_gid)
+        } else {
+            None
+        };
+    }
+}
+
+fn lookup_uid_name_and_gid(uid: u32) -> Option<(String, u32)> {
+    let mut buf = vec![0u8; 4096];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut res: *mut libc::passwd = std::ptr::null_mut();
+    loop {
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 65_536 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || res.is_null() || pwd.pw_name.is_null() {
+            return None;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+            .to_string_lossy()
+            .into_owned();
+        return Some((name, pwd.pw_gid));
     }
 }
 
 fn uid_in_group(uid: u32, group_name: &str) -> bool {
-    let Ok(group_txt) = fs::read_to_string("/etc/group") else {
+    let Some((username, primary_gid)) = lookup_uid_name_and_gid(uid) else {
         return false;
     };
-    let username = unsafe {
-        let pw = libc::getpwuid(uid);
-        if pw.is_null() || (*pw).pw_name.is_null() {
-            return false;
-        }
-        std::ffi::CStr::from_ptr((*pw).pw_name)
-            .to_string_lossy()
-            .into_owned()
+    if lookup_group_gid(group_name) == Some(primary_gid) {
+        return true;
+    }
+    let Ok(group_txt) = fs::read_to_string("/etc/group") else {
+        return false;
     };
     for line in group_txt.lines() {
         let mut parts = line.split(':');
@@ -278,14 +318,8 @@ fn uid_in_group(uid: u32, group_name: &str) -> bool {
 }
 
 fn is_greeter_uid(uid: u32) -> bool {
-    unsafe {
-        let pw = libc::getpwuid(uid);
-        if pw.is_null() || (*pw).pw_name.is_null() {
-            return false;
-        }
-        let name = std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy();
-        name == "_greetd" || name == "greeter"
-    }
+    lookup_uid_name_and_gid(uid)
+        .is_some_and(|(name, _)| name == "_greetd" || name == "greeter")
 }
 
 pub fn peer_uid_raw<S: AsRawFd>(stream: &S) -> Option<u32> {
@@ -334,12 +368,33 @@ pub fn peer_tier<S: AsRawFd>(stream: &S) -> (PeerTier, u32) {
 pub fn request_allowed(tier: PeerTier, req: &DaemonReq) -> bool {
     match tier {
         PeerTier::Root => true,
-        PeerTier::DesktopUser => !matches!(req, DaemonReq::WifiRescan | DaemonReq::WifiConnect { .. }),
+        // Exhaustive allowlist: new DaemonReq variants must be explicitly classified.
+        PeerTier::DesktopUser => match req {
+            DaemonReq::Status
+            | DaemonReq::SetAutobright { .. }
+            | DaemonReq::SetBrightness { .. }
+            | DaemonReq::SetHbm { .. }
+            | DaemonReq::Edr { .. }
+            | DaemonReq::SetTorch { .. }
+            | DaemonReq::ToggleTorch
+            | DaemonReq::SetChargeLimit { .. }
+            | DaemonReq::SetBatteryMaintenance { .. }
+            | DaemonReq::SetHighRefresh { .. }
+            | DaemonReq::Haptic { .. }
+            | DaemonReq::GpuBoost { .. }
+            | DaemonReq::InputActivity
+            | DaemonReq::SetPowerProfile { .. }
+            | DaemonReq::SetWaydroidActive { .. }
+            | DaemonReq::PowerOff
+            | DaemonReq::Reboot
+            | DaemonReq::RebootAndroid => true,
+            DaemonReq::WifiRescan | DaemonReq::WifiConnect { .. } => false,
+        },
+        // Greeter (_greetd) never needs HDR/HBM EDR override.
         PeerTier::Greeter => matches!(
             req,
             DaemonReq::Status
                 | DaemonReq::SetBrightness { .. }
-                | DaemonReq::Edr { .. }
                 | DaemonReq::Haptic { .. }
                 | DaemonReq::GpuBoost { .. }
                 | DaemonReq::InputActivity
@@ -389,11 +444,6 @@ mod tests {
         let greeter_ok = [
             DaemonReq::Status,
             DaemonReq::SetBrightness { percent: 50 },
-            DaemonReq::Edr {
-                raw: None,
-                hbm: 0,
-                persist: false,
-            },
             DaemonReq::Haptic {
                 side: "both".into(),
                 duration_ms: 15,
@@ -411,6 +461,11 @@ mod tests {
         let desktop_only = [
             DaemonReq::SetAutobright { enabled: true },
             DaemonReq::SetHbm { level: 1 },
+            DaemonReq::Edr {
+                raw: None,
+                hbm: 0,
+                persist: false,
+            },
             DaemonReq::SetTorch { enabled: true },
             DaemonReq::ToggleTorch,
             DaemonReq::SetChargeLimit { limit: 90 },
@@ -472,5 +527,20 @@ mod tests {
         let back2: SafetyStatus = serde_json::from_str(&js2).unwrap();
         assert_eq!(back2.charge_limit, 90);
         assert!(!back2.ok);
+    }
+
+    #[test]
+    fn g7_acl_denies_greeter_edr_and_enforces_explicit_allowlist() {
+        assert!(!request_allowed(
+            PeerTier::Greeter,
+            &DaemonReq::Edr {
+                raw: Some(2047),
+                hbm: 2,
+                persist: true,
+            }
+        ));
+        assert!(request_allowed(PeerTier::Greeter, &DaemonReq::Status));
+        assert!(!request_allowed(PeerTier::DesktopUser, &DaemonReq::WifiRescan));
+        assert!(!request_allowed(PeerTier::Denied, &DaemonReq::Status));
     }
 }

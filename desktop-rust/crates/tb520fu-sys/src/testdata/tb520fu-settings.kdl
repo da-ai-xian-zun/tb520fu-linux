@@ -1,0 +1,103 @@
+// Managed from ~/.config/tb520fu/config.toml — validated via `niri validate`.
+output "DSI-1" {
+    scale 2.00
+    position x=0 y=0
+    hdr {
+        panel-peak-luminance 900
+    }
+}
+
+layout {
+    center-focused-column "never"
+    gaps 12
+    focus-ring {
+        width 2
+        active-color "#3b82f6"
+        inactive-color "#ffffff1a"
+    }
+    preset-column-widths {
+        proportion 0.31689
+        proportion 0.47534
+        proportion 0.63379
+        proportion 0.95068
+    }
+    default-column-width {
+        proportion 0.47534
+    }
+}
+
+window-rule {
+    geometry-corner-radius 8
+    clip-to-geometry true
+}
+
+animations {
+    slowdown 1.000
+}
+
+input {
+    keyboard {
+        xkb {
+            options ""
+        }
+        numlock
+    }
+    touchpad {
+        tap
+        natural-scroll
+        accel-speed 0.10
+    }
+}
+
+binds {
+    Mod+Shift+Slash { show-hotkey-overlay; }
+    Mod+T hotkey-overlay-title="打开终端 (foot)" { spawn "foot"; }
+    Mod+Return hotkey-overlay-title="打开终端 (foot)" { spawn "foot"; }
+    Mod+O repeat=false hotkey-overlay-title="切换总览" { toggle-overview; }
+    Mod+D hotkey-overlay-title="打开三列控制台与应用菜单" { spawn "tb520fu-shell" "console"; }
+    Mod+A hotkey-overlay-title="打开控制中心" { spawn "tb520fu-shell" "control-center"; }
+    Mod+N hotkey-overlay-title="打开通知中心" { spawn "tb520fu-shell" "notifications"; }
+    Mod+Shift+S hotkey-overlay-title="截屏手写批注" { spawn "tb520fu-shell" "annot"; }
+    Mod+Shift+N hotkey-overlay-title="快速便签" { spawn "tb520fu-shell" "quicknote"; }
+    Mod+K hotkey-overlay-title="切换屏幕键盘" { spawn "tb520fu-osk" "toggle"; }
+    Mod+I hotkey-overlay-title="打开系统设置" { spawn "tb520fu-settings"; }
+    Mod+Comma hotkey-overlay-title="打开系统设置" { spawn "tb520fu-settings"; }
+    Super+L hotkey-overlay-title="锁定屏幕" { spawn "tb520fu-shell" "lock"; }
+    Super+Alt+L hotkey-overlay-title="锁定屏幕" { spawn "tb520fu-shell" "lock"; }
+    XF86ScreenSaver hotkey-overlay-title="键盘锁屏键" { spawn "tb520fu-shell" "lock"; }
+    XF86AudioRaiseVolume allow-when-locked=true { spawn "tb520fu-shell" "vol" "+5"; }
+    XF86AudioLowerVolume allow-when-locked=true { spawn "tb520fu-shell" "vol" "-5"; }
+    XF86AudioMute allow-when-locked=true { spawn "tb520fu-shell" "mute"; }
+    XF86AudioMicMute allow-when-locked=true { spawn "tb520fu-shell" "mic-mute"; }
+    XF86AudioPlay allow-when-locked=true { spawn "playerctl" "play-pause"; }
+    XF86AudioStop allow-when-locked=true { spawn "playerctl" "stop"; }
+    XF86AudioPrev allow-when-locked=true { spawn "playerctl" "previous"; }
+    XF86AudioNext allow-when-locked=true { spawn "playerctl" "next"; }
+    XF86MonBrightnessUp allow-when-locked=true { spawn "tb520fu-shell" "bri" "+6"; }
+    XF86MonBrightnessDown allow-when-locked=true { spawn "tb520fu-shell" "bri" "-6"; }
+    Mod+Q repeat=false { close-window; }
+    Mod+F { maximize-column; }
+    Mod+Shift+F { fullscreen-window; }
+    Mod+R { switch-preset-column-width; }
+    Mod+C { center-column; }
+    Mod+V { toggle-window-floating; }
+    Mod+BracketLeft { consume-or-expel-window-left; }
+    Mod+BracketRight { consume-or-expel-window-right; }
+    Mod+Left { focus-column-left; }
+    Mod+Right { focus-column-right; }
+    Mod+Down { focus-window-or-workspace-down; }
+    Mod+Up { focus-window-or-workspace-up; }
+    Mod+Ctrl+Left { move-column-left; }
+    Mod+Ctrl+Right { move-column-right; }
+    Mod+Ctrl+Down { move-window-to-workspace-down; }
+    Mod+Ctrl+Up { move-window-to-workspace-up; }
+    Mod+1 { focus-workspace 1; }
+    Mod+2 { focus-workspace 2; }
+    Mod+3 { focus-workspace 3; }
+    Mod+4 { focus-workspace 4; }
+    Mod+5 { focus-workspace 5; }
+    Print { screenshot; }
+    Ctrl+Print { screenshot-screen; }
+    Alt+Print { screenshot-window; }
+    Mod+Shift+E { quit; }
+}

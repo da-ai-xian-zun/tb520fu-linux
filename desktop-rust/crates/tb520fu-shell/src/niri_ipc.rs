@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -166,7 +166,7 @@ impl NiriSnapshot {
             None => true,
         };
         if need_extra {
-            let next_idx = dots.last().map(|d| d.0 + 1).unwrap_or(1);
+            let next_idx = dots.last().map(|d| d.0.saturating_add(1)).unwrap_or(1);
             dots.push((next_idx, false, true));
         }
 
@@ -246,6 +246,42 @@ struct CoalescedResize {
 static NIRI_CMD_TX: OnceLock<mpsc::Sender<NiriAsyncCmd>> = OnceLock::new();
 static COALESCE_RESIZE: OnceLock<Mutex<CoalescedResize>> = OnceLock::new();
 
+pub(crate) const MAX_NIRI_LINE_BYTES: usize = 256 * 1024;
+
+pub(crate) fn read_bounded_niri_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    let n = reader.by_ref().take((max_bytes + 1) as u64).read_line(out)?;
+    if n > max_bytes && !out.ends_with('\n') {
+        out.clear();
+        loop {
+            let buf = reader.fill_buf()?;
+            if buf.is_empty() {
+                break;
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                break;
+            }
+            let len = buf.len();
+            reader.consume(len);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Niri IPC line exceeded byte cap",
+        ));
+    }
+    Ok(n)
+}
+
+#[inline]
+fn sanitize_pct(pct: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if pct.is_finite() { pct.clamp(lo, hi) } else { fallback }
+}
+
 fn try_persistent_niri(
     conn: &mut Option<(UnixStream, BufReader<UnixStream>)>,
     json_line: &str,
@@ -256,7 +292,7 @@ fn try_persistent_niri(
     if let Some((ref mut s, ref mut r)) = conn {
         if s.write_all(line.as_bytes()).is_ok() && s.flush().is_ok() {
             let mut reply = String::new();
-            if r.read_line(&mut reply).is_ok_and(|n| n > 0) {
+            if read_bounded_niri_line(r, &mut reply, MAX_NIRI_LINE_BYTES).is_ok_and(|n| n > 0) {
                 return;
             }
         }
@@ -278,7 +314,7 @@ fn try_persistent_niri(
     let mut r = BufReader::new(s_clone);
     if s.write_all(line.as_bytes()).is_ok() && s.flush().is_ok() {
         let mut reply = String::new();
-        if r.read_line(&mut reply).is_ok_and(|n| n > 0) {
+        if read_bounded_niri_line(&mut r, &mut reply, MAX_NIRI_LINE_BYTES).is_ok_and(|n| n > 0) {
             *conn = Some((s, r));
         }
     }
@@ -365,7 +401,7 @@ pub fn focus_trailing_empty_workspace(niri: &NiriSnapshot) {
 
 /// Set focused column width as percentage (`18.0..=100.0`), coalesced across 240Hz touch frames.
 pub fn set_column_width_pct(pct: f64) {
-    let p = pct.clamp(18.0, 100.0);
+    let p = sanitize_pct(pct, 18.0, 100.0, 50.0);
     let slot = COALESCE_RESIZE.get_or_init(|| Mutex::new(CoalescedResize::default()));
     let should_send = {
         let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -384,7 +420,7 @@ pub fn set_column_width_pct(pct: f64) {
 
 /// Set window height inside a vertical stack as percentage (`18.0..=85.0`), coalesced across 240Hz touch frames.
 pub fn set_window_height_pct(win_id: Option<u64>, pct: f64) {
-    let p = pct.clamp(18.0, 85.0);
+    let p = sanitize_pct(pct, 18.0, 85.0, 50.0);
     let slot = COALESCE_RESIZE.get_or_init(|| Mutex::new(CoalescedResize::default()));
     let should_send = {
         let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -417,7 +453,7 @@ pub fn consume_or_expel_right(win_id: Option<u64>) {
 
 pub fn set_window_width_pct(win_id: Option<u64>, pct: f64) {
     crate::sys_state::request_gpu_boost(450);
-    let p = pct.clamp(18.0, 100.0);
+    let p = sanitize_pct(pct, 18.0, 100.0, 50.0);
     let id_json = win_id.map(|i| i.to_string()).unwrap_or_else(|| "null".into());
     enqueue_niri_json(format!(
         "{{\"Action\":{{\"SetWindowWidth\":{{\"id\":{id_json},\"change\":{{\"SetProportion\":{p:.4}}}}}}}}}"
@@ -426,7 +462,7 @@ pub fn set_window_width_pct(win_id: Option<u64>, pct: f64) {
 
 pub fn set_window_height_pct_id(win_id: Option<u64>, pct: f64) {
     crate::sys_state::request_gpu_boost(450);
-    let p = pct.clamp(18.0, 95.0);
+    let p = sanitize_pct(pct, 18.0, 95.0, 50.0);
     let id_json = win_id.map(|i| i.to_string()).unwrap_or_else(|| "null".into());
     enqueue_niri_json(format!(
         "{{\"Action\":{{\"SetWindowHeight\":{{\"id\":{id_json},\"change\":{{\"SetProportion\":{p:.4}}}}}}}}}"
@@ -464,7 +500,7 @@ pub fn apply_split_preset_for_window(snap: &NiriSnapshot, win_id: u64, pct: f64)
             move_window_to_tiling_id(win_id);
         }
     }
-    set_window_width_pct(Some(win_id), pct.clamp(20.0, 100.0));
+    set_window_width_pct(Some(win_id), sanitize_pct(pct, 20.0, 100.0, 50.0));
 }
 
 /// Double-tap gutter reset: restore balanced `50%` column width and `50%` stack height.
@@ -517,10 +553,18 @@ pub fn spawn_app_with_mode(argv: Vec<String>, mode: LaunchMode, niri: &NiriSnaps
 }
 
 /// Rotate `DSI-1` (`"Normal"`, `"_90"`, `"_180"`, `"_270"`).
+pub(crate) fn build_dsi_transform_json(transform_variant: &str) -> Option<String> {
+    if !matches!(transform_variant, "Normal" | "_90" | "_180" | "_270" | "Flipped" | "Flipped90" | "Flipped180" | "Flipped270") {
+        return None;
+    }
+    let tv = serde_json::to_string(transform_variant).ok()?;
+    Some(format!("{{\"Output\":{{\"output\":\"DSI-1\",\"action\":{{\"Transform\":{{\"transform\":{tv}}}}}}}}}"))
+}
+
 pub fn set_dsi_transform(transform_variant: &str) {
-    enqueue_niri_json(format!(
-        "{{\"Output\":{{\"output\":\"DSI-1\",\"action\":{{\"Transform\":{{\"transform\":\"{transform_variant}\"}}}}}}}}"
-    ));
+    if let Some(js) = build_dsi_transform_json(transform_variant) {
+        enqueue_niri_json(js);
+    }
 }
 
 /// Switch `DSI-1` refresh rate to the closest supported `2944x1840` mode (`144Hz`/`120Hz` high vs `60Hz` power-save).
@@ -559,11 +603,19 @@ pub fn set_dsi_refresh_hz(desired_hz: f64) {
 }
 
 /// Enable or disable an external DisplayPort output (`DP-1`, `DP-2`, etc.).
-pub fn set_output_power(output_name: &str, enable: bool) {
+pub(crate) fn build_output_power_json(output_name: &str, enable: bool) -> Option<String> {
+    if output_name.is_empty() || output_name.len() > 64 {
+        return None;
+    }
+    let name_js = serde_json::to_string(output_name).ok()?;
     let act = if enable { "\"On\"" } else { "\"Off\"" };
-    enqueue_niri_json(format!(
-        "{{\"Output\":{{\"output\":\"{output_name}\",\"action\":{act}}}}}"
-    ));
+    Some(format!("{{\"Output\":{{\"output\":{name_js},\"action\":{act}}}}}"))
+}
+
+pub fn set_output_power(output_name: &str, enable: bool) {
+    if let Some(js) = build_output_power_json(output_name, enable) {
+        enqueue_niri_json(js);
+    }
 }
 
 pub fn power_off_monitors() {
@@ -809,6 +861,29 @@ fn handle_event_line(snap: &mut NiriSnapshot, line: &str) -> (bool, bool) {
     (false, false)
 }
 
+#[cfg(test)]
+mod g25_fix_01_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_line_drains_oversized_frame_and_escapes_output_json() {
+        let mut raw = b"x".repeat(512);
+        raw.extend_from_slice(b"\n{\"ConfigLoaded\":{}}\n");
+        let mut cur = std::io::Cursor::new(raw);
+        let mut out = String::new();
+        assert!(read_bounded_niri_line(&mut cur, &mut out, 128).is_err());
+        assert!(read_bounded_niri_line(&mut cur, &mut out, 128).is_ok());
+        assert_eq!(out.trim(), r#"{"ConfigLoaded":{}}"#);
+
+        let js = build_output_power_json("DP-1\",\"inject\":1", true).expect("json");
+        let parsed: Value = serde_json::from_str(&js).expect("valid escaped json");
+        assert_eq!(parsed["Output"]["output"], "DP-1\",\"inject\":1");
+        assert!(build_dsi_transform_json("Normal").is_some());
+        assert!(build_dsi_transform_json("Evil\"}").is_none());
+        assert_eq!(sanitize_pct(f64::NAN, 18.0, 100.0, 50.0), 50.0);
+    }
+}
+
 pub fn spawn_niri_listener(shared: Arc<Mutex<NiriSnapshot>>, wakeup_fd: Option<i32>) {
     std::thread::Builder::new()
         .name("tb520fu-niri-ipc".into())
@@ -846,7 +921,7 @@ pub fn spawn_niri_listener(shared: Arc<Mutex<NiriSnapshot>>, wakeup_fd: Option<i
                 let mut reader = BufReader::new(stream);
                 let mut line = String::new();
                 let mut last_wd_vis: Option<bool> = None;
-                while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                while read_bounded_niri_line(&mut reader, &mut line, MAX_NIRI_LINE_BYTES).is_ok_and(|n| n > 0) {
                     let (changed, need_dp, wd_vis) = {
                         let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
                         let (ch, nd) = handle_event_line(&mut st, line.trim());
@@ -870,8 +945,201 @@ pub fn spawn_niri_listener(shared: Arc<Mutex<NiriSnapshot>>, wakeup_fd: Option<i
                 }
 
                 shared.lock().unwrap_or_else(|e| e.into_inner()).connected = false;
+                if last_wd_vis == Some(true) {
+                    crate::sys_state::set_waydroid_active(false);
+                }
+                wake();
                 std::thread::sleep(Duration::from_secs(2));
             }
         })
         .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waydroid_visibility_matches_focused_floating_and_adjacent_zui_columns() {
+        let mut snap = NiriSnapshot {
+            connected: true,
+            workspaces: vec![
+                WorkspaceInfo { id: 10, idx: 1, output: "DSI-1".into(), is_active: true, is_focused: true },
+                WorkspaceInfo { id: 20, idx: 2, output: "DSI-1".into(), is_active: false, is_focused: false },
+            ],
+            windows: vec![
+                WindowInfo { id: 1, app_id: "foot".into(), workspace_id: Some(10), is_focused: true, col_index: Some(2), ..Default::default() },
+                WindowInfo { id: 2, app_id: "zui.com.tencent.mm".into(), workspace_id: Some(10), col_index: Some(4), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert!(!snap.is_waydroid_visible(), "2 columns away must count as off-screen");
+        snap.windows[1].col_index = Some(3);
+        assert!(snap.is_waydroid_visible(), "adjacent zui.* column must boost Waydroid");
+        snap.windows[1].workspace_id = Some(20);
+        assert!(!snap.is_waydroid_visible(), "inactive workspace must not boost Waydroid");
+        snap.windows[1].workspace_id = Some(10);
+        snap.windows[1].col_index = None;
+        snap.windows[1].is_floating = true;
+        snap.windows[1].app_id = "io.waydroid.Session".into();
+        assert!(snap.is_waydroid_visible(), "floating Waydroid on active workspace is visible");
+        snap.windows[0].is_focused = false;
+        snap.windows[1].is_floating = false;
+        snap.windows[1].is_focused = true;
+        snap.windows[1].app_id = "Waydroid".into();
+        assert!(snap.is_waydroid_visible());
+    }
+
+    #[test]
+    fn workspace_dots_collapses_trailing_empty_and_appends_ring() {
+        let (dots0, trail0) = NiriSnapshot::default().workspace_dots("DSI-1");
+        assert_eq!(dots0, vec![(1, true, false), (2, false, true)]);
+        assert_eq!(trail0, 2);
+
+        let snap_multi = NiriSnapshot {
+            workspaces: vec![
+                WorkspaceInfo { id: 1, idx: 1, output: "DSI-1".into(), is_active: true, is_focused: true },
+                WorkspaceInfo { id: 2, idx: 2, output: "DSI-1".into(), is_active: false, is_focused: false },
+                WorkspaceInfo { id: 3, idx: 3, output: "DSI-1".into(), is_active: false, is_focused: false },
+                WorkspaceInfo { id: 9, idx: 1, output: "DP-1".into(), is_active: true, is_focused: false },
+            ],
+            windows: vec![WindowInfo { id: 100, workspace_id: Some(1), ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(snap_multi.workspace_dots("DSI-1"), (vec![(1, true, false), (2, false, true)], 2));
+
+        let snap_occ = NiriSnapshot {
+            workspaces: vec![
+                WorkspaceInfo { id: 1, idx: 1, output: "DSI-1".into(), is_active: true, is_focused: true },
+                WorkspaceInfo { id: 2, idx: 2, output: "DSI-1".into(), is_active: false, is_focused: false },
+            ],
+            windows: vec![WindowInfo { id: 101, workspace_id: Some(2), ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(
+            snap_occ.workspace_dots("DSI-1"),
+            (vec![(1, true, false), (2, false, false), (3, false, true)], 3)
+        );
+    }
+
+    #[test]
+    fn columns_of_stacks_rows_top_to_bottom_and_excludes_floating() {
+        let snap = NiriSnapshot {
+            windows: vec![
+                WindowInfo { id: 10, app_id: "top".into(), title: "Top".into(), workspace_id: Some(5), col_index: Some(1), row_index: Some(2), tile_width: 80.0, tile_height: 40.0, is_focused: true, ..Default::default() },
+                WindowInfo { id: 11, app_id: "first".into(), title: "First".into(), workspace_id: Some(5), col_index: Some(1), row_index: Some(1), tile_width: 720.0, tile_height: 440.0, is_focused: false, ..Default::default() },
+                WindowInfo { id: 12, app_id: "float".into(), workspace_id: Some(5), is_floating: true, col_index: Some(1), ..Default::default() },
+                WindowInfo { id: 13, app_id: "unplaced".into(), workspace_id: Some(5), col_index: None, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let cols = snap.columns_of(5);
+        assert_eq!(cols.len(), 1);
+        assert_eq!(cols[0].width, 720.0);
+        assert!(cols[0].focused && cols[0].primary_win_id == 10);
+        assert_eq!(cols[0].stack_windows, vec![(11, 440.0, false), (10, 80.0, true)]);
+    }
+
+    #[test]
+    fn primary_output_and_active_workspace_fallback_order() {
+        let mut snap = NiriSnapshot::default();
+        assert_eq!(snap.primary_output_name(), "DSI-1");
+        assert!(snap.active_workspace_on("DSI-1").is_none());
+        snap.workspaces = vec![
+            WorkspaceInfo { id: 1, idx: 1, output: "DSI-1".into(), is_active: true, is_focused: false },
+            WorkspaceInfo { id: 2, idx: 1, output: "DP-1".into(), is_active: true, is_focused: true },
+        ];
+        assert_eq!(snap.primary_output_name(), "DP-1");
+        assert_eq!(snap.active_workspace_on("DSI-1").map(|w| w.id), Some(1));
+        assert_eq!(snap.active_workspace_on("HDMI-A-1").map(|w| w.id), Some(2));
+    }
+
+    #[test]
+    fn handle_event_line_full_lifecycle_and_malformed_json() {
+        let mut snap = NiriSnapshot::default();
+        assert_eq!(handle_event_line(&mut snap, ""), (false, false));
+        assert_eq!(handle_event_line(&mut snap, "{not json"), (false, false));
+        assert_eq!(handle_event_line(&mut snap, r#"{"UnknownEvent":{}}"#), (false, false));
+
+        let ws_ev = r#"{"WorkspacesChanged":{"workspaces":[{"id":1,"idx":1,"output":"DSI-1","is_active":true,"is_focused":true},{"id":2,"idx":2,"output":"DSI-1","is_active":false,"is_focused":false},{"id":3,"idx":1,"output":"DP-1","is_active":true,"is_focused":false}]}}"#;
+        assert_eq!(handle_event_line(&mut snap, ws_ev), (true, true));
+        assert_eq!(handle_event_line(&mut snap, r#"{"WorkspaceActivated":{"id":2,"focused":true}}"#), (true, false));
+        assert!(!snap.workspaces[0].is_active && snap.workspaces[1].is_active && snap.workspaces[2].is_active);
+
+        let win_ev = r#"{"WindowsChanged":{"windows":[{"id":41,"title":"Term","app_id":"foot","workspace_id":2,"is_focused":true,"is_floating":false,"layout":{"pos_in_scrolling_layout":[1,1],"tile_pos_in_workspace_view":[12.0,12.0],"tile_size":[700.0,880.0]}}]}}"#;
+        assert_eq!(handle_event_line(&mut snap, win_ev), (true, false));
+        let open_ev = r#"{"WindowOpenedOrChanged":{"window":{"id":42,"title":"Web","app_id":"firefox","workspace_id":2,"is_focused":true,"layout":{"pos_in_scrolling_layout":[2,1],"tile_size":[740.0,880.0]}}}}"#;
+        assert_eq!(handle_event_line(&mut snap, open_ev), (true, false));
+        assert!(!snap.windows[0].is_focused && snap.focused_window().map(|w| w.id) == Some(42));
+
+        let lay_ev = r#"{"WindowLayoutsChanged":{"changes":[[42,{"pos_in_scrolling_layout":null,"tile_size":[640.0,480.0]}]]}}"#;
+        assert_eq!(handle_event_line(&mut snap, lay_ev), (true, false));
+        let w42 = snap.windows.iter().find(|w| w.id == 42).expect("win 42");
+        assert!(w42.is_floating && w42.col_index.is_none() && w42.tile_width == 640.0);
+
+        assert_eq!(handle_event_line(&mut snap, r#"{"WindowFocusChanged":{"id":null}}"#), (true, false));
+        assert!(snap.focused_window().is_none());
+        assert_eq!(handle_event_line(&mut snap, r#"{"OverviewOpenedOrClosed":{"is_open":true}}"#), (true, false));
+        assert!(snap.overview);
+        assert_eq!(handle_event_line(&mut snap, r#"{"WindowClosed":{"id":41}}"#), (true, false));
+        assert_eq!(snap.windows.len(), 1);
+        assert_eq!(handle_event_line(&mut snap, r#"{"ConfigLoaded":{"failed":false}}"#), (true, true));
+    }
+
+    #[test]
+    fn parse_window_handles_missing_id_and_partial_layout_arrays() {
+        let missing_id: Value = serde_json::from_str(r#"{"title":"NoId"}"#).expect("json");
+        assert!(parse_window(&missing_id).is_none());
+        let partial: Value = serde_json::from_str(
+            r#"{"id":7,"layout":{"pos_in_scrolling_layout":[3],"tile_pos_in_workspace_view":[10.0]}}"#,
+        ).expect("json");
+        let w = parse_window(&partial).expect("valid window");
+        assert_eq!((w.col_index, w.row_index, w.tile_pos), (Some(3), None, None));
+        assert_eq!((w.tile_width, w.tile_height), (600.0, 960.0));
+    }
+
+    #[test]
+    fn try_persistent_niri_reuses_live_pair_and_clears_on_peer_eof() {
+        let (a, mut b) = UnixStream::pair().expect("unix pair");
+        let r = BufReader::new(a.try_clone().expect("clone"));
+        let mut conn = Some((a, r));
+        let peer = std::thread::spawn(move || {
+            let mut br = BufReader::new(b.try_clone().expect("clone"));
+            let mut req = String::new();
+            br.read_line(&mut req).expect("read req");
+            assert_eq!(req, "{\"Action\":{\"ToggleOverview\":{}}}\n");
+            b.write_all(b"\"Handled\"\n").expect("write reply");
+            b.flush().expect("flush");
+        });
+        try_persistent_niri(&mut conn, r#"{"Action":{"ToggleOverview":{}}}"#);
+        assert!(conn.is_some());
+        peer.join().expect("peer join");
+        try_persistent_niri(&mut conn, r#"{"Action":{"ToggleOverview":{}}}"#);
+        assert!(conn.is_none());
+    }
+
+    #[test]
+    fn coalesced_resize_clamps_bounds_safely() {
+        set_column_width_pct(5.0);
+        set_window_height_pct(Some(9), 150.0);
+        if let Some(m) = COALESCE_RESIZE.get() {
+            let g = m.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cw) = g.col_width_pct {
+                assert!((18.0..=100.0).contains(&cw));
+            }
+            if let Some((_, wh)) = g.win_height {
+                assert!((18.0..=85.0).contains(&wh));
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_dots_high_index_preserves_monotonic_trailing_slot() {
+        let snap = NiriSnapshot {
+            workspaces: vec![WorkspaceInfo { id: 99, idx: 300, output: "DSI-1".into(), is_active: true, is_focused: true }],
+            ..Default::default()
+        };
+        let (dots, trailing) = snap.workspace_dots("DSI-1");
+        assert_eq!((trailing, dots.last().copied()), (301, Some((301, false, true))));
+    }
 }

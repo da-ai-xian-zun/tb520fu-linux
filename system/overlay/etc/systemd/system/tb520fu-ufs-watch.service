@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=TB520FU Passive UFS Suspend/Resume Watchdog (tmpfs log + USB-only zero-disk dump)
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/ufs-watch.sh
+Restart=on-failure
+RestartSec=5
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 [Unit]
 Description=TB520FU Hardware Safety Supervisor (Power Key, Lid, Qi Stylus Coil, 90% Battery Bypass, S3)
 After=systemd-udevd.service dbus.service systemd-logind.service systemd-backlight@backlight:ktz8866-backlight.service
@@ -15,6 +16,7 @@ OOMScoreAdjust=-900
 # Note: Do NOT enable ProtectHome=yes — systemd also makes /run/user inaccessible,
 # which blocks Niri IPC (/run/user/<uid>/niri.*.sock) used by fix_dark_boot()
 # and power-key / lid blanking!
+NoNewPrivileges=yes
 InaccessiblePaths=/root
 PrivateTmp=yes
 ProtectKernelModules=yes

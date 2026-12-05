@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! SNI system tray (Wave 1 #2): `org.kde.StatusNotifierWatcher` + host +
+//! SNI system tray: `org.kde.StatusNotifierWatcher` + host +
 //! `com.canonical.dbusmenu` client on a dedicated D-Bus thread (zero fork,
 //! zero polling), rendering resident icons into the 36px top bar and their
 //! menus as an anchored liquid-glass popup on the tools layer.
@@ -293,13 +293,19 @@ pub fn resolve_tray_icon(icon_name: &str, icon_theme_path: &str, id: &str) -> Op
         return None;
     }
     let direct = std::path::Path::new(name);
-    if (direct.is_absolute() || name.contains('/')) && direct.is_file() {
+    let has_parent_traversal = direct
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    if has_parent_traversal {
+        return None;
+    }
+    if direct.is_absolute() && direct.is_file() {
         if let Some(ic) = crate::sys_state::load_icon_file_128(direct) {
             return Some(ic);
         }
     }
     let tpath = icon_theme_path.trim();
-    if !tpath.is_empty() {
+    if !tpath.is_empty() && !direct.is_absolute() {
         let base = std::path::Path::new(tpath);
         if base.is_dir() {
             for p in [
@@ -361,6 +367,9 @@ fn prop_i32(props: &HashMap<String, Value<'_>>, key: &str, default: i32) -> i32 
 fn prop_bytes(props: &HashMap<String, Value<'_>>, key: &str) -> Option<Vec<u8>> {
     match unwrapped(props.get(key)?) {
         Value::Array(arr) => {
+            if arr.len() > 512 * 512 * 4 {
+                return None;
+            }
             let mut out = Vec::with_capacity(arr.len());
             for v in arr.iter() {
                 match v {
@@ -375,18 +384,24 @@ fn prop_bytes(props: &HashMap<String, Value<'_>>, key: &str) -> Option<Vec<u8>> 
 }
 
 /// Tolerate variant-wrapped fields from odd implementations.
-fn unwrapped<'a, 'b>(v: &'a Value<'b>) -> &'a Value<'b> {
-    match v {
-        Value::Value(inner) => unwrapped(inner),
-        _ => v,
+fn unwrapped<'a, 'b>(mut v: &'a Value<'b>) -> &'a Value<'b> {
+    while let Value::Value(inner) = v {
+        v = inner;
     }
+    v
 }
 
 const MAX_MENU_DEPTH: usize = 8;
 const MAX_MENU_CHILDREN: usize = 256;
+const MAX_MENU_TOTAL_NODES: usize = 512;
 
-fn parse_node_depth(v: &Value<'_>, depth: usize) -> Option<MenuNode> {
-    if depth >= MAX_MENU_DEPTH {
+fn parse_node_depth(
+    v: &Value<'_>,
+    depth: usize,
+    rem_nodes: &mut usize,
+    ancestor_ids: &mut std::collections::HashSet<i32>,
+) -> Option<MenuNode> {
+    if depth >= MAX_MENU_DEPTH || *rem_nodes == 0 {
         return None;
     }
     let Value::Structure(st) = unwrapped(v) else {
@@ -400,6 +415,10 @@ fn parse_node_depth(v: &Value<'_>, depth: usize) -> Option<MenuNode> {
         Value::I32(i) => *i,
         _ => return None,
     };
+    if !ancestor_ids.insert(id) {
+        return None;
+    }
+    *rem_nodes -= 1;
     let props: HashMap<String, Value<'_>> = match unwrapped(&fields[1]) {
         Value::Dict(d) => d
             .iter()
@@ -410,18 +429,19 @@ fn parse_node_depth(v: &Value<'_>, depth: usize) -> Option<MenuNode> {
             .collect(),
         _ => HashMap::new(),
     };
-    let children = if depth + 1 < MAX_MENU_DEPTH {
+    let children = if depth + 1 < MAX_MENU_DEPTH && *rem_nodes > 0 {
         match unwrapped(&fields[2]) {
             Value::Array(arr) => arr
                 .iter()
                 .take(MAX_MENU_CHILDREN)
-                .filter_map(|c| parse_node_depth(c, depth + 1))
+                .filter_map(|c| parse_node_depth(c, depth + 1, rem_nodes, ancestor_ids))
                 .collect(),
             _ => Vec::new(),
         }
     } else {
         Vec::new()
     };
+    ancestor_ids.remove(&id);
     let kind = if prop_str(&props, "type") == Some("separator") {
         MenuKind::Separator
     } else if prop_str(&props, "children-display") == Some("submenu") || !children.is_empty() {
@@ -463,9 +483,11 @@ fn parse_node_depth(v: &Value<'_>, depth: usize) -> Option<MenuNode> {
 }
 
 pub fn parse_menu_children(vals: &[OwnedValue]) -> Vec<MenuNode> {
+    let mut rem_nodes = MAX_MENU_TOTAL_NODES;
+    let mut seen_ids = std::collections::HashSet::new();
     vals.iter()
         .take(MAX_MENU_CHILDREN)
-        .filter_map(|ov| parse_node_depth(ov, 0))
+        .filter_map(|ov| parse_node_depth(ov, 0, &mut rem_nodes, &mut seen_ids))
         .collect()
 }
 

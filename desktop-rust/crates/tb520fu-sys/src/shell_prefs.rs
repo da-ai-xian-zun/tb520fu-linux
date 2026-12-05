@@ -275,24 +275,40 @@ fn parse_s(s: &str) -> String {
     serde_json::from_str::<String>(s).unwrap_or_else(|_| s.trim_matches('"').to_string())
 }
 
+fn parse_preset_tokens_str(s: &str) -> Option<Vec<u16>> {
+    let inner = s.trim();
+    let body = if inner.starts_with('[') || inner.ends_with(']') {
+        let stripped = inner.strip_prefix('[')?.strip_suffix(']')?;
+        if stripped.contains('[') || stripped.contains(']') {
+            return None;
+        }
+        stripped
+    } else {
+        if inner.contains('[') || inner.contains(']') {
+            return None;
+        }
+        inner
+    };
+    body.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            let num_part = t.strip_suffix('%').unwrap_or(t);
+            if num_part.is_empty() || !num_part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            num_part.parse::<u16>().ok()
+        })
+        .collect()
+}
+
 pub fn parse_width_presets_input(raw: &str) -> Option<Vec<u8>> {
     let trimmed = raw.trim();
     let nums: Vec<u16> = if let Ok(v) = serde_json::from_str::<Vec<u16>>(trimmed) {
         v
     } else if let Ok(s) = serde_json::from_str::<String>(trimmed) {
-        s.split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|t| !t.is_empty())
-            .map(|t| t.trim_end_matches('%').parse::<u16>())
-            .collect::<Result<Vec<u16>, _>>()
-            .ok()?
+        parse_preset_tokens_str(&s)?
     } else {
-        trimmed
-            .trim_matches(|c| c == '[' || c == ']')
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|t| !t.is_empty())
-            .map(|t| t.trim_end_matches('%').parse::<u16>())
-            .collect::<Result<Vec<u16>, _>>()
-            .ok()?
+        parse_preset_tokens_str(trimmed)?
     };
     let mut cleaned: Vec<u8> = nums.into_iter().map(|n| n.clamp(20, 100) as u8).collect();
     cleaned.sort_unstable();
@@ -305,6 +321,13 @@ pub fn parse_width_presets_input(raw: &str) -> Option<Vec<u8>> {
 
 pub fn parse_hm_minutes(hm: &str) -> Option<u16> {
     let (h_s, m_s) = hm.trim().split_once(':')?;
+    if h_s.len() != 2
+        || m_s.len() != 2
+        || !h_s.bytes().all(|b| b.is_ascii_digit())
+        || !m_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
     let h: u16 = h_s.parse().ok()?;
     let m: u16 = m_s.parse().ok()?;
     if h >= 24 || m >= 60 {
@@ -314,6 +337,9 @@ pub fn parse_hm_minutes(hm: &str) -> Option<u16> {
 }
 
 pub fn is_hm_in_window(now_mins: u16, start_hm: &str, end_hm: &str) -> bool {
+    if now_mins >= 24 * 60 {
+        return false;
+    }
     let Some(s) = parse_hm_minutes(start_hm) else {
         return false;
     };
@@ -539,4 +565,84 @@ pub async fn send_test_notification(conn: &zbus::Connection) -> bool {
     )
     .await
     .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REAL_CONFIG_TOML: &str = include_str!("testdata/config.toml");
+
+    #[test]
+    fn parse_bool_pref_covers_valid_whitespace_and_invalid() {
+        // 构造样例：合法布尔字面量、JSON 引号包裹与首尾空白
+        for t in ["true", "1", "\"true\"", "  true \n", "\t1 "] {
+            assert_eq!(parse_bool_pref(t), Some(true), "expected true for {t:?}");
+        }
+        for f in ["false", "0", "\"false\"", " false\n", " 0 "] {
+            assert_eq!(parse_bool_pref(f), Some(false), "expected false for {f:?}");
+        }
+        // 构造样例：大小写变体、引号数字与非法文本
+        for bad in ["", "   ", "TRUE", "False", "\"1\"", "\"0\"", "\" true \"", "yes", "no", "2", "-1"] {
+            assert_eq!(parse_bool_pref(bad), None, "expected None for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_width_presets_input_covers_formats_clamping_and_suspects() {
+        // 平板真实样本：config.toml 默认列宽档位转 CSV 后可无损往返解析
+        let real_dto = ShellPrefsDto::from_unified(&config::parse_config_str(REAL_CONFIG_TOML).unwrap());
+        assert_eq!(parse_width_presets_input(&real_dto.presets_csv()), Some(vec![33, 50, 67, 100]));
+
+        // 构造样例：JSON 数组、JSON 百分比字符串、乱序去重、2..=5 数量边界与 20..=100 限幅
+        assert_eq!(parse_width_presets_input("[100, 50, 33, 50]"), Some(vec![33, 50, 100]));
+        assert_eq!(parse_width_presets_input("\"25%, 50%, 75%, 100%\""), Some(vec![25, 50, 75, 100]));
+        assert_eq!(parse_width_presets_input("20 100"), Some(vec![20, 100]));
+        assert_eq!(parse_width_presets_input("5, 40, 60, 80, 500"), Some(vec![20, 40, 60, 80, 100]));
+
+        // 构造样例：不足 2 档（含限幅后合并为 1 档）、超 5 档、负数/小数/溢出/非数字
+        for bad in ["", "[]", "[50]", "[10, 15]", "20,30,40,50,60,70", "-20,50", "33.5,50", "70000,50", "abc,50"] {
+            assert_eq!(parse_width_presets_input(bad), None, "expected None for {bad:?}");
+        }
+
+        // 构造样例：JSON 字符串内的成对方括号可正常解析，非对称/多重括号与多重百分号严格拒绝
+        assert_eq!(parse_width_presets_input("\"[33, 50]\""), Some(vec![33, 50]));
+        assert_eq!(parse_width_presets_input("[[[33%%%, 50"), None);
+        assert_eq!(parse_width_presets_input("[33, 50"), None);
+    }
+
+    #[test]
+    fn hm_minutes_and_window_cover_overnight_real_config_and_suspects() {
+        // 平板真实样本：config.toml 勿扰时段 23:00 -> 07:30 跨午夜判定
+        let real_cfg = config::parse_config_str(REAL_CONFIG_TOML).unwrap();
+        let (s, e) = (&real_cfg.notifications.dnd_start, &real_cfg.notifications.dnd_end);
+        assert_eq!(parse_hm_minutes(s), Some(23 * 60));
+        assert_eq!(parse_hm_minutes(e), Some(7 * 60 + 30));
+        assert!(!is_hm_in_window(22 * 60 + 59, s, e));
+        assert!(is_hm_in_window(23 * 60, s, e));
+        assert!(is_hm_in_window(0, s, e));
+        assert!(is_hm_in_window(7 * 60 + 29, s, e));
+        assert!(!is_hm_in_window(7 * 60 + 30, s, e));
+
+        // 构造样例：22:00-07:00 跨午夜窗、日间窗、起止相等、边界 00:00/23:59 与非法时间（含 24:00）
+        assert_eq!(parse_hm_minutes("00:00"), Some(0));
+        assert_eq!(parse_hm_minutes("23:59"), Some(1439));
+        for bad in ["", "24:00", "24:01", "12:60", "-1:00", "12:-5", "1200", "12:30:00", "12: 30"] {
+            assert_eq!(parse_hm_minutes(bad), None, "expected None for {bad:?}");
+        }
+        assert!(is_hm_in_window(22 * 60, "22:00", "07:00"));
+        assert!(is_hm_in_window(6 * 60 + 59, "22:00", "07:00"));
+        assert!(!is_hm_in_window(7 * 60, "22:00", "07:00"));
+        assert!(is_hm_in_window(9 * 60, "09:00", "17:00"));
+        assert!(!is_hm_in_window(17 * 60, "09:00", "17:00"));
+        assert!(!is_hm_in_window(22 * 60, "22:00", "22:00"));
+        assert!(!is_hm_in_window(100, "24:00", "07:00"));
+        assert!(!is_hm_in_window(100, "22:00", "24:00"));
+
+        // 构造样例：严格要求两位无符号 HH:MM，并对 now_mins >= 1440 越界分钟数返回 false
+        assert_eq!(parse_hm_minutes("7:5"), None);
+        assert_eq!(parse_hm_minutes("+7:+5"), None);
+        assert!(!is_hm_in_window(1440, "22:00", "07:00"));
+        assert!(!is_hm_in_window(u16::MAX, "22:00", "07:00"));
+    }
 }

@@ -47,7 +47,10 @@ impl ScreenRecorder {
                 return Ok(p.clone());
             }
         }
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|h| !h.trim().is_empty() && h != "/tmp")
+            .ok_or_else(|| "拒绝使用不安全的 HOME 目录录屏".to_string())?;
         let dir = PathBuf::from(home).join("Videos");
         fs::create_dir_all(&dir).map_err(|e| format!("mkdir ~/Videos: {e}"))?;
 
@@ -57,8 +60,8 @@ impl ScreenRecorder {
             libc::time(&mut now);
             libc::localtime_r(&now, &mut tm);
         }
-        let fname = format!(
-            "Record_{:04}{:02}{:02}_{:02}{:02}{:02}.mp4",
+        let stem = format!(
+            "Record_{:04}{:02}{:02}_{:02}{:02}{:02}",
             tm.tm_year + 1900,
             tm.tm_mon + 1,
             tm.tm_mday,
@@ -66,7 +69,12 @@ impl ScreenRecorder {
             tm.tm_min,
             tm.tm_sec
         );
-        let out_path = dir.join(fname);
+        let mut out_path = dir.join(format!("{stem}.mp4"));
+        let mut seq = 1u32;
+        while out_path.symlink_metadata().is_ok() {
+            out_path = dir.join(format!("{stem}_{seq}.mp4"));
+            seq += 1;
+        }
 
         let bin = if std::path::Path::new("/usr/bin/wf-recorder").is_file() {
             "/usr/bin/wf-recorder"
@@ -75,7 +83,6 @@ impl ScreenRecorder {
         };
         let child = Command::new(bin)
             .args([
-                "-y",
                 "-r",
                 "60",
                 "-c",

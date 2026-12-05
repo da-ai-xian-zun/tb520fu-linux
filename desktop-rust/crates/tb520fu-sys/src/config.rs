@@ -511,15 +511,51 @@ pub struct ShortcutsSection {
 }
 
 /// Light combo grammar check; `niri validate` is the final gate.
-pub fn is_valid_combo(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 48
-        && s.split('+').all(|tok| {
-            !tok.is_empty() && tok.chars().all(|c| c.is_ascii_alphanumeric())
-        })
+fn is_bare_modifier_token(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "mod"
+            | "super"
+            | "win"
+            | "ctrl"
+            | "control"
+            | "shift"
+            | "alt"
+            | "mod3"
+            | "mod5"
+            | "iso_level3_shift"
+            | "iso_level5_shift"
+    )
 }
 
-/// Top-bar status cluster visibility switches (Wave 2).
+pub fn is_valid_combo(s: &str) -> bool {
+    if s.is_empty() || s.len() > 48 {
+        return false;
+    }
+    let parts: Vec<&str> = s.split('+').collect();
+    if !parts.iter().all(|tok| {
+        !tok.is_empty()
+            && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && tok.bytes().any(|b| b.is_ascii_alphanumeric())
+    }) {
+        return false;
+    }
+    let Some((&key, mods)) = parts.split_last() else {
+        return false;
+    };
+    if is_bare_modifier_token(key) {
+        return false;
+    }
+    if !mods.iter().all(|m| is_bare_modifier_token(m)) {
+        return false;
+    }
+    if mods.is_empty() && key.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    true
+}
+
+/// Top-bar status cluster visibility switches.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TopbarSection {
@@ -804,7 +840,12 @@ impl UnifiedConfig {
             self.appearance.wallpaper = default_wallpaper();
         }
 
-        self.display.scale = self.display.scale.clamp(1.0, 3.0);
+        let raw_scale = if self.display.scale.is_finite() {
+            self.display.scale
+        } else {
+            default_scale()
+        };
+        self.display.scale = raw_scale.clamp(1.0, 3.0);
         self.display.hdr_peak_nits = self.display.hdr_peak_nits.clamp(650, 950);
         if !matches!(self.display.ext_position.as_str(), "left" | "above" | "right") {
             self.display.ext_position = default_ext_pos();
@@ -822,11 +863,21 @@ impl UnifiedConfig {
         self.window.gaps = self.window.gaps.min(64);
         self.window.corner_radius = self.window.corner_radius.min(48);
         self.window.border_width = self.window.border_width.min(12);
-        self.window.animation_speed = self.window.animation_speed.clamp(0.25, 3.0);
+        let raw_anim = if self.window.animation_speed.is_finite() {
+            self.window.animation_speed
+        } else {
+            default_animation_speed()
+        };
+        self.window.animation_speed = raw_anim.clamp(0.25, 3.0);
         if !is_hex_color(&self.window.border_color) {
             self.window.border_color = default_border_color();
         }
-        self.appearance.font_scale = self.appearance.font_scale.clamp(0.8, 1.4);
+        let raw_font = if self.appearance.font_scale.is_finite() {
+            self.appearance.font_scale
+        } else {
+            default_font_scale()
+        };
+        self.appearance.font_scale = raw_font.clamp(0.8, 1.4);
         self.shortcuts.overrides.retain(|k, v| {
             SHORTCUT_CATALOG.iter().any(|d| d.id == k) && (v.is_empty() || is_valid_combo(v))
         });
@@ -869,7 +920,12 @@ impl UnifiedConfig {
             "float" => "float".into(),
             _ => "dock".into(),
         };
-        self.osk.height_scale = self.osk.height_scale.clamp(0.75, 1.35);
+        let raw_hscale = if self.osk.height_scale.is_finite() {
+            self.osk.height_scale
+        } else {
+            default_height_scale()
+        };
+        self.osk.height_scale = raw_hscale.clamp(0.75, 1.35);
         if !matches!(self.osk.sound.as_str(), "std" | "soft" | "mech") {
             self.osk.sound = default_osk_sound();
         }
@@ -1052,6 +1108,7 @@ pub(crate) fn acquire_lock_file(lock_path: &Path) -> Option<FileLockGuard> {
     }
     let file = fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(lock_path)
@@ -1997,5 +2054,190 @@ mod tests {
         assert_eq!(final_cfg.display.hdr_peak_nits, 700 + ((per_worker - 1) as u16) * 5);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    const REAL_CONFIG_TOML: &str = include_str!("testdata/config.toml");
+
+    #[test]
+    fn parses_real_tablet_config_toml_and_fills_missing_defaults() {
+        // 平板真实样本：config.toml（含部分缺省新键如 font_scale、focus_ring、show_power_w、[shortcuts]）
+        let cfg = parse_config_str(REAL_CONFIG_TOML).expect("real config.toml must parse");
+        assert_eq!(cfg.appearance.skin, "glass-light");
+        assert_eq!(cfg.appearance.accent, "blue");
+        assert_eq!(cfg.appearance.font_scale, 1.0);
+        assert_eq!(cfg.display.scale, 2.0);
+        assert_eq!(cfg.display.hdr_peak_nits, 900);
+        assert_eq!(cfg.window.width_presets, vec![33, 50, 67, 100]);
+        assert!(cfg.window.focus_ring);
+        assert_eq!(cfg.window.border_color, "#3b82f6");
+        assert_eq!(cfg.control_center.tiles.len(), 9);
+        assert_eq!(cfg.control_center.tiles.last().map(String::as_str), Some("dark_mode"));
+        assert_eq!(cfg.notifications.seen_apps.len(), 6);
+        assert!(cfg.topbar.show_power_w);
+        assert!(cfg.topbar.show_battery_pct);
+        assert!(!cfg.topbar.show_seconds);
+        assert_eq!(cfg.input.corner_left, "quick_note");
+        assert!(cfg.shortcuts.overrides.is_empty());
+
+        // 构造样例：空文本全部回退默认值
+        assert_eq!(parse_config_str("").unwrap(), UnifiedConfig::default());
+    }
+
+    #[test]
+    fn parse_config_str_normalizes_invalid_values_and_rejects_bad_toml() {
+        // 构造样例：TOML 语法错误与类型不匹配必须返回 Err
+        assert!(parse_config_str("[appearance\nskin = \"glass-dark\"").is_err());
+        assert!(parse_config_str("[display]\nscale = \"huge\"").is_err());
+
+        // 构造样例：非法枚举、越界数值、非法颜色/快捷键/磁贴 ID 的归一化清洗
+        let dirty = r##"
+[appearance]
+skin = "neon-cyber"
+accent = "magenta"
+wallpaper = "   "
+font_scale = 9.5
+
+[display]
+scale = 99.0
+hdr_peak_nits = 100
+ext_position = "below"
+
+[window]
+width_presets = [10]
+center_focused_column = "diagonal"
+launch_mode = "floating"
+gaps = 999
+corner_radius = 999
+border_width = 99
+border_color = "rgb(1,2,3)"
+animation_speed = 0.01
+
+[control_center]
+tiles = ["unknown_tile", "dnd", "dnd", "torch"]
+
+[power]
+profile = "overclock"
+suspend_secs = -120
+
+[hardware]
+charge_limit = 20
+
+[notifications]
+lock_notif_mode = " leak "
+banner_timeout_ms = 10
+
+[input]
+tp_speed_pct = 250
+ime_trigger = "caps"
+corner_left = "hack"
+corner_right = "hack"
+
+[osk]
+mode = "SPLIT"
+height_scale = 9.0
+sound = "laser"
+sound_volume = 99
+haptic_level = 99
+
+[shortcuts.overrides]
+terminal = "Mod+Return"
+quit = ""
+close_window = "Mod+Q; spawn \"evil\""
+unknown_id = "Mod+Z"
+"##;
+        let c = parse_config_str(dirty).unwrap();
+        assert_eq!(c.appearance.skin, "glass-light");
+        assert_eq!(c.appearance.accent, "blue");
+        assert_eq!(c.appearance.wallpaper, "stock");
+        assert_eq!(c.appearance.font_scale, 1.4);
+        assert_eq!(c.display.scale, 3.0);
+        assert_eq!(c.display.hdr_peak_nits, 650);
+        assert_eq!(c.display.ext_position, "right");
+        assert_eq!(c.window.width_presets, vec![33, 50, 67, 100]);
+        assert_eq!(c.window.center_focused_column, "never");
+        assert_eq!(c.window.launch_mode, "new-col");
+        assert_eq!(c.window.gaps, 64);
+        assert_eq!(c.window.corner_radius, 48);
+        assert_eq!(c.window.border_width, 12);
+        assert_eq!(c.window.border_color, "#3b82f6");
+        assert_eq!(c.window.animation_speed, 0.25);
+        assert_eq!(c.control_center.tiles, vec!["dnd", "torch"]);
+        assert_eq!(c.power.profile, "balanced");
+        assert_eq!(c.power.suspend_secs, 0);
+        assert_eq!(c.hardware.charge_limit, 50);
+        assert_eq!(c.notifications.lock_notif_mode, "full");
+        assert_eq!(c.notifications.banner_timeout_ms, 1500);
+        assert_eq!(c.input.tp_speed_pct, 100);
+        assert_eq!(c.input.ime_trigger, "ctrl-space");
+        assert_eq!(c.input.corner_left, "quick_note");
+        assert_eq!(c.input.corner_right, "screenshot_annot");
+        assert_eq!(c.osk.mode, "split");
+        assert_eq!(c.osk.height_scale, 1.35);
+        assert_eq!(c.osk.sound, "std");
+        assert_eq!(c.osk.sound_volume, 10);
+        assert_eq!(c.osk.haptic_level, 5);
+        assert_eq!(c.shortcuts.overrides.get("terminal").map(String::as_str), Some("Mod+Return"));
+        assert_eq!(c.shortcuts.overrides.get("quit").map(String::as_str), Some(""));
+        assert!(!c.shortcuts.overrides.contains_key("close_window"));
+        assert!(!c.shortcuts.overrides.contains_key("unknown_id"));
+
+        // 构造样例：全非法磁贴列表回退默认 8 磁贴
+        let empty_tiles = parse_config_str("[control_center]\ntiles = [\"bad_id\"]\n").unwrap();
+        assert_eq!(empty_tiles.control_center.tiles, DEFAULT_CC_TILES);
+
+        // 构造样例：非有限浮点数（nan / inf / -inf）回退默认值后再限幅
+        let nan_cfg = parse_config_str(
+            "[display]\nscale = nan\n[window]\nanimation_speed = inf\n[appearance]\nfont_scale = -inf\n[osk]\nheight_scale = nan\n",
+        )
+        .unwrap();
+        assert_eq!(nan_cfg.display.scale, 2.0);
+        assert_eq!(nan_cfg.window.animation_speed, 1.0);
+        assert_eq!(nan_cfg.appearance.font_scale, 1.0);
+        assert_eq!(nan_cfg.osk.height_scale, 1.0);
+    }
+
+    #[test]
+    fn hex_color_and_shortcut_combo_validation() {
+        // 构造样例：is_hex_color 正常（3/6/8 位）、边界与非法输入
+        assert!(is_hex_color("#fff"));
+        assert!(is_hex_color("#3b82f6"));
+        assert!(is_hex_color("#FFFFFF1A"));
+        assert!(!is_hex_color(""));
+        assert!(!is_hex_color("#"));
+        assert!(!is_hex_color("3b82f6"));
+        assert!(!is_hex_color("#12"));
+        assert!(!is_hex_color("#1234"));
+        assert!(!is_hex_color("#12345"));
+        assert!(!is_hex_color("#1234567"));
+        assert!(!is_hex_color("#123456789"));
+        assert!(!is_hex_color("#12345g"));
+        assert!(!is_hex_color(" #3b82f6 "));
+        assert!(!is_hex_color("#3b82f6\"\n}"));
+
+        // 构造样例：is_valid_combo 目录默认值、48 字符长度边界与注入拦截
+        for def in SHORTCUT_CATALOG {
+            assert!(is_valid_combo(def.default_combo), "catalog combo {}", def.default_combo);
+        }
+        assert!(is_valid_combo(&"A".repeat(48)));
+        assert!(!is_valid_combo(&"A".repeat(49)));
+        assert!(!is_valid_combo(""));
+        assert!(!is_valid_combo("+Mod"));
+        assert!(!is_valid_combo("Mod+"));
+        assert!(!is_valid_combo("Mod++T"));
+        assert!(!is_valid_combo("Mod + T"));
+        assert!(!is_valid_combo("Mod+T; spawn \"id\""));
+        assert!(!is_valid_combo("Mod+T\n}"));
+        assert!(!is_valid_combo("Ctrl-Space"));
+
+        // 构造样例：带下划线的标准 XKB 键名放行，裸修饰符与无修饰符纯数字拒绝，Mod+数字工作区快捷键保持放行
+        assert!(is_valid_combo("Mod+Shift_L"));
+        assert!(is_valid_combo("Mod+KP_Enter"));
+        assert!(is_valid_combo("XF86AudioRaiseVolume"));
+        assert!(is_valid_combo("Mod+1"));
+        assert!(is_valid_combo("Mod+9"));
+        assert!(!is_valid_combo("12345"));
+        assert!(!is_valid_combo("Mod"));
+        assert!(!is_valid_combo("Mod+Shift"));
+        assert!(!is_valid_combo("___"));
     }
 }

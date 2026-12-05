@@ -1,0 +1,66 @@
+PipeWire 'pipewire-0' [1.6.9, debian@yoga-tb520fu, cookie:668422150]
+ └─ Clients:
+        33. pipewire                            [1.6.9, debian@yoga-tb520fu, pid:1242]
+        34. pipewire                            [1.6.9, debian@yoga-tb520fu, pid:1243]
+        35. WirePlumber                         [1.6.9, debian@yoga-tb520fu, pid:1241]
+        45. WirePlumber [export]                [1.6.9, debian@yoga-tb520fu, pid:1241]
+        82. xdg-desktop-portal                  [1.6.9, debian@yoga-tb520fu, pid:1523]
+        83. pactl                               [1.6.9, debian@yoga-tb520fu, pid:1621]
+        96. pactl                               [1.6.9, debian@yoga-tb520fu, pid:20276]
+       103. wpctl                               [1.6.9, debian@yoga-tb520fu, pid:286909]
+
+Audio
+ ├─ Devices:
+ │      50. Built-in Audio                      [alsa]
+ │  
+ ├─ Sinks:
+ │  *   54. Built-in Audio Speakers             [vol: 0.62 MUTED]
+ │  
+ ├─ Sources:
+ │  *   55. Built-in Audio Internal Microphones [vol: 1.00]
+ │  
+ ├─ Filters:
+ │    - filter-chain-1242-8                                         
+ │      36. tb520fu.speaker-protect                                      [Audio/Sink]
+ │      37. tb520fu.speaker-protect.out                                  [Stream/Output/Audio]
+ │  
+ └─ Streams:
+
+Video
+ ├─ Devices:
+ │      56. Iris Decoder                        [v4l2]
+ │      57. Iris Encoder                        [v4l2]
+ │      58. Qualcomm Camera Subsystem           [v4l2]
+ │      59. Qualcomm Camera Subsystem           [v4l2]
+ │      60. Qualcomm Camera Subsystem           [v4l2]
+ │      61. Qualcomm Camera Subsystem           [v4l2]
+ │      62. Qualcomm Camera Subsystem           [v4l2]
+ │      63. Qualcomm Camera Subsystem           [v4l2]
+ │      64. Qualcomm Camera Subsystem           [v4l2]
+ │      65. Qualcomm Camera Subsystem           [v4l2]
+ │      66. Qualcomm Camera Subsystem           [v4l2]
+ │      67. Qualcomm Camera Subsystem           [v4l2]
+ │      68. Qualcomm Camera Subsystem           [v4l2]
+ │      69. Qualcomm Camera Subsystem           [v4l2]
+ │      70. Qualcomm Camera Subsystem           [v4l2]
+ │      71. Qualcomm Camera Subsystem           [v4l2]
+ │      72. Qualcomm Camera Subsystem           [v4l2]
+ │      73. Qualcomm Camera Subsystem           [v4l2]
+ │      74. Qualcomm Camera Subsystem           [v4l2]
+ │      75. gc13a0                              [libcamera]
+ │      80. sc202cs                             [libcamera]
+ │      81. gc13a2                              [libcamera]
+ │  
+ ├─ Sinks:
+ │  
+ ├─ Sources:
+ │      90. 后置主摄                       
+ │      92. 后置微距                       
+ │  *   94. 前置摄像头                    
+ │  
+ ├─ Filters:
+ │  
+ └─ Streams:
+
+Settings
+ └─ Default Configured Devices:

@@ -1,0 +1,3 @@
+Event 'new' on client #861
+Event 'remove' on client #861
+Got SIGINT, exiting.

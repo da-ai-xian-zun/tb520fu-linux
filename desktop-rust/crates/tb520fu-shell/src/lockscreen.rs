@@ -261,6 +261,8 @@ pub struct Lockscreen {
     pub phys_shift_l: bool,
     pub phys_shift_r: bool,
     pub verifying: bool,
+    pub fail_streak: u32,
+    pub cooldown_until: Option<Instant>,
     pub error_msg: Option<(String, Instant)>,
 
     /// `0.0` = Stage 1 Glance Lockscreen; `1.0` = Stage 2 Blurred Liquid Glass Password Entry.
@@ -299,8 +301,35 @@ fn read_panel_dpms_on() -> bool {
 
 #[inline]
 fn zeroize_string(s: &mut String) {
-    unsafe { zeroize_bytes(s.as_bytes_mut()) };
-    s.clear();
+    unsafe {
+        let v = s.as_mut_vec();
+        let ptr = v.as_mut_ptr();
+        let cap = v.capacity();
+        for i in 0..cap {
+            std::ptr::write_volatile(ptr.add(i), 0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        v.set_len(0);
+    }
+}
+
+#[inline]
+fn pop_char_zeroized(s: &mut String) -> bool {
+    let Some((idx, _)) = s.char_indices().next_back() else {
+        return false;
+    };
+    unsafe {
+        let v = s.as_mut_vec();
+        zeroize_bytes(&mut v[idx..]);
+        v.set_len(idx);
+    }
+    true
+}
+
+impl Drop for Lockscreen {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.pw_buf);
+    }
 }
 
 impl Default for Lockscreen {
@@ -345,13 +374,15 @@ impl Lockscreen {
             locked: false,
             mode,
             phase: LockPhase::AuthPrompt,
-            pw_buf: String::new(),
+            pw_buf: String::with_capacity(128),
             show_pw: false,
             touch_osk_open: false,
             kbd_caps: false,
             phys_shift_l: false,
             phys_shift_r: false,
             verifying: false,
+            fail_streak: 0,
+            cooldown_until: None,
             error_msg: None,
             auth_reveal,
             error_shake,
@@ -525,7 +556,7 @@ impl Lockscreen {
                     }
                 }
                 OutgoingAction::DirectBackspace => {
-                    if !self.verifying && self.pw_buf.pop().is_some() {
+                    if !self.verifying && pop_char_zeroized(&mut self.pw_buf) {
                         self.error_msg = None;
                         changed = true;
                     }
@@ -574,14 +605,25 @@ impl Lockscreen {
                 match res {
                     Ok(()) => {
                         zeroize_string(&mut self.pw_buf);
+                        self.fail_streak = 0;
+                        self.cooldown_until = None;
                         self.error_msg = None;
                         osk.hide(false);
                         return (true, true);
                     }
                     Err(_msg) => {
                         zeroize_string(&mut self.pw_buf);
+                        self.fail_streak = self.fail_streak.saturating_add(1);
+                        let msg = if self.fail_streak >= 5 {
+                            let shift = (self.fail_streak - 5).min(3);
+                            let secs = (3u64 << shift).min(30);
+                            self.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+                            format!("尝试过多，请 {secs} 秒后再试")
+                        } else {
+                            "密码不正确，请重试".into()
+                        };
                         self.error_msg = Some((
-                            "密码不正确，请重试".into(),
+                            msg,
                             Instant::now() + Duration::from_millis(2400),
                         ));
                         self.error_shake.pos = 18.0;
@@ -692,6 +734,15 @@ impl Lockscreen {
     fn submit_password(&mut self) {
         if self.verifying || self.pw_buf.is_empty() {
             return;
+        }
+        if let Some(until) = self.cooldown_until {
+            let now = Instant::now();
+            if now < until {
+                let rem = (until - now).as_secs().max(1);
+                self.error_msg = Some((format!("请等待 {rem} 秒后再试"), until));
+                return;
+            }
+            self.cooldown_until = None;
         }
         let mut pw = self.pw_buf.clone();
         let mode = self.mode.clone();
@@ -2414,7 +2465,7 @@ impl Lockscreen {
         if evdev_code == 14 {
             if !self.verifying {
                 self.error_msg = None;
-                self.pw_buf.pop();
+                pop_char_zeroized(&mut self.pw_buf);
             }
             return true;
         }

@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::asr_client::{AsrClient, AsrClientMsg};
+
 use serde::{Deserialize, Serialize};
 use tb520fu_ui::canvas::RectF;
 use tb520fu_ui::color::{AccentColor, Palette, Skin};
@@ -310,6 +312,9 @@ pub struct OskState {
     gestures: HashMap<i32, ActiveGesture>,
     pub sound: SoundEngine,
     pub haptics: HapticEngine,
+    pub voice_active: bool,
+    pub voice_partial: String,
+    asr: AsrClient,
     pub outbox: Vec<OutgoingAction>,
 }
 
@@ -384,8 +389,95 @@ impl OskState {
             gestures: HashMap::new(),
             sound,
             haptics,
+            voice_active: false,
+            voice_partial: String::new(),
+            asr: AsrClient::new(None),
             outbox: Vec::new(),
         }
+    }
+
+    pub fn set_wakeup_fd(&mut self, wakeup_fd: Option<i32>) {
+        self.asr.set_wakeup_fd(wakeup_fd);
+    }
+
+    pub fn set_asr_socket_path(&mut self, path: Option<std::path::PathBuf>) {
+        self.asr.set_socket_path(path);
+    }
+
+    pub fn is_voice_connected(&self) -> bool {
+        self.asr.is_active()
+    }
+
+    pub fn stop_voice_input(&mut self) {
+        self.voice_active = false;
+        self.voice_partial.clear();
+        self.asr.stop();
+    }
+
+    /// Cancel active touch gestures and stop any ongoing voice recognition session.
+    pub fn cancel(&mut self) {
+        self.stop_voice_input();
+        let _ = self.on_touch_cancel();
+    }
+
+    /// Drain non-blocking ASR events from `tb520fu-asr.sock`; returns `true` when UI or outbox changed.
+    pub fn poll_asr(&mut self) -> bool {
+        if !self.asr.is_active() && !self.voice_active {
+            return false;
+        }
+        let msgs = self.asr.drain_messages();
+        if msgs.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for msg in msgs {
+            match msg {
+                AsrClientMsg::Partial { text, .. } => {
+                    if self.voice_active && self.voice_partial != text {
+                        self.voice_partial = text;
+                        changed = true;
+                    }
+                }
+                AsrClientMsg::Final { text, .. } => {
+                    if self.voice_active {
+                        self.voice_partial.clear();
+                        if !text.is_empty() {
+                            self.emit_committed_str(&text);
+                        }
+                        changed = true;
+                    }
+                }
+                AsrClientMsg::State { running, .. } => {
+                    if !running && self.voice_active && !self.asr.is_active() {
+                        self.voice_active = false;
+                        self.voice_partial.clear();
+                        changed = true;
+                    }
+                }
+                AsrClientMsg::ConnectFailed(_) => {
+                    self.stop_voice_input();
+                    self.show_toast("语音服务未就绪");
+                    changed = true;
+                }
+                AsrClientMsg::Error(err) => {
+                    self.stop_voice_input();
+                    let tip = if err.chars().count() > 28 {
+                        "语音识别异常，已停止".to_string()
+                    } else {
+                        format!("语音识别：{err}")
+                    };
+                    self.show_toast(tip);
+                    changed = true;
+                }
+                AsrClientMsg::Disconnected => {
+                    if self.voice_active {
+                        self.stop_voice_input();
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     pub fn composing(&self) -> bool {
@@ -409,6 +501,7 @@ impl OskState {
     /// Configure this in-process OSK instance for Lockscreen / Greeter password entry:
     /// locked to English ASCII (`Lang::En`), no Pinyin preedit, no clipboard/emoji panels, docked/split only.
     pub fn configure_password_mode(&mut self, enter_label: &'static str) {
+        self.stop_voice_input();
         self.lock_english = true;
         self.direct_text_sink = true;
         self.fcitx_online = false;
@@ -440,6 +533,9 @@ impl OskState {
         self.metrics = KbMetrics::compute(self.prefs.mode, self.prefs.hadj, self.screen_w, self.screen_h);
         self.keys = build_keys(self.prefs.mode, self.layout, self.lang, &self.metrics);
         self.gestures.clear();
+        self.shift_held = 0;
+        self.touch_pts.clear();
+        self.pinch_start_dist = None;
         self.bubbles.clear();
         self.alts = None;
         self.clear_pill = None;
@@ -482,10 +578,14 @@ impl OskState {
             }
             self.outbox.push(OutgoingAction::Fcitx(FcitxCmd::RequestHide));
         }
+        self.stop_voice_input();
         self.shown = false;
         self.forced_open = false;
         self.panel = PanelKind::None;
         self.gestures.clear();
+        self.shift_held = 0;
+        self.touch_pts.clear();
+        self.pinch_start_dist = None;
         self.bubbles.clear();
         self.alts = None;
         self.clear_pill = None;
@@ -515,7 +615,7 @@ impl OskState {
 
     /// Periodic tick (144Hz while animating or holding a key). Returns `(needs_redraw, needs_next_frame)`.
     pub fn tick(&mut self, dt: f32) -> (bool, bool) {
-        let mut redraw = false;
+        let mut redraw = self.poll_asr();
         let was_anim = self.slide_y.is_animating();
         let still_anim = self.slide_y.step(dt);
         if was_anim || still_anim {
@@ -1382,6 +1482,7 @@ impl OskState {
             self.shift_used = true;
         } else if self.shift == 1 {
             self.shift = 0;
+            self.last_shift_tap = None;
         }
         if self.use_internal_ime() {
             if self.lang == Lang::Zh
@@ -1658,7 +1759,14 @@ impl OskState {
             "layout" => self.open_panel(PanelKind::LayoutPicker),
             "voice" => {
                 self.sound.play(ClickKind::Tool);
-                self.show_toast("语音输入：请连接离线语音或麦克风服务");
+                if self.voice_active {
+                    self.stop_voice_input();
+                } else {
+                    self.panel = PanelKind::None;
+                    self.voice_active = true;
+                    self.voice_partial.clear();
+                    self.asr.start("mic");
+                }
             }
             "clip" => self.open_panel(PanelKind::Clipboard),
             "edit" => self.open_panel(PanelKind::TextEdit),
@@ -2413,5 +2521,557 @@ mod tests {
         assert!(!q.contains(gutter_x - osk.metrics.fpad, gutter_y - osk.metrics.fpad));
         assert!(osk.on_touch_down(2, gutter_x, gutter_y));
         let _ = osk.on_touch_up(2);
+    }
+
+    fn clean_dock_state(w: u32, h: u32) -> OskState {
+        let mut st = OskState::new(w, h);
+        st.prefs = OskPrefs::default();
+        st.lang = Lang::En;
+        st.layout = KbLayout::Main;
+        st.fcitx_online = true;
+        st.direct_text_sink = false;
+        st.rebuild_geometry();
+        st.shown = true;
+        st.slide_y.snap(0.0);
+        st.outbox.clear();
+        st
+    }
+
+    fn key_surf_center(st: &OskState, id: &str) -> (usize, f32, f32) {
+        let idx = st.keys.iter().position(|k| k.id == id).expect(id);
+        let (cx, cy) = st.keys[idx].rect.center();
+        (idx, st.metrics.fpad + cx, st.metrics.fpad + st.current_slide_offset() + cy)
+    }
+
+    fn tap_key(st: &mut OskState, slot: i32, id: &str) {
+        let (_, sx, sy) = key_surf_center(st, id);
+        assert!(st.on_touch_down(slot, sx, sy));
+        assert!(st.on_touch_up(slot));
+    }
+
+    #[test]
+    fn shift_single_tap_once_double_tap_capslock_and_unlock() {
+        let mut st = clean_dock_state(1472, 920);
+        assert_eq!(st.shift, 0);
+
+        // Single tap -> one-shot Shift (1), resets to 0 after one letter
+        tap_key(&mut st, 0, "shift");
+        assert_eq!(st.shift, 1);
+        assert_eq!(st.cap_of("a"), "A");
+        st.outbox.clear();
+        tap_key(&mut st, 0, "a");
+        assert_eq!(st.shift, 0);
+        assert!(matches!(
+            st.outbox.last(),
+            Some(OutgoingAction::Fcitx(FcitxCmd::TypeKey(k))) if k == "A"
+        ));
+
+        // Consuming one-shot Shift (`1`) in `type_letter` clears `last_shift_tap`, so tapping
+        // `Shift -> 'a' -> Shift` within 400ms enters a fresh one-shot Shift (`1`), not CapsLock (`2`).
+        tap_key(&mut st, 0, "shift");
+        assert_eq!(st.shift, 1);
+        tap_key(&mut st, 0, "i");
+        assert_eq!(st.shift, 0);
+
+        // Fresh double tap (after 400ms gap) -> 1 -> 2 (CapsLock), persists across multiple letters
+        st.last_shift_tap = None;
+        tap_key(&mut st, 0, "shift");
+        assert_eq!(st.shift, 1);
+        tap_key(&mut st, 0, "shift");
+        assert_eq!(st.shift, 2);
+        st.outbox.clear();
+        tap_key(&mut st, 0, "b");
+        tap_key(&mut st, 0, "c");
+        assert_eq!(st.shift, 2);
+        let typed: Vec<String> = st
+            .outbox
+            .iter()
+            .filter_map(|a| match a {
+                OutgoingAction::Fcitx(FcitxCmd::TypeKey(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typed, vec!["B", "C"]);
+
+        // Next tap on Shift exits CapsLock -> 0
+        tap_key(&mut st, 0, "shift");
+        assert_eq!(st.shift, 0);
+    }
+
+    #[test]
+    fn shift_chord_hold_types_uppercase_and_releases_cleanly() {
+        let mut st = clean_dock_state(1472, 920);
+        let (_, sh_x, sh_y) = key_surf_center(&st, "shift");
+        let (_, k_x, k_y) = key_surf_center(&st, "k");
+
+        assert!(st.on_touch_down(1, sh_x, sh_y));
+        assert_eq!(st.shift_held, 1);
+        st.outbox.clear();
+
+        assert!(st.on_touch_down(2, k_x, k_y));
+        assert!(st.on_touch_up(2));
+        assert!(st.on_touch_up(1));
+
+        assert_eq!(st.shift_held, 0);
+        assert_eq!(st.shift, 0, "chorded Shift must not leave one-shot active after release");
+        assert!(matches!(
+            st.outbox.first(),
+            Some(OutgoingAction::Fcitx(FcitxCmd::TypeKey(k))) if k == "K"
+        ));
+    }
+
+    #[test]
+    fn multitouch_two_thumb_rollover_and_concurrent_release_never_sticks_keys() {
+        let mut st = clean_dock_state(1472, 920);
+        let (h_idx, hx, hy) = key_surf_center(&st, "h");
+        let (i_idx, ix, iy) = key_surf_center(&st, "i");
+
+        assert!(st.on_touch_down(0, hx, hy));
+        assert!(st.is_key_down(h_idx));
+
+        // Second thumb lands on 'i' before 'h' lifts -> 'h' immediately commits via rollover
+        assert!(st.on_touch_down(1, ix, iy));
+        assert!(!st.is_key_down(h_idx));
+        assert!(st.is_key_down(i_idx));
+
+        assert!(st.on_touch_up(0));
+        assert!(st.on_touch_up(1));
+
+        for idx in 0..st.keys.len() {
+            assert!(!st.is_key_down(idx), "key {idx} stuck down");
+        }
+        assert!(st.gestures.is_empty() && st.bubbles.is_empty());
+
+        let typed: Vec<String> = st
+            .outbox
+            .iter()
+            .filter_map(|a| match a {
+                OutgoingAction::Fcitx(FcitxCmd::TypeKey(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typed, vec!["h", "i"]);
+    }
+
+    #[test]
+    fn flick_up_gesture_commits_top_hint_and_return_cancels_flick() {
+        let mut st = clean_dock_state(1472, 920);
+        let u = st.metrics.u;
+        let (_, qx, qy) = key_surf_center(&st, "q");
+
+        // Flick up past 24*u -> commits "1"
+        assert!(st.on_touch_down(0, qx, qy));
+        assert!(st.on_touch_motion(0, qx, qy - 30.0 * u));
+        assert_eq!(st.bubbles.get(&0).map(|b| b.main.as_str()), Some("1"));
+        st.outbox.clear();
+        assert!(st.on_touch_up(0));
+        assert!(matches!(
+            st.outbox.last(),
+            Some(OutgoingAction::Fcitx(FcitxCmd::TypeKey(s))) if s == "1"
+        ));
+
+        // Flick up then slide back to key center -> cancels flick, commits "w"
+        let (_, wx, wy) = key_surf_center(&st, "w");
+        assert!(st.on_touch_down(1, wx, wy));
+        assert!(st.on_touch_motion(1, wx, wy - 30.0 * u));
+        assert!(st.on_touch_motion(1, wx, wy));
+        st.outbox.clear();
+        assert!(st.on_touch_up(1));
+        assert!(matches!(
+            st.outbox.last(),
+            Some(OutgoingAction::Fcitx(FcitxCmd::TypeKey(s))) if s == "w"
+        ));
+    }
+
+    #[test]
+    fn long_press_char_opens_alternates_and_slide_selects_accent() {
+        let mut st = clean_dock_state(1472, 920);
+        let (_, ex, ey) = key_surf_center(&st, "e");
+
+        assert!(st.on_touch_down(0, ex, ey));
+        if let Some(ActiveGesture::Key(kt)) = st.gestures.get_mut(&0) {
+            kt.t0 -= Duration::from_millis(450);
+        }
+        let (redraw, _) = st.tick(0.016);
+        assert!(redraw);
+        let popup = st.alts.as_ref().expect("alternates popup opened");
+        let e_acute_idx = popup.items.iter().position(|s| s == "é").expect("é in alternates");
+
+        // Slide horizontally to the cell for "é"
+        let u = st.metrics.u;
+        let cell_w = 64.0 * u;
+        let total_w = (popup.items.len() as f32) * cell_w + 12.0 * u;
+        let box_x = (popup.key_rect.x + popup.key_rect.w * 0.5 - total_w * 0.5)
+            .clamp(6.0 * u, (st.metrics.kb_w - total_w - 6.0 * u).max(6.0 * u));
+        let target_bx = box_x + 6.0 * u + (e_acute_idx as f32 + 0.5) * cell_w;
+        st.on_touch_motion(0, st.metrics.fpad + target_bx, ey);
+        st.outbox.clear();
+        assert!(st.on_touch_up(0));
+        assert!(st.alts.is_none());
+        assert!(matches!(
+            st.outbox.last(),
+            Some(OutgoingAction::Fcitx(FcitxCmd::CommitString(s))) if s == "é"
+        ));
+    }
+
+    #[test]
+    fn long_press_delete_repeats_and_swipe_up_clear_pill_triggers_clear_all() {
+        let mut st = clean_dock_state(1472, 920);
+        st.direct_text_sink = true;
+        let (_, dx, dy) = key_surf_center(&st, "del");
+
+        assert!(st.on_touch_down(0, dx, dy));
+        assert_eq!(
+            st.outbox.iter().filter(|a| matches!(a, OutgoingAction::DirectBackspace)).count(),
+            1
+        );
+
+        // Long-press 450ms spawns clear_pill and emits a repeat delete
+        if let Some(ActiveGesture::Key(kt)) = st.gestures.get_mut(&0) {
+            kt.t0 -= Duration::from_millis(450);
+        }
+        st.tick(0.016);
+        assert_eq!(
+            st.outbox.iter().filter(|a| matches!(a, OutgoingAction::DirectBackspace)).count(),
+            2
+        );
+        let (pill_r, _) = st.clear_pill.expect("clear_pill spawned");
+        let (px, py) = pill_r.center();
+        st.on_touch_motion(0, st.metrics.fpad + px, st.metrics.fpad + py);
+        st.outbox.clear();
+        assert!(st.on_touch_up(0));
+        assert!(st.clear_pill.is_none());
+        assert!(st.outbox.iter().any(|a| matches!(a, OutgoingAction::DirectClearAll)));
+    }
+
+    #[test]
+    fn spacebar_horizontal_swipe_enters_cursor_mode_and_emits_left_right_combos() {
+        let mut st = clean_dock_state(1472, 920);
+        let u = st.metrics.u;
+        let (_, sx, sy) = key_surf_center(&st, "space");
+
+        assert!(st.on_touch_down(0, sx, sy));
+        st.on_touch_motion(0, sx + 30.0 * u, sy);
+        assert!(st.cursor_mode);
+        st.outbox.clear();
+
+        st.on_touch_motion(0, sx + 62.0 * u, sy);
+        let right_ev = lookup_evdev_code("Right").unwrap();
+        assert!(st.outbox.iter().any(|a| matches!(
+            a,
+            OutgoingAction::VkCombo { evdev_code, mods: 0 } if *evdev_code == right_ev
+        )));
+
+        st.outbox.clear();
+        assert!(st.on_touch_up(0));
+        assert!(!st.cursor_mode);
+        assert!(st.outbox.is_empty(), "cursor swipe release must not emit a space");
+    }
+
+    #[test]
+    fn layer_and_panel_transitions_main_num_symbols_emoji_and_toolbar() {
+        let mut st = clean_dock_state(1472, 920);
+
+        // Main -> Num -> Main
+        tap_key(&mut st, 0, "123");
+        assert_eq!(st.layout, KbLayout::Num);
+        tap_key(&mut st, 0, "back");
+        assert_eq!(st.layout, KbLayout::Main);
+
+        // Sym key opens Symbols panel; tapping a symbol auto-closes when sym_lock == false
+        tap_key(&mut st, 0, "sym");
+        assert_eq!(st.panel, PanelKind::Symbols);
+        let u = st.metrics.u;
+        let sym_x = st.metrics.fpad + 30.0 * u;
+        let sym_y = st.metrics.fpad + st.metrics.band_h + 24.0 * u;
+        assert!(st.on_touch_down(0, sym_x, sym_y));
+        assert!(st.on_touch_up(0));
+        assert_eq!(st.panel, PanelKind::None);
+
+        // Toolbar buttons: voice -> toggle voice_active, emoji -> PanelKind::Emoji, collapse -> hide
+        let btns = st.toolbar_buttons();
+        let (_, _, voice_r) = btns.iter().find(|b| b.0 == "voice").copied().unwrap();
+        let (vx, vy) = voice_r.center();
+        assert!(st.on_touch_down(0, vx, vy));
+        assert!(st.on_touch_up(0));
+        assert!(st.voice_active);
+        assert!(st.on_touch_down(0, vx, vy));
+        assert!(st.on_touch_up(0));
+        assert!(!st.voice_active);
+
+        let (_, _, emoji_r) = btns.iter().find(|b| b.0 == "emoji").copied().unwrap();
+        let (ex, ey) = emoji_r.center();
+        assert!(st.on_touch_down(0, ex, ey));
+        assert!(st.on_touch_up(0));
+        assert_eq!(st.panel, PanelKind::Emoji);
+
+        let (_, _, col_r) = btns.iter().find(|b| b.0 == "collapse").copied().unwrap();
+        // Close Emoji via top-left panel back button first, then tap collapse
+        assert!(st.on_touch_down(0, 24.0 * u, 20.0 * u));
+        assert!(st.on_touch_up(0));
+        assert_eq!(st.panel, PanelKind::None);
+        let (cx, cy) = col_r.center();
+        assert!(st.on_touch_down(0, cx, cy));
+        assert!(st.on_touch_up(0));
+        assert!(!st.shown);
+    }
+
+    #[test]
+    fn password_mode_locks_english_blocks_sensitive_panels_and_forbids_float() {
+        let mut st = clean_dock_state(1472, 920);
+        st.prefs.mode = KbMode::Float;
+        st.lang = Lang::Zh;
+        st.configure_password_mode("解锁");
+
+        assert!(st.lock_english && st.direct_text_sink && !st.fcitx_online);
+        assert_eq!(st.prefs.mode, KbMode::Dock);
+        assert_eq!(st.lang, Lang::En);
+        assert_eq!(st.enter_label, Some("解锁"));
+
+        st.set_lang(Lang::Zh);
+        assert_eq!(st.lang, Lang::En, "password mode must keep Lang::En");
+
+        st.set_mode(KbMode::Float);
+        assert_eq!(st.prefs.mode, KbMode::Dock, "password mode must reject Float");
+        st.set_mode(KbMode::Split);
+        assert_eq!(st.prefs.mode, KbMode::Split, "password mode permits Split");
+
+        for blocked in ["emoji", "clip", "voice"] {
+            st.activate_toolbar_btn(blocked);
+            assert_eq!(st.panel, PanelKind::None);
+        }
+    }
+
+    #[test]
+    fn offline_internal_pinyin_composition_candidate_selection_and_raw_enter() {
+        let mut st = clean_dock_state(1472, 920);
+        st.lang = Lang::Zh;
+        st.fcitx_online = false;
+        st.direct_text_sink = true;
+        st.rebuild_geometry();
+        st.outbox.clear();
+
+        tap_key(&mut st, 0, "n");
+        tap_key(&mut st, 0, "i");
+        assert!(st.composing());
+        assert!(!st.preedit.is_empty() && !st.candidates.is_empty());
+        let first_cand = st.candidates[0].clone();
+
+        tap_key(&mut st, 0, "space");
+        assert!(!st.composing());
+        assert!(st.outbox.iter().any(|a| matches!(
+            a,
+            OutgoingAction::DirectText(s) if s == &first_cand
+        )));
+
+        // Enter while composing commits raw ASCII letters directly
+        st.outbox.clear();
+        tap_key(&mut st, 0, "a");
+        tap_key(&mut st, 0, "b");
+        assert!(st.composing());
+        tap_key(&mut st, 0, "enter");
+        assert!(!st.composing());
+        assert!(st.outbox.iter().any(|a| matches!(
+            a,
+            OutgoingAction::DirectText(s) if s == "ab"
+        )));
+    }
+
+    #[test]
+    fn hide_and_cancel_clear_pressed_state_and_suspect_shift_held_on_hide() {
+        let mut st = clean_dock_state(1472, 920);
+        let (a_idx, ax, ay) = key_surf_center(&st, "a");
+        let (_, sh_x, sh_y) = key_surf_center(&st, "shift");
+
+        // TouchCancel clears all active state including shift_held and touch_pts
+        assert!(st.on_touch_down(1, sh_x, sh_y));
+        assert!(st.on_touch_down(2, ax, ay));
+        assert!(st.is_key_down(a_idx) && st.shift_held == 1);
+        assert!(st.on_touch_cancel());
+        assert!(!st.is_key_down(a_idx) && st.shift_held == 0 && st.touch_pts.is_empty());
+
+        // Hide while holding Shift + 'a' clears gestures/bubbles/alts/clear_pill/panel
+        st.panel = PanelKind::Toolbox;
+        st.panel = PanelKind::None;
+        assert!(st.on_touch_down(1, sh_x, sh_y));
+        assert!(st.on_touch_down(2, ax, ay));
+        st.hide(true);
+        assert!(!st.shown);
+        assert!(!st.is_key_down(a_idx));
+        assert!(st.gestures.is_empty() && st.bubbles.is_empty() && st.alts.is_none());
+        assert_eq!(st.shift_held, 0);
+        assert!(st.touch_pts.is_empty());
+        assert!(!st.on_touch_up(1));
+        assert_eq!(st.shift_held, 0);
+
+        // `rebuild_geometry()` while holding Shift also resets `shift_held` & `touch_pts`
+        st.show(true);
+        assert!(st.on_touch_down(3, sh_x, sh_y));
+        assert_eq!(st.shift_held, 1);
+        st.rebuild_geometry();
+        assert_eq!(st.shift_held, 0);
+        assert!(st.touch_pts.is_empty());
+    }
+
+    #[test]
+    fn clipboard_filtering_and_two_step_clear_preserves_pinned_items() {
+        let mut st = clean_dock_state(1472, 920);
+        st.prefs.pinned = vec!["https://pinned.example.com".into()];
+        st.push_clipboard("   ".into());
+        st.push_clipboard("hello world".into());
+        st.push_clipboard("user@example.org".into());
+        st.push_clipboard("call 13800138000".into());
+        st.push_clipboard("hello world".into()); // deduplicate to front
+        assert_eq!(st.clipboard.len(), 3);
+        assert_eq!(st.clipboard[0], "hello world");
+
+        st.clip_cat = 0;
+        assert_eq!(st.filtered_clipboard().len(), 4);
+        st.clip_cat = 1; // URLs
+        assert_eq!(
+            st.filtered_clipboard(),
+            vec![("https://pinned.example.com".into(), true)]
+        );
+        st.clip_cat = 2; // >=7 digits
+        assert_eq!(
+            st.filtered_clipboard(),
+            vec![("call 13800138000".into(), false)]
+        );
+        st.clip_cat = 3; // email
+        assert_eq!(
+            st.filtered_clipboard(),
+            vec![("user@example.org".into(), false)]
+        );
+
+        // Two-step Clear button in Clipboard panel preserves pinned entries
+        st.clip_cat = 0;
+        st.panel = PanelKind::Clipboard;
+        let u = st.metrics.u;
+        let clr_x = st.metrics.fpad + st.metrics.kb_w - 40.0 * u;
+        let clr_y = st.metrics.fpad + st.metrics.band_h * 0.5;
+        assert!(st.on_touch_down(0, clr_x, clr_y));
+        assert!(st.on_touch_up(0));
+        assert_eq!(st.clipboard.len(), 3, "first tap only arms clear confirmation");
+        assert!(st.on_touch_down(0, clr_x, clr_y));
+        assert!(st.on_touch_up(0));
+        assert!(st.clipboard.is_empty(), "second tap within 5s clears unpinned history");
+        assert_eq!(st.prefs.pinned, vec!["https://pinned.example.com"]);
+    }
+
+    #[test]
+    fn voice_toolbar_e2e_socket_partial_final_password_guard_and_stop() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "tb520fu_osk_asr_e2e_{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let mut st = clean_dock_state(1472, 920);
+        // Idle state: zero connections
+        assert!(!st.voice_active && !st.is_voice_connected());
+
+        // 1. Missing socket degrades gracefully with toast and clears voice_active
+        let missing = std::env::temp_dir().join(format!(
+            "tb520fu_osk_missing_{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        st.set_asr_socket_path(Some(missing));
+        let (_, _, vr) = st
+            .toolbar_buttons()
+            .into_iter()
+            .find(|(id, _, _)| *id == "voice")
+            .unwrap();
+        let (vx, vy) = (vr.x + vr.w * 0.5, st.metrics.fpad + st.current_slide_offset() + vr.y + vr.h * 0.5);
+        assert!(st.on_touch_down(0, vx, vy));
+        assert!(st.on_touch_up(0));
+        let mut saw_fallback = false;
+        for _ in 0..80 {
+            let _ = st.poll_asr();
+            if !st.voice_active {
+                saw_fallback = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_fallback, "missing socket must clear voice_active");
+        assert!(st.toast.as_ref().is_some_and(|(m, _)| m.contains("语音")));
+
+        // 2. Password mode strictly blocks voice key without connecting
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut pw_st = clean_dock_state(1472, 920);
+        pw_st.set_asr_socket_path(Some(sock_path.clone()));
+        pw_st.configure_password_mode("解锁");
+        pw_st.show(true);
+        let (_, _, pvr) = pw_st
+            .toolbar_buttons()
+            .into_iter()
+            .find(|(id, _, _)| *id == "voice")
+            .unwrap();
+        assert!(pw_st.on_touch_down(0, pvr.x + pvr.w * 0.5, pw_st.metrics.fpad + st.current_slide_offset() + pvr.y + pvr.h * 0.5));
+        assert!(pw_st.on_touch_up(0));
+        assert!(!pw_st.voice_active && !pw_st.is_voice_connected());
+        assert!(listener.accept().is_err(), "password mode must not connect to ASR socket");
+
+        // 3. Normal mode e2e: start(mic) -> partial -> final commit -> hide() sends stop & closes
+        listener.set_nonblocking(false).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept mic client");
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut rdr = BufReader::new(conn.try_clone().unwrap());
+            let mut first_line = String::new();
+            rdr.read_line(&mut first_line).unwrap();
+            assert_eq!(first_line.trim(), r#"{"cmd":"start","source":"mic"}"#);
+
+            conn.write_all(b"{\"type\":\"state\",\"running\":true,\"source\":\"mic\"}\n")
+                .unwrap();
+            conn.write_all("{\"type\":\"partial\",\"text\":\"正在输入测试\",\"seq\":1}\n".as_bytes())
+                .unwrap();
+            conn.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            conn.write_all("{\"type\":\"final\",\"text\":\"正在输入测试成功\",\"seq\":2}\n".as_bytes())
+                .unwrap();
+            conn.flush().unwrap();
+
+            let mut second_line = String::new();
+            let n = rdr.read_line(&mut second_line).unwrap();
+            assert!(n > 0, "expected stop command before close");
+            assert_eq!(second_line.trim(), r#"{"cmd":"stop"}"#);
+        });
+
+        st.set_asr_socket_path(Some(sock_path.clone()));
+        st.outbox.clear();
+        assert!(st.on_touch_down(0, vx, vy));
+        assert!(st.on_touch_up(0));
+        assert!(st.voice_active);
+
+        let mut saw_partial = false;
+        let mut saw_final = false;
+        for _ in 0..120 {
+            let _ = st.poll_asr();
+            if st.voice_partial == "正在输入测试" {
+                saw_partial = true;
+            }
+            if st.outbox.iter().any(|a| matches!(
+                a,
+                OutgoingAction::Fcitx(FcitxCmd::CommitString(s)) if s == "正在输入测试成功"
+            )) {
+                saw_final = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_partial, "expected partial preview update");
+        assert!(saw_final, "expected final CommitString in outbox");
+        assert!(st.voice_partial.is_empty());
+
+        st.hide(false);
+        assert!(!st.voice_active && !st.is_voice_connected());
+        srv.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

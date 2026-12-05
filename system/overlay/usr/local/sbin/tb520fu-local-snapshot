@@ -6,8 +6,13 @@
 set -euo pipefail
 
 KEEP="${KEEP:-5}"
+[[ "$KEEP" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: KEEP must be >= 1 (got '$KEEP')" >&2; exit 2; }
 STAMP="$(date +%Y%m%d-%H%M)"
 DEV="/dev/disk/by-partlabel/linux"
+LOCK_FILE="/run/tb520fu-local-snapshot.lock"
+
+exec 9>"$LOCK_FILE"
+flock -n 9 || { echo "tb520fu-local-snapshot already running; skipping" >&2; exit 0; }
 
 [ -b "$DEV" ] || { echo "ERROR: block device $DEV not found" >&2; exit 1; }
 

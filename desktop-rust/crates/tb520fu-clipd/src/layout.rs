@@ -3,14 +3,14 @@
 //! `lan-mouse` over the authenticated `tb520fu-clipd` control channel (`4243`).
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::auth::AuthedConn;
 use crate::proto::{LayoutInfo, OutputGeom, Req, Resp};
 
 pub fn valid_pos(s: &str) -> Option<&'static str> {
@@ -121,14 +121,46 @@ fn parse_pos_from_config_toml(txt: &str) -> Option<String> {
     None
 }
 
-fn patch_pos_in_config_toml(pos: &str) -> Result<(), String> {
-    let path = lan_mouse_config_path();
-    let txt = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+fn atomic_write_nosymlink(path: &std::path::Path, content: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to write through symlink {}", path.display()));
+        }
+    }
+    let parent = path.parent().ok_or_else(|| format!("no parent for {}", path.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("cfg");
+    let tmp = parent.join(format!(".{fname}.tmp.{}.{ns}", std::process::id()));
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)
+        .map_err(|e| format!("create tmp {}: {e}", tmp.display()))?;
+    if let Err(e) = f.write_all(content).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write tmp {}: {e}", tmp.display()));
+    }
+    drop(f);
+    fs::rename(&tmp, path).map_err(|e| { let _ = fs::remove_file(&tmp); format!("rename {}: {e}", path.display()) })
+}
+
+fn is_exact_position_assignment(trimmed: &str) -> bool {
+    trimmed.strip_prefix("position").is_some_and(|rest| rest.trim_start().starts_with('='))
+}
+
+fn patch_pos_in_config_toml_at(path: &std::path::Path, pos: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to read symlink {}", path.display()));
+        }
+    }
+    let txt = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut replaced = false;
     let mut out = String::with_capacity(txt.len() + 16);
     for line in txt.lines() {
         let trimmed = line.trim();
-        if !replaced && trimmed.starts_with("position") && trimmed.contains('=') {
+        if !replaced && is_exact_position_assignment(trimmed) {
             out.push_str(&format!("position = \"{pos}\"\n"));
             replaced = true;
         } else {
@@ -139,7 +171,11 @@ fn patch_pos_in_config_toml(pos: &str) -> Result<(), String> {
     if !replaced {
         return Err("no position line in config.toml".into());
     }
-    fs::write(&path, out).map_err(|e| format!("write {}: {e}", path.display()))
+    atomic_write_nosymlink(path, out.as_bytes())
+}
+
+fn patch_pos_in_config_toml(pos: &str) -> Result<(), String> {
+    patch_pos_in_config_toml_at(&lan_mouse_config_path(), pos)
 }
 
 pub fn read_local_position() -> String {
@@ -175,17 +211,18 @@ pub fn read_local_output_filter() -> String {
 pub fn write_local_output_filter(filter: &str) -> Result<(), String> {
     let path = output_filter_path();
     if filter.is_empty() {
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to remove symlink {}", path.display()));
+            }
+        }
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("remove {}: {e}", path.display())),
         }
     } else {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-        }
-        fs::write(&path, format!("{filter}\n"))
-            .map_err(|e| format!("write {}: {e}", path.display()))
+        atomic_write_nosymlink(&path, format!("{filter}\n").as_bytes())
     }
 }
 
@@ -263,25 +300,13 @@ pub fn apply_local_layout(
     Ok(local_layout())
 }
 
-fn rpc_peer(peer: SocketAddr, req: &Req) -> Result<Resp, String> {
-    let mut stream = TcpStream::connect_timeout(&peer, Duration::from_millis(1200))
-        .map_err(|e| format!("无法连接对端 {peer}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
-    line.push('\n');
-    stream
-        .write_all(line.as_bytes())
-        .map_err(|e| format!("发送请求失败: {e}"))?;
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader
-        .read_line(&mut resp_line)
-        .map_err(|e| format!("读取响应失败: {e}"))?;
-    if resp_line.is_empty() {
-        return Err("对端关闭了连接".into());
-    }
-    serde_json::from_str(&resp_line).map_err(|e| format!("解析响应失败: {e}"))
+pub(crate) async fn rpc_peer(peer: SocketAddr, auth: &str, req: &Req) -> Result<Resp, String> {
+    let mut conn = AuthedConn::connect(peer, auth.as_bytes(), Duration::from_millis(1200))
+        .await
+        .map_err(|e| format!("无法连接或鉴权对端 {peer}: {e}"))?;
+    conn.rpc(req, Duration::from_secs(3))
+        .await
+        .map_err(|e| format!("对端请求失败: {e}"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,7 +420,7 @@ fn print_result(res: &CliLayoutResult, json: bool) {
 }
 
 /// Entry point for `tb520fu-clipd layout ...` CLI subcommand.
-pub fn run_layout_cli(args: &[String]) -> i32 {
+pub async fn run_layout_cli(args: &[String]) -> i32 {
     let mut json = false;
     let mut peer_override: Option<SocketAddr> = None;
     let mut token_file: Option<PathBuf> = None;
@@ -447,16 +472,22 @@ pub fn run_layout_cli(args: &[String]) -> i32 {
         Err(e) => {
             let msg = format!("读取密钥失败 {}: {e}", token_path.display());
             if json {
-                println!(
-                    "{}",
-                    serde_json::json!({"ok": false, "error": msg})
-                );
+                println!("{}", serde_json::json!({"ok": false, "error": msg}));
             } else {
                 eprintln!("{msg}");
             }
             return 1;
         }
     };
+    if auth.len() < 16 {
+        let msg = "密钥长度必须不少于 16 字符";
+        if json {
+            println!("{}", serde_json::json!({"ok": false, "error": msg}));
+        } else {
+            eprintln!("{msg}");
+        }
+        return 1;
+    }
 
     let (role, peer) = detect_role_and_peer(peer_override);
     let sub = positional.first().map(String::as_str).unwrap_or("show");
@@ -464,7 +495,7 @@ pub fn run_layout_cli(args: &[String]) -> i32 {
     match sub {
         "show" => {
             let local = local_layout();
-            let peer_resp = rpc_peer(peer, &Req::GetLayout { auth });
+            let peer_resp = rpc_peer(peer, &auth, &Req::GetLayout).await;
             let (peer_online, peer_layout) = match peer_resp {
                 Ok(r) if r.ok => (true, r.layout),
                 _ => (false, None),
@@ -543,18 +574,19 @@ pub fn run_layout_cli(args: &[String]) -> i32 {
                 None => None,
             };
 
-            let outcome: Result<CliLayoutResult, String> = (|| -> Result<CliLayoutResult, String> {
+            let outcome: Result<CliLayoutResult, String> = async {
                 match role {
                     LocalRole::Tablet => {
                         // Apply laptop side first so we don't desync if USB is unplugged.
                         let remote = rpc_peer(
                             peer,
+                            &auth,
                             &Req::SetLayout {
-                                auth,
                                 position: tablet_side.into(),
                                 output_filter: clean_output.clone(),
                             },
-                        )?;
+                        )
+                        .await?;
                         if !remote.ok {
                             return Err(remote.error.unwrap_or_else(|| "电脑端应用失败".into()));
                         }
@@ -580,12 +612,13 @@ pub fn run_layout_cli(args: &[String]) -> i32 {
                         // Apply tablet side first if connected; report clearly if tablet is offline.
                         let remote = rpc_peer(
                             peer,
+                            &auth,
                             &Req::SetLayout {
-                                auth,
                                 position: tablet_pos.into(),
                                 output_filter: None,
                             },
-                        )?;
+                        )
+                        .await?;
                         if !remote.ok {
                             return Err(remote.error.unwrap_or_else(|| "平板端应用失败".into()));
                         }
@@ -608,7 +641,8 @@ pub fn run_layout_cli(args: &[String]) -> i32 {
                         })
                     }
                 }
-            })();
+            }
+            .await;
 
             match outcome {
                 Ok(res) => {
@@ -629,6 +663,29 @@ pub fn run_layout_cli(args: &[String]) -> i32 {
             eprintln!("unknown layout subcommand: {other}");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod g32_fix02_layout_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    #[test]
+    fn patch_pos_atomic_preserves_similar_keys_and_rejects_symlinks() {
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let td = std::env::temp_dir().join(format!("clipd-fix02-{ns}"));
+        fs::create_dir_all(&td).unwrap();
+        let cfg = td.join("config.toml");
+        fs::write(&cfg, "position_offset = 12\nposition = \"left\"\n").unwrap();
+        patch_pos_in_config_toml_at(&cfg, "right").unwrap();
+        let updated = fs::read_to_string(&cfg).unwrap();
+        assert!(updated.contains("position_offset = 12\n") && updated.contains("position = \"right\"\n"));
+        assert_eq!(fs::metadata(&cfg).unwrap().permissions().mode() & 0o777, 0o600);
+        let sym = td.join("sym.toml");
+        symlink(&cfg, &sym).unwrap();
+        assert!(patch_pos_in_config_toml_at(&sym, "top").is_err());
+        let _ = fs::remove_dir_all(td);
     }
 }
 
@@ -667,5 +724,53 @@ mod tests {
         assert_eq!(detect_role_from_config(laptop_cfg), Some(LocalRole::Laptop));
         let tablet_cfg = "# tablet side, 10.52.0.1 <-> laptop 10.52.0.2\n[[clients]]\nips = [\"10.52.0.2\"]\n";
         assert_eq!(detect_role_from_config(tablet_cfg), Some(LocalRole::Tablet));
+    }
+}
+
+#[cfg(test)]
+mod g32_layout_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    #[test]
+    fn parse_config_toml_positions_and_reject_bad_filters() {
+        assert_eq!(
+            parse_pos_from_config_toml("[right]\nposition = 'bottom'\n"),
+            Some("bottom".into())
+        );
+        assert_eq!(
+            parse_pos_from_config_toml("position = \"TOP\"\n"),
+            Some("top".into())
+        );
+        assert!(parse_pos_from_config_toml("position = \"diagonal\"\n").is_none());
+        assert!(valid_output_filter(&"x".repeat(65)).is_none());
+        assert!(valid_output_filter("DP-1/evil").is_none());
+    }
+    #[test]
+    fn parse_cli_list_ignores_other_ids_and_malformed_parens() {
+        let raw = "id 1: host (top) active: true\nid 0: peer ()\nid 0: peer (LEFT) active: true\n";
+        assert_eq!(parse_pos_from_cli_list(raw), Some("left".into()));
+        assert!(parse_pos_from_cli_list("id 2: peer (right)\n").is_none());
+        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let td = std::env::temp_dir().join(format!("clipd-outputs-{ns}"));
+        fs::create_dir_all(&td).unwrap();
+        fs::write(
+            td.join("lan-mouse-outputs.txt"),
+            "eDP-1,0,0,2944,1840\nbad,line\nDP-2,2944,0,0,1080\nDP-1,2944,0,1920,1080\n",
+        )
+        .unwrap();
+        let txt = fs::read_to_string(td.join("lan-mouse-outputs.txt")).unwrap();
+        let parsed: Vec<_> = txt
+            .lines()
+            .filter_map(|l| {
+                let p: Vec<&str> = l.trim().split(',').collect();
+                if p.len() != 5 {
+                    return None;
+                }
+                let (w, h) = (p[3].parse::<i32>().ok()?, p[4].parse::<i32>().ok()?);
+                (!p[0].is_empty() && w > 0 && h > 0).then(|| p[0].to_string())
+            })
+            .collect();
+        assert_eq!(parsed, vec!["eDP-1", "DP-1"]);
+        let _ = fs::remove_dir_all(td);
     }
 }

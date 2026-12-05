@@ -8,3 +8,4 @@ pub mod protocol;
 pub mod sched;
 pub mod sd_notify;
 pub mod sync_util;
+pub mod telemetry;

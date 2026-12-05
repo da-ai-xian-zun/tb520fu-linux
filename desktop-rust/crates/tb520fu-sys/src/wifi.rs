@@ -39,7 +39,7 @@ impl WifiState {
         let mut out = Vec::with_capacity(self.networks.len() + 1);
         if let Some(act) = &self.active {
             if !act.ssid.is_empty() {
-                let secure = act.security != "开放";
+                let secure = !act.security.starts_with("开放");
                 out.push(WifiAp {
                     ssid: act.ssid.clone(),
                     strength: act.signal,
@@ -87,19 +87,35 @@ pub fn decode_ssid_bytes(val: &OwnedValue) -> String {
 
 /// Convert NetworkManager `Flags` / `WpaFlags` / `RsnFlags` bitmasks into `(secure, label)`.
 pub fn format_ap_security_label(flags: u32, wpa_flags: u32, rsn_flags: u32) -> (bool, String) {
-    // NM_802_11_AP_FLAGS_PRIVACY = 0x1
-    // NM_802_11_AP_SEC_KEY_MGMT_PSK = 0x100
-    // NM_802_11_AP_SEC_KEY_MGMT_802_1X = 0x200
-    // NM_802_11_AP_SEC_KEY_MGMT_SAE = 0x400
-    let secure = (flags & 0x1) != 0 || wpa_flags != 0 || rsn_flags != 0;
+    const NM_802_11_AP_FLAGS_PRIVACY: u32 = 0x0000_0001;
+    const NM_802_11_AP_SEC_KEY_MGMT_PSK: u32 = 0x0000_0100;
+    const NM_802_11_AP_SEC_KEY_MGMT_802_1X: u32 = 0x0000_0200;
+    const NM_802_11_AP_SEC_KEY_MGMT_SAE: u32 = 0x0000_0400;
+    const NM_802_11_AP_SEC_KEY_MGMT_OWE: u32 = 0x0000_0800;
+    const NM_802_11_AP_SEC_KEY_MGMT_OWE_TM: u32 = 0x0000_1000;
+    const NM_802_11_AP_SEC_KEY_MGMT_EAP_SUITE_B_192: u32 = 0x0000_2000;
+    const CREDENTIAL_KEY_MGMT: u32 = NM_802_11_AP_SEC_KEY_MGMT_PSK
+        | NM_802_11_AP_SEC_KEY_MGMT_802_1X
+        | NM_802_11_AP_SEC_KEY_MGMT_SAE
+        | NM_802_11_AP_SEC_KEY_MGMT_EAP_SUITE_B_192;
+
+    let has_owe = (rsn_flags & (NM_802_11_AP_SEC_KEY_MGMT_OWE | NM_802_11_AP_SEC_KEY_MGMT_OWE_TM)) != 0;
+    if wpa_flags == 0 && has_owe && (rsn_flags & CREDENTIAL_KEY_MGMT) == 0 {
+        return (false, "开放 (OWE)".into());
+    }
+
+    let secure = (flags & NM_802_11_AP_FLAGS_PRIVACY) != 0 || wpa_flags != 0 || rsn_flags != 0;
     if !secure {
         return (false, "开放".into());
     }
-    let has_8021x = ((rsn_flags | wpa_flags) & 0x200) != 0;
-    let has_sae = (rsn_flags & 0x400) != 0;
-    let has_rsn_psk = (rsn_flags & 0x100) != 0;
+    let has_8021x = ((rsn_flags | wpa_flags) & NM_802_11_AP_SEC_KEY_MGMT_802_1X) != 0;
+    let has_suite_b = (rsn_flags & NM_802_11_AP_SEC_KEY_MGMT_EAP_SUITE_B_192) != 0;
+    let has_sae = (rsn_flags & NM_802_11_AP_SEC_KEY_MGMT_SAE) != 0;
+    let has_rsn_psk = (rsn_flags & NM_802_11_AP_SEC_KEY_MGMT_PSK) != 0;
     let label = if has_8021x {
         "WPA2/WPA3 企业"
+    } else if has_suite_b {
+        "WPA3 企业"
     } else if has_sae && has_rsn_psk {
         "WPA2 / WPA3"
     } else if has_sae {
@@ -1053,8 +1069,8 @@ pub async fn forget_wifi(sys_bus: &zbus::Connection, ssid: &str) {
                         }
                     }
                 }
-                if matches {
-                    if sys_bus
+                if matches
+                    && sys_bus
                         .call_method(
                             Some("org.freedesktop.NetworkManager"),
                             p.as_str(),
@@ -1064,9 +1080,8 @@ pub async fn forget_wifi(sys_bus: &zbus::Connection, ssid: &str) {
                         )
                         .await
                         .is_ok()
-                    {
-                        deleted_via_dbus = true;
-                    }
+                {
+                    deleted_via_dbus = true;
                 }
             }
         }
@@ -1139,5 +1154,27 @@ mod tests {
         assert!(list[1].saved);
         assert_eq!(list[2].ssid, "GuestOpen");
         assert!(!list[2].secure);
+    }
+
+    #[test]
+    fn format_ap_security_label_covers_flag_combinations_and_suspects() {
+        // 构造样例：开放（含带 WPS 非隐私位）、WEP、WPA1、WPA1+WPA2 混排、WPA3、过渡模式及企业版组合
+        assert_eq!(format_ap_security_label(0x2 | 0x4 | 0x8, 0, 0), (false, "开放".into()));
+        assert_eq!(format_ap_security_label(0x9, 0, 0), (true, "WEP".into()));
+        assert_eq!(format_ap_security_label(0, 0x104, 0), (true, "WPA".into()));
+        assert_eq!(format_ap_security_label(0x1, 0x144, 0x188), (true, "WPA2".into()));
+        assert_eq!(format_ap_security_label(0x1, 0, 0x488), (true, "WPA3".into()));
+        assert_eq!(format_ap_security_label(0x1, 0x104, 0x588), (true, "WPA2 / WPA3".into()));
+        assert_eq!(format_ap_security_label(0x1, 0x200, 0), (true, "WPA2/WPA3 企业".into()));
+        assert_eq!(format_ap_security_label(0x1, 0, 0x600), (true, "WPA2/WPA3 企业".into()));
+        assert_eq!(
+            format_ap_security_label(u32::MAX, u32::MAX, u32::MAX),
+            (true, "WPA2/WPA3 企业".into())
+        );
+
+        // 构造样例：Wi-Fi 6 OWE / OWE-TM 增强开放网络无需密码（secure=false），WPA3-Enterprise Suite-B 192-bit 识别为企业网络
+        assert_eq!(format_ap_security_label(0, 0, 0x888), (false, "开放 (OWE)".into()));
+        assert_eq!(format_ap_security_label(0x1, 0, 0x1088), (false, "开放 (OWE)".into()));
+        assert_eq!(format_ap_security_label(0x1, 0, 0x2000), (true, "WPA3 企业".into()));
     }
 }

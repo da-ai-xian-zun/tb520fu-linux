@@ -130,7 +130,7 @@ impl AppMenuColumn {
                 if p.t0.elapsed() >= Duration::from_millis(320) {
                     p.long_fired = true;
                     HapticEngine::global().pulse_norm(HapticKind::Medium, p.x0 / self.last_screen_w);
-                    if let Some(app) = self.apps.get(app_idx) {
+                    if let Some(app) = self.apps.get(app_idx).filter(|a| is_safe_exec_argv(&a.exec_argv)) {
                         spawn_app_with_mode(app.exec_argv.clone(), LaunchMode::NewWs, niri);
                         return true;
                     }
@@ -567,7 +567,7 @@ impl AppMenuColumn {
                         if !self.grid_clip.contains(x, y) {
                             continue;
                         }
-                        if let Some(app) = self.apps.get(idx) {
+                        if let Some(app) = self.apps.get(idx).filter(|a| is_safe_exec_argv(&a.exec_argv)) {
                             HapticEngine::global().pulse_norm(HapticKind::Light, x / self.last_screen_w);
                             spawn_app_with_mode(app.exec_argv.clone(), prefs.launch_mode, niri);
                             return AppMenuEvent::AppLaunched;
@@ -619,9 +619,42 @@ fn app_matches_window(app: &DesktopApp, win_app_id: &str) -> bool {
     if !bin.is_empty() && (w == bin || w.ends_with(&format!(".{bin}"))) {
         return true;
     }
+    if a.contains('.') && w.contains('.') {
+        return false;
+    }
     let a_tail = a.rsplit('.').next().unwrap_or(&a);
     let w_tail = w.rsplit('.').next().unwrap_or(&w);
     !a_tail.is_empty() && a_tail.len() >= 3 && a_tail == w_tail
+}
+
+pub(crate) fn is_safe_exec_argv(argv: &[String]) -> bool {
+    let Some(prog) = argv.first() else { return false };
+    !prog.is_empty()
+        && !prog.starts_with('-')
+        && argv.iter().all(|arg| !arg.contains('\0'))
+}
+
+#[cfg(test)]
+mod g25_fix_06_menu_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_leading_dash_or_nul_argv_and_distinct_rdns_settings_apps() {
+        assert!(!is_safe_exec_argv(&[]));
+        assert!(!is_safe_exec_argv(&["--evil".into()]));
+        assert!(!is_safe_exec_argv(&["foot\0bad".into()]));
+        assert!(is_safe_exec_argv(&["/usr/bin/foot".into()]));
+
+        let gnome_set = DesktopApp {
+            id: "org.gnome.Settings".into(),
+            name: "GNOME Settings".into(),
+            exec_argv: vec!["gnome-control-center".into()],
+            icon_name: String::new(),
+            categories: vec![],
+            icon: None,
+        };
+        assert!(!app_matches_window(&gnome_set, "fyi.tb520fu.Settings"));
+    }
 }
 
 /// Curated vibrant 2-stop vertical squircle gradients + crisp vector glyphs matching `index.html` `APPS`.
@@ -706,4 +739,121 @@ fn fallback_demo_apps() -> Vec<DesktopApp> {
             icon: crate::sys_state::resolve_desktop_icon(id, id),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tb520fu_ui::color::Skin;
+
+    fn mk_app(id: &str, name: &str, bin: &str, cats: &[&str]) -> DesktopApp {
+        DesktopApp {
+            id: id.into(),
+            name: name.into(),
+            exec_argv: vec![bin.into()],
+            icon_name: id.into(),
+            categories: cats.iter().map(|s| (*s).into()).collect(),
+            icon: None,
+        }
+    }
+
+    fn sample_apps() -> Vec<DesktopApp> {
+        vec![
+            mk_app("foot", "终端 Foot", "/usr/bin/foot", &["Development", "TerminalEmulator"]),
+            mk_app("org.gnome.Evince", "文档阅读器", "evince", &["Office"]),
+            mk_app("mpv", "MPV 播放器", "mpv", &["AudioVideo", "Video"]),
+            mk_app("btop", "系统监控", "btop", &["System", "Monitor"]),
+        ]
+    }
+
+    #[test]
+    fn filtered_indices_matches_cjk_pinyin_and_ignores_category_when_searching() {
+        let mut col = AppMenuColumn::new(sample_apps());
+        let prefs = ShellPrefs { favorites: vec!["mpv".into()], ..Default::default() };
+        col.category = AppCategory::Fav;
+        assert_eq!(col.filtered_indices(&prefs), vec![2]);
+        col.category = AppCategory::Office;
+        assert_eq!(col.filtered_indices(&prefs), vec![1]);
+        col.query = "zd".into();
+        assert_eq!(col.filtered_indices(&prefs), vec![0]);
+        col.query = "阅读".into();
+        assert_eq!(col.filtered_indices(&prefs), vec![1]);
+        col.query = "nonexistent-xyz".into();
+        assert!(col.filtered_indices(&prefs).is_empty());
+    }
+
+    #[test]
+    fn truncate_app_name_counts_cjk_double_width_and_ascii_single_width() {
+        assert_eq!(truncate_app_name("Firefox", 8), "Firefox");
+        assert_eq!(truncate_app_name("一二三四五六七八", 8), "一二三四五六七八");
+        assert_eq!(truncate_app_name("一二三四五六七八九", 8), "一二三四五六七…");
+        assert_eq!(truncate_app_name("abcdefghijklmnop", 8), "abcdefghijklmnop");
+        assert_eq!(truncate_app_name("abcdefghijklmnopq", 8), "abcdefghijklmn…");
+    }
+
+    #[test]
+    fn app_matches_window_handles_exact_id_binary_basename_and_rdns_tail() {
+        let ev = mk_app("org.gnome.Evince", "文档阅读器", "/usr/bin/evince", &["Office"]);
+        assert!(!app_matches_window(&ev, ""));
+        assert!(app_matches_window(&ev, "org.gnome.Evince"));
+        assert!(app_matches_window(&ev, "evince"));
+        assert!(app_matches_window(&ev, "org.flatpak.evince"));
+        let short = mk_app("a.bc", "Short", "xy", &[]);
+        assert!(!app_matches_window(&short, "z.bc"));
+    }
+
+    #[test]
+    fn set_apps_increments_rev_resets_press_and_populates_fallback_when_empty() {
+        let mut col = AppMenuColumn::new(Vec::new());
+        assert!(!col.apps.is_empty() && col.apps_rev == 0);
+        let _ = col.on_touch_down(0, 50.0, 50.0);
+        assert!(col.press_origin().is_some());
+        col.set_apps(sample_apps());
+        assert_eq!((col.apps_rev, col.apps.len()), (1, 4));
+        assert!(col.press_origin().is_none());
+    }
+
+    #[test]
+    fn touch_search_focus_clear_and_scroll_cancels_launch() {
+        let many: Vec<DesktopApp> = (0..28)
+            .map(|i| mk_app(&format!("app.{i}"), &format!("应用 {i}"), &format!("app{i}"), &["Utility"]))
+            .collect();
+        let mut col = AppMenuColumn::new(many);
+        let mut canvas = Canvas::new(1472, 920, 1.0);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let pal = Palette::for_skin(Skin::GlassDark);
+        let niri = NiriSnapshot::default();
+        let mut prefs = ShellPrefs::default();
+        let panel = RectF::new(400.0, 60.0, 620.0, 420.0);
+
+        col.render(&mut canvas, &icons, &mut text, &pal, &niri, &prefs, panel, 1.0);
+        assert!(col.can_scroll_down_further());
+        let (sx, sy) = col.hits.iter().find(|(_, h)| matches!(h, MenuHit::SearchBox)).expect("sr").0.center();
+        let _ = col.on_touch_down(0, sx, sy);
+        assert_eq!(col.on_touch_up(0, sx, sy, &mut prefs, &niri), AppMenuEvent::FocusSearchBar);
+
+        col.query = "应用 1".into();
+        col.render(&mut canvas, &icons, &mut text, &pal, &niri, &prefs, panel, 1.0);
+        let (cx, cy) = col.hits.iter().find(|(_, h)| matches!(h, MenuHit::ClearQuery)).expect("clr").0.center();
+        let _ = col.on_touch_down(0, cx, cy);
+        assert_eq!(col.on_touch_up(0, cx, cy, &mut prefs, &niri), AppMenuEvent::ClearSearch);
+
+        col.render(&mut canvas, &icons, &mut text, &pal, &niri, &prefs, panel, 1.0);
+        let (ax, ay) = col.hits.iter().find(|(_, h)| matches!(h, MenuHit::AppIdx(_))).expect("app").0.center();
+        assert!(col.on_touch_down(1, ax, ay));
+        assert!(col.on_touch_motion(1, ax, ay - 45.0));
+        assert!(col.is_actively_scrolling());
+        assert_eq!(col.on_touch_up(1, ax, ay - 45.0, &mut prefs, &niri), AppMenuEvent::None);
+    }
+
+    #[test]
+    fn crafted_app_style_covers_known_families_and_deterministic_fallback() {
+        assert_eq!(crafted_app_style("foot", "终端").0, Some("terminal"));
+        assert_eq!(crafted_app_style("firefox-esr", "Firefox").0, Some("browser"));
+        assert_eq!(crafted_app_style("io.waydroid.Session", "Waydroid").0, Some("grid"));
+        let u1 = crafted_app_style("org.example.CustomTool", "Custom");
+        let u2 = crafted_app_style("org.example.CustomTool", "Custom");
+        assert_eq!((u1.0, u1.1), (None, u2.1));
+    }
 }

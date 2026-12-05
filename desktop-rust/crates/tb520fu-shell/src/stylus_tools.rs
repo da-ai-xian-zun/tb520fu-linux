@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
+use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use cosmic_text::Align;
 use tb520fu_ui::canvas::{Canvas, RectF};
@@ -17,6 +18,7 @@ use crate::niri_ipc::{
     apply_split_preset_for_window, center_window_id, close_window, focus_trailing_empty_workspace,
     move_window_to_tiling_id, NiriSnapshot,
 };
+use crate::asr_client::{AsrClient, AsrClientMsg};
 use crate::statusbar::BAR_HEIGHT;
 use crate::sys_state::{media_cmd, ShellPrefs, SysSnapshot};
 
@@ -47,6 +49,8 @@ pub enum ToolEffect {
     CopyText(String),
     /// Clipboard history entry selected -> publish PNG to Wayland selection.
     CopyPng(Vec<u8>),
+    /// Live Captions close button tapped on the floating glass bar.
+    CloseLiveCaptions,
 }
 
 /// Selectable bottom-corner swipe-up action (`input.corner_left` / `corner_right`).
@@ -163,6 +167,9 @@ enum ToolHit {
     AnnotCopy,
     AnnotSave,
     AnnotClose,
+    // Live Captions Bar
+    CaptionsTogglePause,
+    CaptionsClose,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -204,7 +211,7 @@ pub struct CompanionTools {
     cached_media_playing: bool,
     island_rect: RectF,
 
-    // Bottom-corner gesture mapping (Wave 2), refreshed from prefs every tick.
+    // Bottom-corner gesture mapping, refreshed from prefs every tick.
     corner_left: CornerAction,
     corner_right: CornerAction,
     corner_pending: Option<CornerAction>,
@@ -233,9 +240,13 @@ pub struct CompanionTools {
     pub orb_expanded: bool,
     pub orb_pos: (f32, f32),
 
-    // 5. Live Captions text cache
-    caption_text: String,
-    last_caption_poll: Option<Instant>,
+    // 5. Live Captions streaming ASR state (`source: "system"`)
+    asr: AsrClient,
+    captions_enabled_prev: bool,
+    pub captions_paused: bool,
+    pub caption_history: VecDeque<String>,
+    pub caption_partial: String,
+    pub caption_status: Option<String>,
 
     // 6. Window Top-Pill Liquid Glass Menu Popover
     pub win_menu: Option<WinMenuState>,
@@ -268,7 +279,7 @@ impl Default for CompanionTools {
 
 impl CompanionTools {
     pub fn new() -> Self {
-        let note_text = fs::read_to_string(Self::note_path()).unwrap_or_default();
+        let note_text = Self::note_path().and_then(|p| load_note_bounded(&p)).unwrap_or_default();
         Self {
             island_open: false,
             island_reveal: Spring1D::normalized(0.0, 22.0, 1.0),
@@ -296,8 +307,12 @@ impl CompanionTools {
             copied_annot_png: None,
             orb_expanded: false,
             orb_pos: (1404.0, 460.0),
-            caption_text: String::new(),
-            last_caption_poll: None,
+            asr: AsrClient::new(None),
+            captions_enabled_prev: false,
+            captions_paused: false,
+            caption_history: VecDeque::with_capacity(2),
+            caption_partial: String::new(),
+            caption_status: None,
             win_menu: None,
             win_menu_rect: RectF::default(),
             tray_menu: None,
@@ -329,23 +344,22 @@ impl CompanionTools {
         });
     }
 
-    fn note_path() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        PathBuf::from(home).join(".config/tb520fu/quick_note.txt")
+    fn note_path() -> Option<PathBuf> {
+        safe_user_home().map(|h| h.join(".config/tb520fu/quick_note.txt"))
     }
 
     pub fn save_note(&self) {
-        let p = Self::note_path();
-        if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
+        if let Some(p) = Self::note_path() {
+            save_note_atomic(&p, &self.note_text);
         }
-        let _ = fs::write(p, &self.note_text);
     }
 
     pub fn start_screenshot_annotation(&mut self) {
-        let capture_dir = std::env::var("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
+        let Some(capture_dir) = safe_runtime_dir() else {
+            self.annot_bg = None;
+            self.annot_open = true;
+            return;
+        };
         let tmp_png = capture_dir.join(format!("tb520fu_annot_capture_{}.png", std::process::id()));
         let _ = fs::remove_file(&tmp_png);
         let ok = Command::new("grim")
@@ -384,6 +398,91 @@ impl CompanionTools {
             .set_target(if self.island_open && has_media { 1.0 } else { 0.0 });
     }
 
+    pub fn set_wakeup_fd(&mut self, wakeup_fd: Option<i32>) {
+        self.asr.set_wakeup_fd(wakeup_fd);
+    }
+
+    pub fn set_asr_socket_path(&mut self, path: Option<PathBuf>) {
+        self.asr.set_socket_path(path);
+    }
+
+    /// Synchronize `prefs.live_captions` state transitions and drain non-blocking ASR events.
+    /// When `live_captions == false`, maintains zero connections, zero threads, and zero redraws.
+    pub fn poll_asr(&mut self, prefs: &ShellPrefs) -> bool {
+        let mut changed = false;
+        if !prefs.live_captions {
+            if self.captions_enabled_prev || self.asr.is_active() {
+                self.asr.stop();
+                self.captions_enabled_prev = false;
+                self.captions_paused = false;
+                self.caption_history.clear();
+                self.caption_partial.clear();
+                self.caption_status = None;
+                return true;
+            }
+            return false;
+        }
+
+        if !self.captions_enabled_prev {
+            self.captions_enabled_prev = true;
+            self.captions_paused = false;
+            self.caption_history.clear();
+            self.caption_partial.clear();
+            self.caption_status = None;
+            self.asr.start("system");
+            changed = true;
+        }
+
+        for msg in self.asr.drain_messages() {
+            match msg {
+                AsrClientMsg::Partial { text, .. } => {
+                    if !self.captions_paused && self.caption_partial != text {
+                        self.caption_partial = text;
+                        self.caption_status = None;
+                        changed = true;
+                    }
+                }
+                AsrClientMsg::Final { text, .. } => {
+                    if !self.captions_paused {
+                        self.caption_partial.clear();
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            if self.caption_history.len() >= 2 {
+                                self.caption_history.pop_front();
+                            }
+                            self.caption_history.push_back(trimmed.to_string());
+                        }
+                        self.caption_status = None;
+                        changed = true;
+                    }
+                }
+                AsrClientMsg::State { .. } => {}
+                AsrClientMsg::ConnectFailed(_) => {
+                    self.caption_partial.clear();
+                    self.caption_status = Some("实时字幕：语音识别服务未运行".into());
+                    changed = true;
+                }
+                AsrClientMsg::Error(err) => {
+                    self.caption_partial.clear();
+                    let tip = if err.chars().count() > 36 {
+                        "实时字幕：识别流异常已停止".to_string()
+                    } else {
+                        format!("实时字幕：{err}")
+                    };
+                    self.caption_status = Some(tip);
+                    changed = true;
+                }
+                AsrClientMsg::Disconnected => {
+                    if !self.captions_paused && self.caption_status.is_none() {
+                        self.caption_status = Some("实时字幕连接已断开".into());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     pub fn is_animating(&self) -> bool {
         self.island_reveal.is_animating()
     }
@@ -412,22 +511,8 @@ impl CompanionTools {
             self.cached_media_artist.clear();
             self.cached_media_playing = false;
         }
-        if prefs.live_captions
-            && self
-                .last_caption_poll
-                .map_or(true, |t| t.elapsed() >= Duration::from_millis(650))
-        {
-            self.last_caption_poll = Some(Instant::now());
-            let uid = unsafe { libc::getuid() };
-            let cap_file = format!("/run/user/{uid}/tb520fu-captions.txt");
-            let latest = fs::read_to_string(cap_file)
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if latest != self.caption_text {
-                self.caption_text = latest;
-                rd = true;
-            }
+        if self.poll_asr(prefs) {
+            rd = true;
         }
         rd
     }
@@ -1058,34 +1143,92 @@ impl CompanionTools {
             self.hits.push((body_r, ToolHit::NoteFocusInput));
         }
 
-        // 4. Live Captions Bar (bottom centered Liquid Glass capsule)
+        // 4. Live Captions Bar (bottom centered Liquid Glass capsule, 2-line history + active partial)
         if prefs.live_captions {
-            let cw = 640.0_f32.min(sw - 64.0);
-            let ch = 48.0_f32;
+            let cw = 680.0_f32.min(sw - 64.0);
+            let mut lines: Vec<(&str, bool)> = self
+                .caption_history
+                .iter()
+                .map(|s| (s.as_str(), false))
+                .collect();
+            if !self.caption_partial.is_empty() {
+                lines.push((self.caption_partial.as_str(), true));
+            }
+            let ch = match lines.len() {
+                0 | 1 => 50.0_f32,
+                2 => 68.0_f32,
+                _ => 86.0_f32,
+            };
             let cr = RectF::new((sw - cw) * 0.5, sh - ch - 18.0, cw, ch);
-            canvas.draw_glass_shadow(cr, 24.0, 12.0, 4.0, 0.30);
-            canvas.fill_glass_panel(cr, 24.0, pal, 0.96);
+            let rad = (ch * 0.5).min(24.0);
+            canvas.draw_glass_shadow(cr, rad, 12.0, 4.0, 0.30);
+            canvas.fill_glass_panel(cr, rad, pal, 0.96);
             icons.draw(
                 canvas,
                 "captions",
-                RectF::new(cr.x + 16.0, cr.y + 14.0, 20.0, 20.0),
-                pal.active_drawer_ink,
+                RectF::new(cr.x + 16.0, cr.y + (ch - 20.0) * 0.5, 20.0, 20.0),
+                if self.captions_paused { pal.ink3 } else { pal.active_drawer_ink },
                 2.0,
             );
-            let sub_txt = if self.caption_text.is_empty() {
-                "实时字幕已开启"
-            } else {
-                self.caption_text.as_str()
-            };
-            text.draw_in_rect(
+
+            let pause_r = RectF::new(cr.x + cw - 74.0, cr.y + (ch - 30.0) * 0.5, 30.0, 30.0);
+            canvas.fill_round_rect(pause_r, 15.0, pal.chip);
+            icons.draw(
                 canvas,
-                sub_txt,
-                RectF::new(cr.x + 44.0, cr.y, cr.w - 60.0, cr.h),
-                14.5,
-                FontWeight::Medium,
-                pal.ink,
-                Align::Left,
+                if self.captions_paused { "play" } else { "pause" },
+                pause_r.inset(7.0, 7.0),
+                pal.icon2,
+                1.9,
             );
+            self.hits.push((pause_r, ToolHit::CaptionsTogglePause));
+
+            let close_r = RectF::new(cr.x + cw - 38.0, cr.y + (ch - 30.0) * 0.5, 30.0, 30.0);
+            canvas.fill_round_rect(close_r, 15.0, pal.chip);
+            icons.draw(canvas, "close", close_r.inset(7.0, 7.0), pal.icon2, 1.9);
+            self.hits.push((close_r, ToolHit::CaptionsClose));
+            regions.push(RectF::new(pause_r.x - 4.0, cr.y, cw - (pause_r.x - cr.x) + 4.0, ch));
+
+            let txt_w = (cw - 128.0).max(80.0);
+            if lines.is_empty() {
+                let placeholder = if self.captions_paused {
+                    "实时字幕已暂停"
+                } else if let Some(ref st_msg) = self.caption_status {
+                    st_msg.as_str()
+                } else {
+                    "实时字幕已开启，正在聆听系统音频…"
+                };
+                text.draw_in_rect(
+                    canvas,
+                    placeholder,
+                    RectF::new(cr.x + 44.0, cr.y, txt_w, ch),
+                    14.2,
+                    FontWeight::Medium,
+                    pal.ink2,
+                    Align::Left,
+                );
+            } else {
+                let line_h = 22.0_f32;
+                let total_h = (lines.len() as f32) * line_h;
+                let start_y = cr.y + (ch - total_h) * 0.5;
+                for (i, (ln, is_partial)) in lines.iter().enumerate() {
+                    let is_latest = i + 1 == lines.len();
+                    text.draw_in_rect(
+                        canvas,
+                        ln,
+                        RectF::new(cr.x + 44.0, start_y + (i as f32) * line_h, txt_w, line_h),
+                        14.2,
+                        if is_latest { FontWeight::Medium } else { FontWeight::Normal },
+                        if *is_partial {
+                            pal.acc_ink
+                        } else if is_latest {
+                            pal.ink
+                        } else {
+                            pal.ink2
+                        },
+                        Align::Left,
+                    );
+                }
+            }
         }
 
         // 5. Optional Stylus Floating Orb (`prefs.pen_orb` — OFF by default)
@@ -1401,8 +1544,8 @@ impl CompanionTools {
             if self.annot_bar_rect.contains(x, y) {
                 return true;
             }
-            let col = INK_COLORS[self.annot_color_idx];
-            let bw = INK_WIDTHS[self.annot_width_idx];
+            let col = INK_COLORS.get(self.annot_color_idx).copied().unwrap_or(INK_COLORS[0]);
+            let bw = INK_WIDTHS.get(self.annot_width_idx).copied().unwrap_or(INK_WIDTHS[1]);
             match self.annot_tool {
                 AnnotTool::Pen | AnnotTool::Highlighter => {
                     let stroke = InkStroke {
@@ -1571,6 +1714,9 @@ impl CompanionTools {
                         1.0
                     };
                     *max_press = max_press.max(press);
+                    if stroke.pts.len() >= 16_384 {
+                        return false;
+                    }
                     stroke.pts.push(StrokePt {
                         x,
                         y,
@@ -1828,6 +1974,23 @@ impl CompanionTools {
                 self.pending_annot_export = PendingAnnotExport::SaveFile;
                 return ToolEffect::SavedToast("批注已保存至 ~/Pictures");
             }
+            ToolHit::CaptionsTogglePause => {
+                self.captions_paused = !self.captions_paused;
+                if self.captions_paused {
+                    self.asr.stop();
+                } else if self.captions_enabled_prev {
+                    self.caption_status = None;
+                    self.asr.start("system");
+                }
+            }
+            ToolHit::CaptionsClose => {
+                let off_prefs = ShellPrefs {
+                    live_captions: false,
+                    ..Default::default()
+                };
+                let _ = self.poll_asr(&off_prefs);
+                return ToolEffect::CloseLiveCaptions;
+            }
             ToolHit::AnnotClose => {
                 self.annot_open = false;
                 self.annot_items.clear();
@@ -1891,6 +2054,73 @@ fn draw_arrow(canvas: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32, width: f3
     canvas.draw_line(x1, y1, rx, ry, width, color);
 }
 
+fn safe_user_home() -> Option<PathBuf> {
+    let raw = std::env::var("HOME").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "/tmp" || trimmed.starts_with("/tmp/") {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    p.is_absolute().then_some(p)
+}
+
+fn safe_runtime_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::getuid() };
+    let cand = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+    if !cand.is_absolute() {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&cand).ok()?;
+    if !meta.is_dir() || meta.uid() != uid || (meta.mode() & 0o077) != 0 {
+        return None;
+    }
+    Some(cand)
+}
+
+fn load_note_bounded(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let mut s = String::new();
+    f.take(256 * 1024).read_to_string(&mut s).ok()?;
+    Some(s)
+}
+
+fn save_note_atomic(path: &std::path::Path, content: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if content.len() > 256 * 1024 {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
+    }
+    let tmp = path.with_extension("txt.tmp");
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+    {
+        if f.write_all(content.as_bytes()).is_ok() && f.sync_all().is_ok() {
+            let _ = fs::rename(&tmp, path);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
 fn build_mosaic_cells(
     rect: RectF,
     bg: Option<&BitmapIcon>,
@@ -1898,21 +2128,59 @@ fn build_mosaic_cells(
     sh: f32,
 ) -> Vec<(RectF, Rgba)> {
     const CELL: f32 = 12.0;
-    if rect.w < 2.0 || rect.h < 2.0 || sw <= 1.0 || sh <= 1.0 {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.w.is_finite()
+        || !rect.h.is_finite()
+        || !sw.is_finite()
+        || !sh.is_finite()
+        || sw <= 1.0
+        || sh <= 1.0
+    {
         return Vec::new();
     }
-    let cols = ((rect.w / CELL).ceil() as usize).clamp(1, 140);
-    let rows = ((rect.h / CELL).ceil() as usize).clamp(1, 90);
-    let cw = rect.w / (cols as f32);
-    let ch = rect.h / (rows as f32);
+    let Some(clipped) = rect.intersect(RectF::new(0.0, 0.0, sw, sh)) else {
+        return Vec::new();
+    };
+    if clipped.w < 2.0 || clipped.h < 2.0 {
+        return Vec::new();
+    }
+    let cols = ((clipped.w / CELL).ceil() as usize).clamp(1, 140);
+    let rows = ((clipped.h / CELL).ceil() as usize).clamp(1, 90);
+    let cw = clipped.w / (cols as f32);
+    let ch = clipped.h / (rows as f32);
+    let (u0, u_span, v0, v_span) = if let Some(bmp) = bg {
+        let iw = bmp.pixmap.width() as f32;
+        let ih = bmp.pixmap.height() as f32;
+        if iw > 0.0 && ih > 0.0 {
+            let img_aspect = iw / ih;
+            let box_aspect = sw / sh;
+            if img_aspect > box_aspect {
+                let vis_u = box_aspect / img_aspect;
+                ((1.0 - vis_u) * 0.5, vis_u, 0.0, 1.0)
+            } else {
+                let vis_v = img_aspect / box_aspect;
+                (0.0, 1.0, (1.0 - vis_v) * 0.5, vis_v)
+            }
+        } else {
+            (0.0, 1.0, 0.0, 1.0)
+        }
+    } else {
+        (0.0, 1.0, 0.0, 1.0)
+    };
     let mut cells = Vec::with_capacity(cols * rows);
     for r in 0..rows {
         for c in 0..cols {
-            let x = rect.x + (c as f32) * cw;
-            let y = rect.y + (r as f32) * ch;
+            let x = clipped.x + (c as f32) * cw;
+            let y = clipped.y + (r as f32) * ch;
             let cr = RectF::new(x, y, cw + 0.5, ch + 0.5);
             let col = if let Some(bmp) = bg {
-                bmp.sample_avg_rgba(x / sw, y / sh, (x + cw) / sw, (y + ch) / sh)
+                bmp.sample_avg_rgba(
+                    u0 + (x / sw) * u_span,
+                    v0 + (y / sh) * v_span,
+                    u0 + ((x + cw) / sw) * u_span,
+                    v0 + ((y + ch) / sh) * v_span,
+                )
             } else if (r + c) % 2 == 0 {
                 Rgba::hex(0x64748b)
             } else {
@@ -1925,8 +2193,11 @@ fn build_mosaic_cells(
 }
 
 fn save_annotated_canvas(canvas: &Canvas) {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let dir = format!("{home}/Pictures");
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(home) = safe_user_home() else { return };
+    let Ok(bytes) = canvas.encode_png_bytes() else { return };
+    let dir = home.join("Pictures");
     let _ = fs::create_dir_all(&dir);
     let mut now: libc::time_t = 0;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -1934,8 +2205,8 @@ fn save_annotated_canvas(canvas: &Canvas) {
         libc::time(&mut now);
         libc::localtime_r(&now, &mut tm);
     }
-    let fname = format!(
-        "{dir}/Annot_{:04}{:02}{:02}_{:02}{:02}{:02}.png",
+    let stem = format!(
+        "Annot_{:04}{:02}{:02}_{:02}{:02}{:02}",
         tm.tm_year + 1900,
         tm.tm_mon + 1,
         tm.tm_mday,
@@ -1943,8 +2214,44 @@ fn save_annotated_canvas(canvas: &Canvas) {
         tm.tm_min,
         tm.tm_sec
     );
-    let _ = canvas.save_png(&fname);
-    // Close annotation overlay after saving
+    for suffix in 0..100u32 {
+        let name = if suffix == 0 {
+            format!("{stem}.png")
+        } else {
+            format!("{stem}_{suffix}.png")
+        };
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dir.join(name))
+        {
+            let _ = f.write_all(&bytes);
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod g25_fix_02_tests {
+    use super::*;
+
+    #[test]
+    fn mosaic_rejects_nan_clips_offscreen_and_note_saves_0600() {
+        assert!(build_mosaic_cells(RectF::new(f32::NAN, 0.0, 50.0, 50.0), None, 800.0, 600.0).is_empty());
+        let off = build_mosaic_cells(RectF::new(-40.0, -40.0, 64.0, 64.0), None, 800.0, 600.0);
+        assert!(!off.is_empty());
+        assert!(off.iter().all(|(r, _)| r.x >= 0.0 && r.y >= 0.0));
+
+        let p = std::env::temp_dir().join(format!("tb520fu_note_fix02_{}.txt", std::process::id()));
+        let _ = fs::remove_file(&p);
+        save_note_atomic(&p, "secret-quick-note");
+        assert_eq!(load_note_bounded(&p).as_deref(), Some("secret-quick-note"));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&p).expect("meta").permissions().mode() & 0o777, 0o600);
+        let _ = fs::remove_file(&p);
+    }
 }
 
 #[cfg(test)]
@@ -2048,4 +2355,313 @@ mod tests {
         assert_eq!(tools.annot_items.len(), 2);
         assert!(matches!(tools.annot_items[1], AnnotItem::Arrow { .. }));
     }
+}
+
+
+#[cfg(test)]
+mod live_captions_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    #[test]
+    fn live_captions_asr_socket_e2e_rolling_history_pause_and_zero_residue_close() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "tb520fu_shell_cap_e2e_{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let mut tools = CompanionTools::new();
+        let mut prefs = ShellPrefs {
+            live_captions: false,
+            ..Default::default()
+        };
+        let sys = SysSnapshot::default();
+
+        // 1. Disabled -> zero connections, zero redraws
+        assert!(!tools.poll_asr(&prefs));
+        assert!(!tools.tick(0.016, &sys, &prefs));
+
+        // 2. Missing socket -> graceful fallback status without panic
+        let missing = std::env::temp_dir().join(format!(
+            "tb520fu_shell_cap_missing_{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        tools.set_asr_socket_path(Some(missing));
+        prefs.live_captions = true;
+        assert!(tools.poll_asr(&prefs));
+        let mut got_err_status = false;
+        for _ in 0..80 {
+            let _ = tools.poll_asr(&prefs);
+            if tools.caption_status.is_some() {
+                got_err_status = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got_err_status, "missing socket must populate fallback status");
+        prefs.live_captions = false;
+        assert!(tools.poll_asr(&prefs));
+        assert!(tools.caption_status.is_none());
+
+        // 3. Real UnixListener fake server: start(system) -> 3 finals + 1 partial -> rolling 2 lines -> stop
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept system captions client");
+            conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut rdr = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            rdr.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), r#"{"cmd":"start","source":"system"}"#);
+
+            for msg in [
+                r#"{"type":"final","text":"第一句历史字幕","seq":1}"#,
+                r#"{"type":"final","text":"第二句历史字幕","seq":2}"#,
+                r#"{"type":"final","text":"第三句保留字幕","seq":3}"#,
+                r#"{"type":"partial","text":"正在播报第四句…","seq":4}"#,
+            ] {
+                conn.write_all(msg.as_bytes()).unwrap();
+                conn.write_all(b"\n").unwrap();
+            }
+            conn.flush().unwrap();
+
+            let mut stop_line = String::new();
+            let n = rdr.read_line(&mut stop_line).unwrap();
+            assert!(n > 0, "expected stop command on live_captions=false");
+            assert_eq!(stop_line.trim(), r#"{"cmd":"stop"}"#);
+        });
+
+        tools.set_asr_socket_path(Some(sock_path.clone()));
+        prefs.live_captions = true;
+        assert!(tools.poll_asr(&prefs));
+
+        let mut synced = false;
+        for _ in 0..120 {
+            let _ = tools.poll_asr(&prefs);
+            if tools.caption_partial == "正在播报第四句…" && tools.caption_history.len() == 2 {
+                synced = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(synced, "expected 2 rolling finals + active partial");
+        assert_eq!(
+            tools.caption_history.iter().cloned().collect::<Vec<_>>(),
+            vec!["第二句历史字幕".to_string(), "第三句保留字幕".to_string()]
+        );
+
+        // Toggle off -> sends {"cmd":"stop"}, closes socket, leaves zero residual text
+        prefs.live_captions = false;
+        assert!(tools.poll_asr(&prefs));
+        assert!(tools.caption_history.is_empty());
+        assert!(tools.caption_partial.is_empty());
+        assert!(!tools.poll_asr(&prefs));
+
+        srv.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn corner_action_parses_all_variants_and_unknown_defaults_to_none() {
+        assert_eq!(CornerAction::parse("quick_note"), CornerAction::QuickNote);
+        assert_eq!(CornerAction::parse("screenshot_annot"), CornerAction::ScreenshotAnnot);
+        assert_eq!(CornerAction::parse("console"), CornerAction::Console);
+        assert_eq!(CornerAction::parse("control_center"), CornerAction::ControlCenter);
+        assert_eq!(CornerAction::parse("none"), CornerAction::None);
+        assert_eq!(CornerAction::parse("QUICK_NOTE"), CornerAction::None);
+    }
+
+    #[test]
+    fn build_mosaic_cells_degenerate_huge_and_bitmap_sampling() {
+        assert!(build_mosaic_cells(RectF::new(0.0, 0.0, 1.5, 40.0), None, 1472.0, 920.0).is_empty());
+        assert!(build_mosaic_cells(RectF::new(0.0, 0.0, 40.0, 40.0), None, 0.0, 920.0).is_empty());
+        let huge = build_mosaic_cells(RectF::new(0.0, 0.0, 9999.0, 9999.0), None, 4096.0, 4096.0);
+        assert_eq!(huge.len(), 140 * 90);
+
+        let mut pm = tiny_skia::Pixmap::new(16, 16).expect("pixmap");
+        { let d = pm.data_mut(); for i in (0..d.len()).step_by(4) { d[i..i + 4].copy_from_slice(&[200, 40, 20, 255]); } }
+        let bmp = BitmapIcon::from_pixmap(pm);
+        let sampled = build_mosaic_cells(RectF::new(20.0, 20.0, 24.0, 24.0), Some(&bmp), 100.0, 100.0);
+        assert_eq!((sampled.len(), sampled[0].1), (4, Rgba::rgb(200, 40, 20)));
+    }
+
+    #[test]
+    fn annotation_pen_highlighter_degenerate_drop_undo_and_clear() {
+        let mut tools = CompanionTools::new();
+        tools.annot_open = true;
+        tools.last_screen_w = 1472.0;
+        tools.last_screen_h = 920.0;
+        let prefs = ShellPrefs::default();
+        let niri = NiriSnapshot::default();
+        let mut sys = SysSnapshot::default();
+
+        tools.annot_tool = AnnotTool::Pen;
+        assert!(tools.on_touch_down(0, 100.0, 100.0, 1472.0, 920.0, &prefs));
+        assert!(tools.on_touch_motion(0, 180.0, 120.0));
+        let _ = tools.on_touch_up(0, 180.0, 120.0, &mut sys, &niri);
+        assert!(tools.annot_predicted.is_empty() && tools.annot_items.len() == 1);
+
+        tools.annot_tool = AnnotTool::Rect;
+        assert!(tools.on_touch_down(0, 300.0, 300.0, 1472.0, 920.0, &prefs));
+        assert!(tools.on_touch_motion(0, 302.0, 303.0));
+        let _ = tools.on_touch_up(0, 302.0, 303.0, &mut sys, &niri);
+        assert_eq!(tools.annot_items.len(), 1, "tiny <6px rect must be dropped");
+
+        tools.annot_tool = AnnotTool::Highlighter;
+        assert!(tools.on_touch_down(0, 120.0, 220.0, 1472.0, 920.0, &prefs));
+        assert!(tools.on_touch_motion(0, 260.0, 220.0));
+        let _ = tools.on_touch_up(0, 260.0, 220.0, &mut sys, &niri);
+        assert_eq!(tools.annot_items.len(), 2);
+
+        let mut canvas = Canvas::new(1472, 920, 1.0);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let pal = tb520fu_ui::color::Palette::for_skin(tb520fu_ui::color::Skin::GlassDark);
+        let _ = tools.render(&mut canvas, &icons, &mut text, &pal, &sys, &niri, &prefs);
+
+        let (ux, uy) = tools.hits.iter().find(|(_, h)| matches!(h, ToolHit::AnnotUndo)).expect("undo").0.center();
+        assert!(tools.on_touch_down(1, ux, uy, 1472.0, 920.0, &prefs));
+        let _ = tools.on_touch_up(1, ux, uy, &mut sys, &niri);
+        assert_eq!(tools.annot_items.len(), 1);
+
+        let (cx, cy) = tools.hits.iter().find(|(_, h)| matches!(h, ToolHit::AnnotClear)).expect("clear").0.center();
+        assert!(tools.on_touch_down(1, cx, cy, 1472.0, 920.0, &prefs));
+        let _ = tools.on_touch_up(1, cx, cy, &mut sys, &niri);
+        assert!(tools.annot_items.is_empty());
+    }
+
+    #[test]
+    fn draw_primitives_handle_empty_single_point_and_short_arrows() {
+        let mut canvas = Canvas::new(400, 300, 1.0);
+        draw_ink_polyline(&mut canvas, &[], Rgba::WHITE, 4.0);
+        draw_highlighter_polyline(&mut canvas, &[], Rgba::WHITE, 12.0);
+        draw_arrow(&mut canvas, 50.0, 50.0, 51.0, 50.5, 4.0, Rgba::WHITE);
+        assert!(canvas.instances.is_empty());
+
+        let pt = StrokePt { x: 40.0, y: 40.0, pressure: 0.8 };
+        draw_ink_polyline(&mut canvas, &[pt], Rgba::WHITE, 4.0);
+        draw_highlighter_polyline(&mut canvas, &[pt], Rgba::WHITE, 12.0);
+        assert_eq!(canvas.instances.len(), 2);
+        draw_arrow(&mut canvas, 20.0, 20.0, 120.0, 80.0, 4.0, Rgba::WHITE);
+        assert_eq!(canvas.instances.len(), 5);
+    }
+
+    #[test]
+    fn window_pill_menu_toggles_and_auto_closes_on_overview_or_outside_tap() {
+        let mut tools = CompanionTools::new();
+        let mut canvas = Canvas::new(1472, 920, 1.0);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let pal = tb520fu_ui::color::Palette::for_skin(tb520fu_ui::color::Skin::GlassLight);
+        let sys = SysSnapshot::default();
+        let prefs = ShellPrefs::default();
+        let mut niri = NiriSnapshot {
+            windows: vec![crate::niri_ipc::WindowInfo { id: 77, is_floating: true, tile_width: 600.0, tile_height: 480.0, ..Default::default() }],
+            ..Default::default()
+        };
+
+        tools.open_window_menu(77, 736.0, 48.0, true);
+        tools.open_window_menu(77, 736.0, 48.0, true);
+        assert!(tools.win_menu.is_none());
+
+        tools.open_window_menu(77, 736.0, 48.0, true);
+        let _ = tools.render(&mut canvas, &icons, &mut text, &pal, &sys, &niri, &prefs);
+        assert!(tools.hits.iter().any(|(_, h)| matches!(h, ToolHit::WinMoveToTiling(77))));
+        assert!(tools.on_touch_down(0, 10.0, 800.0, 1472.0, 920.0, &prefs));
+        assert!(tools.win_menu.is_none());
+
+        tools.open_window_menu(77, 736.0, 48.0, true);
+        niri.overview = true;
+        let _ = tools.render(&mut canvas, &icons, &mut text, &pal, &sys, &niri, &prefs);
+        assert!(tools.win_menu.is_none());
+    }
+
+    #[test]
+    fn quick_note_drag_focus_and_ime_caret_rect() {
+        let mut tools = CompanionTools::new();
+        tools.note_open = true;
+        tools.note_text = "测试便签".into();
+        tools.note_ime_preedit = "ni".into();
+        let mut canvas = Canvas::new(1472, 920, 1.0);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let pal = tb520fu_ui::color::Palette::for_skin(tb520fu_ui::color::Skin::GlassLight);
+        let mut sys = SysSnapshot::default();
+        let niri = NiriSnapshot::default();
+        let prefs = ShellPrefs::default();
+
+        let _ = tools.render(&mut canvas, &icons, &mut text, &pal, &sys, &niri, &prefs);
+        let (hx, hy) = tools.note_header_rect.center();
+        assert!(tools.on_touch_down(0, hx, hy, 1472.0, 920.0, &prefs));
+        assert!(tools.on_touch_motion(0, hx - 120.0, hy + 50.0));
+        let _ = tools.on_touch_up(0, hx - 120.0, hy + 50.0, &mut sys, &niri);
+        assert!(tools.note_pos.0 < 1000.0);
+
+        let _ = tools.render(&mut canvas, &icons, &mut text, &pal, &sys, &niri, &prefs);
+        let (bx, by) = tools.hits.iter().find(|(_, h)| matches!(h, ToolHit::NoteFocusInput)).expect("body").0.center();
+        assert!(tools.on_touch_down(1, bx, by, 1472.0, 920.0, &prefs));
+        assert_eq!(tools.on_touch_up(1, bx, by, &mut sys, &niri), ToolEffect::FocusQuickNoteOsk);
+        let _ = tools.render(&mut canvas, &icons, &mut text, &pal, &sys, &niri, &prefs);
+        assert!(tools.note_caret_rect.is_some());
+    }
+
+    #[test]
+    fn corner_swipe_triggers_configured_actions_once_per_gesture() {
+        let mut tools = CompanionTools::new();
+        let mut prefs = ShellPrefs {
+            pen_corners: true,
+            corner_left: "console".into(),
+            corner_right: "quick_note".into(),
+            ..Default::default()
+        };
+        let mut sys = SysSnapshot::default();
+        let niri = NiriSnapshot::default();
+        let _ = tools.tick(0.016, &sys, &prefs);
+
+        assert!(tools.on_touch_down(0, 12.0, 910.0, 1472.0, 920.0, &prefs));
+        assert!(!tools.on_touch_motion(0, 20.0, 900.0));
+        assert!(tools.on_touch_motion(0, 60.0, 850.0));
+        assert!(!tools.on_touch_motion(0, 90.0, 820.0));
+        assert_eq!(tools.on_touch_up(0, 90.0, 820.0, &mut sys, &niri), ToolEffect::OpenConsole);
+
+        assert!(tools.on_touch_down(1, 1460.0, 912.0, 1472.0, 920.0, &prefs));
+        assert!(tools.on_touch_motion(1, 1410.0, 850.0));
+        assert_eq!(tools.on_touch_up(1, 1410.0, 850.0, &mut sys, &niri), ToolEffect::FocusQuickNoteOsk);
+        prefs.pen_corners = false;
+        assert!(tools.note_open && tools.note_focused);
+    }
+
+    #[test]
+    fn live_captions_long_error_truncates_cleanly() {
+        let sock_path = std::env::temp_dir().join(format!("tb520fu_shell_cap_err_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind");
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let _ = conn.write_all(b"{\"type\":\"error\",\"msg\":\"0123456789abcdefghijklmnopqrstuvwxyz0123456789\"}\n");
+                let _ = conn.flush();
+            }
+        });
+
+        let mut tools = CompanionTools::new();
+        tools.set_asr_socket_path(Some(sock_path.clone()));
+        let mut prefs = ShellPrefs { live_captions: true, ..Default::default() };
+        let _ = tools.poll_asr(&prefs);
+        for _ in 0..80 {
+            let _ = tools.poll_asr(&prefs);
+            if tools.caption_status.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(tools.caption_status.as_deref(), Some("实时字幕：识别流异常已停止"));
+        prefs.live_captions = false;
+        let _ = tools.poll_asr(&prefs);
+        let _ = srv.join();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
 }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Native polkit `AuthenticationAgent` (Wave 1 #3): registers on the **system**
+//! Native polkit `AuthenticationAgent`: registers on the **system**
 //! bus for our logind session, renders a liquid-glass password dialog on the
 //! tools layer, and verifies passwords through polkit's setuid
 //! `polkit-agent-helper-1` (the standard agent protocol; the one intentional
@@ -62,26 +62,60 @@ enum Resolve {
 struct Pending {
     resolvers: HashMap<String, tokio::sync::oneshot::Sender<Resolve>>,
     requests: HashMap<String, PolkitRequest>,
+    active_cookie: Option<String>,
+    queue: std::collections::VecDeque<String>,
 }
 
 impl Pending {
-    /// Atomically remove both the D-Bus oneshot resolver and cached request metadata for `cookie`,
-    /// preventing stale entries from leaking in `requests` across retries, cancels, or timeouts.
-    fn remove_cookie(&mut self, cookie: &str) -> Option<tokio::sync::oneshot::Sender<Resolve>> {
+    /// Atomically remove `cookie` from resolvers/requests/queue and, if it was the active dialog,
+    /// promote the next still-live queued request so sequential/concurrent Polkit prompts never stall.
+    fn remove_cookie(
+        &mut self,
+        cookie: &str,
+    ) -> (
+        Option<tokio::sync::oneshot::Sender<Resolve>>,
+        Option<PolkitRequest>,
+    ) {
         self.requests.remove(cookie);
-        self.resolvers.remove(cookie)
+        let resolver = self.resolvers.remove(cookie);
+        self.queue.retain(|c| c != cookie);
+        let next = if self.active_cookie.as_deref() == Some(cookie) {
+            self.active_cookie = None;
+            let mut promoted = None;
+            while let Some(next_cookie) = self.queue.pop_front() {
+                if self.resolvers.contains_key(&next_cookie) {
+                    if let Some(req) = self.requests.get(&next_cookie).cloned() {
+                        self.active_cookie = Some(next_cookie);
+                        promoted = Some(req);
+                        break;
+                    }
+                }
+            }
+            promoted
+        } else {
+            None
+        };
+        (resolver, next)
+    }
+}
+
+fn zeroize_string_in_place(s: &mut String) {
+    // SAFETY: writing zeroes via raw pointer over full allocation capacity (0..cap)
+    // without creating a `&mut [u8]` over uninitialized spare capacity.
+    unsafe {
+        let v = s.as_mut_vec();
+        let ptr = v.as_mut_ptr();
+        let cap = v.capacity();
+        for i in 0..cap {
+            std::ptr::write_volatile(ptr.add(i), 0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        v.set_len(0);
     }
 }
 
 fn zeroize_string(mut s: String) {
-    // SAFETY: writing zeroes to owned Vec<u8> bytes up to len before drop.
-    let bytes = unsafe { s.as_bytes_mut() };
-    for b in bytes {
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    zeroize_string_in_place(&mut s);
     drop(s);
 }
 
@@ -128,7 +162,10 @@ impl AgentIface {
         };
         let uid = match props.get("uid").map(|v| unwrap(v)) {
             Some(Value::U32(u)) => *u,
-            Some(Value::I32(i)) => *i as u32,
+            Some(Value::I32(i)) if *i >= 0 => *i as u32,
+            Some(Value::I32(_)) => {
+                return Err(zbus::fdo::Error::InvalidArgs("negative identity uid".into()));
+            }
             _ => 0,
         };
         let user_label = username_for_uid(uid).unwrap_or_else(|| format!("uid {uid}"));
@@ -141,35 +178,55 @@ impl AgentIface {
             identity_uid: uid,
         };
         let (tx, rx) = tokio::sync::oneshot::channel::<Resolve>();
-        {
+        let notify_now = {
             let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if p.resolvers.contains_key(cookie) {
+                return Err(zbus::fdo::Error::Failed("duplicate authentication cookie".into()));
+            }
             p.resolvers.insert(cookie.to_string(), tx);
             p.requests.insert(cookie.to_string(), req.clone());
+            if p.active_cookie.is_none() {
+                p.active_cookie = Some(cookie.to_string());
+                true
+            } else {
+                p.queue.push_back(cookie.to_string());
+                false
+            }
+        };
+        if notify_now {
+            self.ui.send(PolkitEvent::Begin(req));
         }
-        self.ui.send(PolkitEvent::Begin(req));
         match tokio::time::timeout(std::time::Duration::from_secs(120), rx).await {
             Ok(Ok(Resolve::Authenticated)) => {
-                self.pending
+                let (_, next) = self
+                    .pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove_cookie(cookie);
+                if let Some(next_req) = next {
+                    self.ui.send(PolkitEvent::Begin(next_req));
+                }
                 Ok(())
             }
             _ => {
-                self.pending
+                let (_, next) = self
+                    .pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove_cookie(cookie);
                 self.ui.send(PolkitEvent::Done {
                     cookie: cookie.to_string(),
                 });
+                if let Some(next_req) = next {
+                    self.ui.send(PolkitEvent::Begin(next_req));
+                }
                 Err(zbus::fdo::Error::Failed("authentication cancelled".into()))
             }
         }
     }
 
     async fn cancel_authentication(&self, cookie: &str) -> zbus::fdo::Result<()> {
-        let tx = self
+        let (tx, next) = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -180,6 +237,9 @@ impl AgentIface {
         self.ui.send(PolkitEvent::Done {
             cookie: cookie.to_string(),
         });
+        if let Some(next_req) = next {
+            self.ui.send(PolkitEvent::Begin(next_req));
+        }
         Ok(())
     }
 }
@@ -188,11 +248,11 @@ fn unwrap(v: &OwnedValue) -> &Value<'_> {
     unwrap_value(&**v)
 }
 
-fn unwrap_value<'a, 'b>(v: &'a Value<'b>) -> &'a Value<'b> {
-    match v {
-        Value::Value(inner) => unwrap_value(inner),
-        other => other,
+fn unwrap_value<'a, 'b>(mut v: &'a Value<'b>) -> &'a Value<'b> {
+    while let Value::Value(inner) = v {
+        v = inner;
     }
+    v
 }
 
 fn username_for_uid(uid: u32) -> Option<String> {
@@ -443,7 +503,7 @@ fn apply_submit_outcome(
         // The setuid helper already called AuthenticationAgentResponse2 as uid 0
         // (the public method rejects non-root callers); our Begin reply just closes
         // the challenge and frees both maps.
-        let tx = pending
+        let (tx, next) = pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove_cookie(&cookie);
@@ -451,6 +511,9 @@ fn apply_submit_outcome(
             let _ = tx.send(Resolve::Authenticated);
         }
         ui.send(PolkitEvent::Done { cookie });
+        if let Some(next_req) = next {
+            ui.send(PolkitEvent::Begin(next_req));
+        }
     } else {
         // Wrong password: keep `resolvers` and `requests` alive so the user can retry
         // on the same valid polkitd cookie until they succeed, cancel, or time out.
@@ -462,12 +525,14 @@ fn apply_submit_outcome(
         if still_active {
             ui.send(PolkitEvent::Failure { cookie });
         } else {
-            pending
+            let (_, next) = pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .requests
-                .remove(&cookie);
+                .remove_cookie(&cookie);
             ui.send(PolkitEvent::Done { cookie });
+            if let Some(next_req) = next {
+                ui.send(PolkitEvent::Begin(next_req));
+            }
         }
     }
 }
@@ -476,7 +541,7 @@ async fn handle_cmd(cmd: PolkitCmd, pending: &Arc<Mutex<Pending>>, ui: &UiNotifi
     match cmd {
         PolkitCmd::Cancel { cookie } => {
             eprintln!("tb520fu-polkit: cancel cookie={cookie}");
-            let tx = pending
+            let (tx, next) = pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove_cookie(&cookie);
@@ -484,12 +549,12 @@ async fn handle_cmd(cmd: PolkitCmd, pending: &Arc<Mutex<Pending>>, ui: &UiNotifi
                 let _ = tx.send(Resolve::Cancelled);
             }
             ui.send(PolkitEvent::Done { cookie });
+            if let Some(next_req) = next {
+                ui.send(PolkitEvent::Begin(next_req));
+            }
         }
         PolkitCmd::Submit { cookie, password } => {
-            eprintln!(
-                "tb520fu-polkit: submit cookie={cookie} len={}",
-                password.len()
-            );
+            eprintln!("tb520fu-polkit: submit cookie={cookie}");
             let req = {
                 let p = pending.lock().unwrap_or_else(|e| e.into_inner());
                 if p.resolvers.contains_key(&cookie) {
@@ -538,6 +603,12 @@ pub struct PolkitDialog {
     press: Option<(i32, f32, f32)>,
 }
 
+impl Drop for PolkitDialog {
+    fn drop(&mut self) {
+        zeroize_string_in_place(&mut self.buf);
+    }
+}
+
 impl PolkitDialog {
     pub fn new(req: PolkitRequest) -> Self {
         Self {
@@ -545,7 +616,7 @@ impl PolkitDialog {
             message: req.message,
             action_id: req.action_id,
             user_label: req.user_label,
-            buf: String::new(),
+            buf: String::with_capacity(128),
             error: None,
             verifying: false,
             rect: RectF::default(),
@@ -845,18 +916,33 @@ mod tests {
             assert!(p.requests.is_empty());
         }
 
-        // Cancel path also clears both maps.
+        // Cancel path also clears both maps and promotes any queued request.
         let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        let (tx3, mut rx3) = tokio::sync::oneshot::channel();
+        let mut req3 = req();
+        req3.cookie = "c-3".into();
         {
             let mut p = pending.lock().unwrap();
             p.resolvers.insert("c-2".into(), tx2);
             p.requests.insert("c-2".into(), req());
-            let removed = p.remove_cookie("c-2").expect("resolver");
-            let _ = removed.send(Resolve::Cancelled);
+            p.active_cookie = Some("c-2".into());
+            p.resolvers.insert("c-3".into(), tx3);
+            p.requests.insert("c-3".into(), req3);
+            p.queue.push_back("c-3".into());
+            let (removed, next) = p.remove_cookie("c-2");
+            let _ = removed.expect("resolver").send(Resolve::Cancelled);
+            assert_eq!(next.as_ref().map(|r| r.cookie.as_str()), Some("c-3"));
+            assert_eq!(p.active_cookie.as_deref(), Some("c-3"));
+            let (removed3, next3) = p.remove_cookie("c-3");
+            let _ = removed3.expect("resolver3").send(Resolve::Authenticated);
+            assert!(next3.is_none());
+            assert!(p.active_cookie.is_none());
         }
         assert!(matches!(rx2.try_recv(), Ok(Resolve::Cancelled)));
+        assert!(matches!(rx3.try_recv(), Ok(Resolve::Authenticated)));
         let p = pending.lock().unwrap();
         assert!(p.resolvers.is_empty());
         assert!(p.requests.is_empty());
+        assert!(p.queue.is_empty());
     }
 }

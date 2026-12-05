@@ -1,7 +1,11 @@
+// SPDX-License-Identifier: MIT
 // Allow active local users in the `sudo` group to manage explicit timezone, NTP,
 // locale, hostname, and NetworkManager Wi-Fi actions from `tb520fu-settings` /
 // `tb520fu-shell` without a polkit agent (no prefix wildcards, no root nmcli).
 polkit.addRule(function(action, subject) {
+    if (!action || !subject || typeof action.id !== "string") {
+        return polkit.Result.NOT_HANDLED;
+    }
     var allowed = [
         "org.freedesktop.timedate1.set-timezone",
         "org.freedesktop.timedate1.set-ntp",
@@ -19,4 +23,5 @@ polkit.addRule(function(action, subject) {
         subject.active && subject.local && subject.isInGroup("sudo")) {
         return polkit.Result.YES;
     }
+    return polkit.Result.NOT_HANDLED;
 });

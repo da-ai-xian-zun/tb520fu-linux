@@ -5,17 +5,26 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TARGET_USER="${TB520FU_USER:-${SUDO_USER:-debian}}"
-if [[ "$TARGET_USER" == "root" ]] || ! id "$TARGET_USER" >/dev/null 2>&1; then
-    TARGET_USER="$(awk -F: '$3 == 1000 { print $1; exit }' /etc/passwd || echo debian)"
-fi
-TARGET_UID="$(id -u "$TARGET_USER")"
-TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+CORE_BINS=(tb520fu-safetyd tb520fu-tuned tb520fu-daemon tb520fu-osk tb520fu-shell tb520fu-lock tb520fu-settings)
+OPT_BINS=(tb520fu-asr tb520fu-clipd tb520fu-mcp tb520fu-kdeconnect tb520fu-assistant)
+TMP_BUILD=""
+cleanup_tmp() {
+    if [[ -n "${TMP_BUILD}" && -d "${TMP_BUILD}" ]]; then
+        rm -rf "${TMP_BUILD}"
+    fi
+}
+trap cleanup_tmp EXIT
 
-if [[ "${EUID}" -ne 0 ]]; then
-    echo "Please run as root (e.g. sudo $0 $*)" >&2
-    exit 1
-fi
+usage() {
+    cat <<'EOF'
+Usage: sudo ./install-on-tablet.sh [OPTIONS]
+  --with-deps              Install Debian runtime packages via apt-get
+  --with-fcitx-addon       Build and install fcitx5 liby700osk.so addon
+  --overwrite-niri-config  Backup and replace ~/.config/niri/config.kdl
+  --rollback               Stop services and restore pre-Rust desktop state
+  -h, --help               Show this help message
+EOF
+}
 
 WITH_DEPS=0
 WITH_ADDON=0
@@ -27,8 +36,37 @@ for arg in "$@"; do
         --with-fcitx-addon) WITH_ADDON=1 ;;
         --rollback) ROLLBACK=1 ;;
         --overwrite-niri-config) OVERWRITE_NIRI_CONFIG=1 ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: Unknown option '${arg}'." >&2
+            usage >&2
+            exit 2
+            ;;
     esac
 done
+
+if [[ "${EUID}" -ne 0 ]]; then
+    echo "Please run as root (e.g. sudo $0 $*)" >&2
+    exit 1
+fi
+
+TARGET_USER="${TB520FU_USER:-${SUDO_USER:-debian}}"
+if [[ "$TARGET_USER" == "root" ]] || ! id "$TARGET_USER" >/dev/null 2>&1; then
+    TARGET_USER="$(awk -F: '$3 == 1000 { print $1; exit }' /etc/passwd || echo debian)"
+fi
+if ! id "$TARGET_USER" >/dev/null 2>&1; then
+    echo "ERROR: Target desktop user '${TARGET_USER}' does not exist." >&2
+    exit 1
+fi
+TARGET_UID="$(id -u "$TARGET_USER")"
+TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+if [[ ! "$TARGET_UID" =~ ^[0-9]+$ || -z "$TARGET_HOME" || "$TARGET_HOME" == "/" || ! -d "$TARGET_HOME" ]]; then
+    echo "ERROR: Unsafe TARGET_UID='${TARGET_UID}' or TARGET_HOME='${TARGET_HOME}' for '${TARGET_USER}'." >&2
+    exit 1
+fi
 
 run_user_systemctl() {
     if [[ -d "/run/user/${TARGET_UID}" ]]; then
@@ -41,7 +79,7 @@ run_user_systemctl() {
 if [[ "$ROLLBACK" -eq 1 ]]; then
     echo "==> Rolling back TB520FU Rust Desktop Suite..."
     systemctl disable --now tb520fu-tuned.service tb520fu-safetyd.service tb520fu-daemon.service 2>/dev/null || true
-    run_user_systemctl disable --now tb520fu-shell.service tb520fu-osk.service tb520fu-idle.service
+    run_user_systemctl disable --now tb520fu-asr.service tb520fu-asr.socket tb520fu-shell.service tb520fu-osk.service tb520fu-idle.service
 
     rm -f /etc/systemd/system/tb520fu-safetyd.service /etc/systemd/system/tb520fu-tuned.service /etc/systemd/system/tb520fu-daemon.service
     rm -f /etc/systemd/system/system.slice.d/50-tb520fu-cpuset.conf
@@ -51,18 +89,24 @@ if [[ "$ROLLBACK" -eq 1 ]]; then
     systemctl unmask power-profiles-daemon.service 2>/dev/null || true
     rm -f /etc/polkit-1/rules.d/49-tb520fu-settings.rules
     rm -f /usr/local/bin/tb520fu-settings /usr/share/applications/fyi.tb520fu.Settings.desktop
+    for opt_bin in "${OPT_BINS[@]}"; do
+        rm -f "/usr/local/bin/${opt_bin}"
+    done
     rm -f /usr/share/icons/hicolor/scalable/apps/fyi.tb520fu.Settings.svg
     udevadm control --reload-rules 2>/dev/null || true
     rm -f /etc/systemd/user/tb520fu-osk.service /usr/local/lib/systemd/user/tb520fu-osk.service
     rm -f /etc/systemd/user/tb520fu-idle.service /usr/local/lib/systemd/user/tb520fu-idle.service
+    rm -f /etc/systemd/user/tb520fu-asr.service /etc/systemd/user/tb520fu-asr.socket
+    rm -f /usr/local/lib/systemd/user/tb520fu-asr.service /usr/local/lib/systemd/user/tb520fu-asr.socket
     rm -f /usr/local/lib/systemd/user/tb520fu-shell.service
     if [[ -f /etc/systemd/user/tb520fu-shell.service.quickshell-bak ]]; then
         mv -f /etc/systemd/user/tb520fu-shell.service.quickshell-bak /etc/systemd/user/tb520fu-shell.service
     else
         rm -f /etc/systemd/user/tb520fu-shell.service
     fi
-    rm -f "${TARGET_HOME}/.config/systemd/user/niri.service.wants/tb520fu-"*.service
-    rm -f "${TARGET_HOME}/.config/systemd/user/graphical-session.target.wants/tb520fu-"*.service
+    rm -f "${TARGET_HOME}/.config/systemd/user/niri.service.wants/tb520fu-"*.{service,socket}
+    rm -f "${TARGET_HOME}/.config/systemd/user/graphical-session.target.wants/tb520fu-"*.{service,socket}
+    rm -f "${TARGET_HOME}/.config/systemd/user/sockets.target.wants/tb520fu-asr.socket"
 
     if [[ -f /etc/greetd/config.toml.tuigreet-bak ]]; then
         mv -f /etc/greetd/config.toml.tuigreet-bak /etc/greetd/config.toml
@@ -87,7 +131,10 @@ if [[ "$ROLLBACK" -eq 1 ]]; then
         mkdir -p /etc/systemd/user/default.target.wants
         ln -sf /etc/systemd/user/tb520fu-mute-led.service /etc/systemd/user/default.target.wants/tb520fu-mute-led.service
     fi
-    run_user_systemctl enable --now tb520fu-mute-led.service tb520fu-shell.service
+    run_user_systemctl enable --now tb520fu-mute-led.service
+    if [[ -f /etc/systemd/user/tb520fu-shell.service ]]; then
+        run_user_systemctl enable --now tb520fu-shell.service
+    fi
     echo "==> Rollback complete."
     exit 0
 fi
@@ -98,7 +145,7 @@ if [[ "$ARCH" != "aarch64" ]]; then
     exit 1
 fi
 
-for bin in tb520fu-safetyd tb520fu-tuned tb520fu-daemon tb520fu-osk tb520fu-shell tb520fu-lock tb520fu-settings; do
+for bin in "${CORE_BINS[@]}"; do
     if [[ ! -x "${HERE}/dist/aarch64/${bin}" ]]; then
         echo "ERROR: Missing prebuilt binary ${HERE}/dist/aarch64/${bin}" >&2
         exit 1
@@ -132,9 +179,15 @@ udevadm control --reload-rules 2>/dev/null || true
 udevadm trigger --subsystem-match=input 2>/dev/null || true
 
 echo "==> [2/7] Installing pure-Rust binaries & stock feather wallpaper..."
-for bin in tb520fu-safetyd tb520fu-tuned tb520fu-daemon tb520fu-osk tb520fu-shell tb520fu-lock tb520fu-settings; do
+for bin in "${CORE_BINS[@]}"; do
     install -Dm755 "${HERE}/dist/aarch64/${bin}" "/usr/local/bin/${bin}.new"
     mv -f "/usr/local/bin/${bin}.new" "/usr/local/bin/${bin}"
+done
+for opt_bin in "${OPT_BINS[@]}"; do
+    if [[ -x "${HERE}/dist/aarch64/${opt_bin}" ]]; then
+        install -Dm755 "${HERE}/dist/aarch64/${opt_bin}" "/usr/local/bin/${opt_bin}.new"
+        mv -f "/usr/local/bin/${opt_bin}.new" "/usr/local/bin/${opt_bin}"
+    fi
 done
 if [[ -f "${HERE}/assets/fyi.tb520fu.Settings.desktop" ]]; then
     install -Dm644 "${HERE}/assets/fyi.tb520fu.Settings.desktop" /usr/share/applications/fyi.tb520fu.Settings.desktop
@@ -176,7 +229,13 @@ install -Dm644 "${HERE}/systemd/slices/system.slice.d/50-tb520fu-cpuset.conf" /e
 install -Dm644 "${HERE}/systemd/slices/user-background.slice.d/50-tb520fu-cpuset.conf" /etc/systemd/user/background.slice.d/50-tb520fu-cpuset.conf
 install -Dm644 "${HERE}/systemd/slices/user-session.slice.d/50-tb520fu-weight.conf" /etc/systemd/user/session.slice.d/50-tb520fu-weight.conf
 install -Dm644 "${HERE}/systemd/user/tb520fu-shell.service" /etc/systemd/user/tb520fu-shell.service
-install -Dm644 "${HERE}/systemd/user/tb520fu-idle.service" /etc/systemd/user/tb520fu-idle.service
+if [[ -f "${HERE}/systemd/user/tb520fu-idle.service" ]]; then
+    install -Dm644 "${HERE}/systemd/user/tb520fu-idle.service" /etc/systemd/user/tb520fu-idle.service
+fi
+if [[ -f "${HERE}/systemd/user/tb520fu-asr.socket" && -f "${HERE}/systemd/user/tb520fu-asr.service" ]]; then
+    install -Dm644 "${HERE}/systemd/user/tb520fu-asr.socket" /etc/systemd/user/tb520fu-asr.socket
+    install -Dm644 "${HERE}/systemd/user/tb520fu-asr.service" /etc/systemd/user/tb520fu-asr.service
+fi
 
 # Retire standalone tb520fu-osk.service (now unified 3-in-1 inside tb520fu-shell; /usr/local/bin/tb520fu-osk remains as CLI shim)
 run_user_systemctl disable --now tb520fu-osk.service
@@ -317,16 +376,25 @@ fi
 echo "==> [7/7] Enabling & starting user session services..."
 sudo -u "$TARGET_USER" mkdir -p \
     "${TARGET_HOME}/.config/systemd/user/niri.service.wants" \
-    "${TARGET_HOME}/.config/systemd/user/graphical-session.target.wants"
+    "${TARGET_HOME}/.config/systemd/user/graphical-session.target.wants" \
+    "${TARGET_HOME}/.config/systemd/user/sockets.target.wants"
 for u in tb520fu-shell.service tb520fu-idle.service; do
-    ln -sf "/etc/systemd/user/${u}" "${TARGET_HOME}/.config/systemd/user/niri.service.wants/${u}"
-    ln -sf "/etc/systemd/user/${u}" "${TARGET_HOME}/.config/systemd/user/graphical-session.target.wants/${u}"
+    if [[ -f "/etc/systemd/user/${u}" ]]; then
+        ln -sf "/etc/systemd/user/${u}" "${TARGET_HOME}/.config/systemd/user/niri.service.wants/${u}"
+        ln -sf "/etc/systemd/user/${u}" "${TARGET_HOME}/.config/systemd/user/graphical-session.target.wants/${u}"
+    fi
 done
-chown -h "${TARGET_USER}:${TARGET_USER}" \
-    "${TARGET_HOME}/.config/systemd/user/niri.service.wants/"tb520fu-*.service \
-    "${TARGET_HOME}/.config/systemd/user/graphical-session.target.wants/"tb520fu-*.service
+if [[ -f /etc/systemd/user/tb520fu-asr.socket && -x /usr/local/bin/tb520fu-asr ]]; then
+    ln -sf /etc/systemd/user/tb520fu-asr.socket "${TARGET_HOME}/.config/systemd/user/sockets.target.wants/tb520fu-asr.socket"
+    ln -sf /etc/systemd/user/tb520fu-asr.socket "${TARGET_HOME}/.config/systemd/user/niri.service.wants/tb520fu-asr.socket"
+    ln -sf /etc/systemd/user/tb520fu-asr.socket "${TARGET_HOME}/.config/systemd/user/graphical-session.target.wants/tb520fu-asr.socket"
+fi
+chown -R -h "${TARGET_USER}:${TARGET_USER}" "${TARGET_HOME}/.config/systemd/user"
 
 run_user_systemctl daemon-reload
+if [[ -f /etc/systemd/user/tb520fu-asr.socket && -x /usr/local/bin/tb520fu-asr ]]; then
+    run_user_systemctl start tb520fu-asr.socket
+fi
 if ls "/run/user/${TARGET_UID}"/wayland-* >/dev/null 2>&1; then
     run_user_systemctl restart tb520fu-shell.service tb520fu-idle.service
 else

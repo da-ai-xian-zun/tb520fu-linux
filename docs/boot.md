@@ -1,3 +1,5 @@
+[English](boot.en.md)
+
 # 开机原理
 
 ## 总览

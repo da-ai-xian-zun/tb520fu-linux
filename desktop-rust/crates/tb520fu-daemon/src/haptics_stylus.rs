@@ -457,4 +457,43 @@ mod tests {
     fn daemon_ff_effect_size_is_48() {
         assert_eq!(std::mem::size_of::<FfEffect>(), 48);
     }
+
+    #[test]
+    fn g31_raw_input_event_and_ff_alignment_abi() {
+        assert_eq!(std::mem::align_of::<FfEffectUnion>(), 8);
+        assert_eq!(
+            std::mem::size_of::<RawInputEvent>(),
+            std::mem::size_of::<libc::input_event>()
+        );
+    }
+
+    #[test]
+    fn g31_stylus_input_state_tracks_hover_and_barrel_actions() {
+        let st = StylusInputState::default();
+        assert!(!st.hover.load(Ordering::Relaxed));
+        assert_eq!(st.action_seq.load(Ordering::Acquire), 0);
+        st.hover.store(true, Ordering::Relaxed);
+        st.action_code.store(BTN_STYLUS as u32, Ordering::Relaxed);
+        st.action_seq.fetch_add(1, Ordering::Release);
+        assert!(st.hover.load(Ordering::Relaxed));
+        assert_eq!(st.action_code.load(Ordering::Relaxed), 331);
+        assert_eq!(st.action_seq.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn g31_root_haptics_channel_ignores_zero_and_caps_queue() {
+        let (tx, rx) = mpsc::sync_channel::<(String, u16, u16)>(12);
+        let h = RootHaptics { tx };
+        h.pulse("left".into(), 0, 20);
+        h.pulse("right".into(), 8000, 0);
+        assert!(rx.try_recv().is_err());
+        for i in 0..20 {
+            h.pulse("left".into(), 4000 + i, 15);
+        }
+        let mut count = 0;
+        while rx.try_recv().is_ok() {
+            count += 1;
+        }
+        assert_eq!(count, 12);
+    }
 }

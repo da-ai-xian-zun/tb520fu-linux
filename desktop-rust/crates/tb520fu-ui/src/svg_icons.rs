@@ -549,7 +549,7 @@ const RAW_ICONS: &[(&str, &str)] = &[
     ("hdr", "<rect x=\"2.5\" y=\"5\" width=\"19\" height=\"14\" rx=\"3\"/><path d=\"M12 7.8L13.3 10.7L16.2 12L13.3 13.3L12 16.2L10.7 13.3L7.8 12L10.7 10.7Z\"/>"),
     ("plus", "<path d=\"M12 5.5V18.5M5.5 12H18.5\"/>"),
     ("minus", "<path d=\"M6 12H18\"/>"),
-    // Wave 3 tools: Screen Recording, Annotation (Highlighter / Arrow / Rect / Mosaic), Image Clip
+    // Toolbar icons: Screen Recording, Annotation (Highlighter / Arrow / Rect / Mosaic), Image Clip
     ("record", "<circle cx=\"12\" cy=\"12\" r=\"8.5\"/><circle cx=\"12\" cy=\"12\" r=\"4.2\" fill=\"currentColor\" stroke=\"none\"/>"),
     ("stop_square", "<rect x=\"6\" y=\"6\" width=\"12\" height=\"12\" rx=\"2.4\" fill=\"currentColor\" stroke=\"none\"/>"),
     ("highlighter", "<path d=\"M15.5 3.5L20.5 8.5L11 18H5.5V12.5Z\"/><path d=\"M4 20.5H19.5\"/>"),

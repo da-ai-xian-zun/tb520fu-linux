@@ -1,0 +1,127 @@
+# TB520FU 桌面统一配置文件 (`~/.config/tb520fu/config.toml`)
+# 直接编辑并保存此文件后，顶栏/控制中心 (`tb520fu-shell`)、屏幕键盘 (`tb520fu-osk`)、
+# 系统设置 (`tb520fu-settings`) 及 Niri 合成器会自动热重载生效。
+
+[appearance]
+# 界面外观: "glass-light" | "glass-dark" | "solid-light" | "solid-dark"
+skin = "glass-light"
+# 主题强调色: "blue" | "indigo" | "teal" | "amber" | "rose" | "emerald"
+accent = "blue"
+# 壁纸预设 ("stock" | "warm" | "aurora" | "nebula" | "snow") 或本地图片路径
+wallpaper = "stock"
+
+[display]
+# 内屏显示缩放倍率: 1.5 | 1.75 | 2.0 | 2.25
+scale = 2.0
+# 内屏 HDR 高动态范围 (Panel EDR + KTZ8866 HBM)
+hdr = true
+# HDR 峰值亮度目标 (cd/m², 650..=950)
+hdr_peak_nits = 900
+# 高刷新率 (true = 120Hz/144Hz, false = 60Hz)
+high_refresh = true
+# 自动旋转屏幕
+auto_rotate = true
+# 护眼模式
+night_light = false
+# 阅读模式
+reading_mode = false
+# 外接显示器配置 (留空表示自动)
+ext_name = ""
+ext_enabled = true
+ext_mode = ""
+# 外接显示器排列方向: "left" | "above" | "right"
+ext_position = "right"
+
+[window]
+# 分栏宽度档位百分比 (2..=5 档, 范围 20..=100)
+width_presets = [33, 50, 67, 100]
+# 窗口等比缩放: 扣除 36px 顶栏高度后保持原生 16:10 屏幕比例，其余档位同步缩放
+aspect_locked_presets = true
+# 单列/聚焦列对齐方式: "never" (默认靠左) | "on-overflow" (溢出居中) | "always" (始终居中)
+center_focused_column = "never"
+# 应用菜单默认启动模式: "new-col" | "stack" | "new-ws"
+launch_mode = "new-col"
+
+gaps = 12
+corner_radius = 8
+border_width = 2
+border_color = "#3b82f6"
+animation_speed = 1.0
+[control_center]
+# 下拉控制中心已启用磁贴顺序 (也可在下拉控制中心点右上角「编辑」自由增删排序)
+# 全部可用 ID:
+#   "auto_rotate", "auto_brightness", "keep_awake", "high_refresh",
+#   "bypass_power", "dnd", "torch", "virtual_keyboard", "standby_display",
+#   "night_light", "reading_mode", "dark_mode", "hdr", "aspect_scale",
+#   "mute", "screenshot_annot", "quick_note", "pen_orb", "pen_corners",
+#   "clipboard", "lock_screen"
+tiles = ["auto_rotate", "auto_brightness", "keep_awake", "high_refresh", "bypass_power", "dnd", "torch", "virtual_keyboard", "dark_mode"]
+# 应用抽屉常用列表 (Desktop ID)
+favorites = ["fyi.tb520fu.Settings", "foot", "firefox", "chromium", "org.gnome.Nautilus", "mpv", "code"]
+
+[power]
+# 屏幕常亮开关
+keep_awake = false
+# 屏幕常亮持久记忆 (true = 锁屏/重启后仍保留常亮状态; false = 锁屏或重启后自动关闭)
+keep_awake_persist = true
+# 插电待机显示
+standby_companion = true
+# 空闲自动锁屏秒数 (-1 = 永不, 60, 120, 300, 600)
+lock_secs = 600
+# 锁屏后自动休眠秒数 (0 = 不自动休眠, 300, 600, 1800)
+suspend_secs = 0
+profile = "balanced"
+
+[hardware]
+# 自动调节屏幕亮度
+autobright = true
+# 充电保护上限百分比 (90 = 旁路直供保护, 100 = 充满)
+charge_limit = 90
+
+[notifications]
+dnd = false
+dnd_fullscreen = true
+dnd_schedule_enabled = false
+dnd_start = "23:00"
+dnd_end = "07:30"
+# 锁屏通知显示: "full" | "redact" | "hide"
+lock_notif_mode = "full"
+# 横幅停留时长 (毫秒): 3000 | 4200 | 8000
+banner_timeout_ms = 4200
+seen_apps = ["系统通知", "日历", "Firefox ESR", "ZUI", "测试", "android"]
+muted_apps = []
+
+[input]
+tp_tap = true
+tp_natural_scroll = true
+tp_speed_pct = 55
+kb_caps_ctrl = false
+# 输入法切换快捷键: "ctrl-space" | "shift-l" | "super-space"
+ime_trigger = "ctrl-space"
+pen_corners = false
+pen_orb = false
+
+[osk]
+auto_popup = true
+# 键盘布局形态: "dock" | "split" | "float"
+mode = "dock"
+height_scale = 1.0
+sound_on = true
+# 按键音色: "std" | "soft" | "mech"
+sound = "std"
+sound_volume = 5
+haptic_level = 3
+bubble = true
+flick = true
+cursor_swipe = true
+tap_glow = true
+sym_lock = false
+float_x = 560
+float_y = 360
+pinned = []
+recent_emoji = []
+
+[topbar]
+show_seconds = false
+show_netspeed = false
+tray_collapse = false

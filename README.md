@@ -1,8 +1,10 @@
+[English](README.en.md)
+
 # tb520fu-linux
 
 让联想 Yoga Pad Pro 12.7（TB520FU，骁龙 8 Gen 3）运行主线 Linux，并与原厂 Android 双系统共存。
 
-*Mainline Linux for the Lenovo Yoga Pad Pro 12.7 (TB520FU, Snapdragon 8 Gen 3), dual-booting with stock Android. Documentation is in Chinese.*
+*Mainline Linux for the Lenovo Yoga Pad Pro 12.7 (TB520FU, Snapdragon 8 Gen 3), dual-booting with stock Android. [English documentation](README.en.md) is available.*
 
 开机时由 U-Boot 菜单选择进入 Linux 或 Android。Linux 一侧是 Debian 13 和 Niri 桌面，外壳、屏幕键盘和系统设置用 Rust 编写。
 
@@ -13,10 +15,11 @@
 - **为平板打造的 Niri 桌面**（[`desktop-rust/`](desktop-rust/)）：用 Rust 编写的一整套桌面组件，搭配 Niri 使用。
   - 顶栏与控制中心：Wi‑Fi、蓝牙、亮度、音量、电源与一键重启进 Android、SNI 系统托盘、30 FPS 独立 `wl_shm` 媒体音柱与原生 `拼`/`EN` 输入法徽章；
   - 独立锁屏与登录器 `tb520fu-lock`（与外壳进程隔离）、原生 Polkit 提权弹窗、应用菜单热刷新、图文剪贴板历史悬浮窗、5 工具手写笔截图标注、60fps 红胶囊录屏与便签；
-  - 合入外壳的三合一屏幕键盘（停靠/分裂/悬浮，拔键盘或手写笔点输入框自动唤起）与实体键盘光标跟随拼音候选栏（`org.kde.impanel2`）；
+  - 合入外壳的三合一屏幕键盘（停靠/分裂/悬浮，拔键盘或手写笔点输入框自动唤起，内置语音听写键与外壳实时字幕条，由按需启动的本地 `sherpa-onnx` 流式识别服务 `tb520fu-asr` 驱动）与实体键盘光标跟随拼音候选栏（`org.kde.impanel2`）；
   - 12 页系统设置 `tb520fu-settings`：网络、蓝牙、显示（含 HDR）、声音、外观与窗口定制、控制中心磁贴编排、快捷键与底角手势、手写笔、电源（含旁路停充阈值）、互联与容器、开机自启（通过统一零 fork 库 `tb520fu-sys` 与外壳共享后端）；
-  - 故障隔离双守护进程：`tb520fu-safetyd`（电源键、翻盖 S3、笔无线充、HBM 温控/占空比与旁路供电，带 systemd watchdog 与 `SO_PEERCRED` 鉴权）+ `tb520fu-tuned`（EAS / RT `uclamp` 调度、30/60/120Hz 刷率、自动亮度与 PPD）；
-  - 跨设备并肩剪贴板与屏幕布局同步守护 `tb520fu-clipd`（配合常驻 USB ACM+NCM 网卡与 `lan-mouse` 实现双向键鼠/剪贴板/文件互通）。
+  - 故障隔离双守护进程：`tb520fu-safetyd`（电源键、翻盖 S3、笔无线充、HBM 温控/占空比与旁路供电，带 systemd watchdog 与 `SO_PEERCRED` 鉴权）+ `tb520fu-tuned`（EAS / RT `uclamp` 调度、30/60/120Hz 刷率、自动亮度、PPD 与低开销 JSONL 调度/功耗遥测，配套离线统计脚本 [`tools/telemetry-report.py`](tools/telemetry-report.py)）；
+  - 跨设备互联与本地工具接口：并肩剪贴板与屏幕布局同步守护 `tb520fu-clipd` v2（双向 HMAC-SHA256 挑战应答鉴权，配合常驻 USB ACM+NCM 网卡与 [`lan-mouse`](https://github.com/feschber/lan-mouse) 实现双向键鼠/剪贴板/文件互通；本项目对该上游做过的补丁改动不随本仓库发布）、纯 Rust 轻量 KDE Connect 局域网协议实现 `tb520fu-kdeconnect`（v7/v8 兼容与角色反转 TLS），以及 stdio MCP 服务 `tb520fu-mcp`（8 项零 fork 只读观测与 `--allow-write` 5 项可逆桌面控制）；
+  另有语音与圈屏多模态助手编排器 `tb520fu-assistant`，把本机语音识别、截图和 MCP 工具串成一次对话，云端模型可插拔（OpenAI 兼容接口或 Gemini），密钥从 `0600` 文件读取、拒绝命令行传参。
 - **在 Waydroid 中运行原厂 ZUI 18.5**（[说明](docs/waydroid-zui.md)，开发中）：用设备自带的 ZUI 系统镜像作为 Waydroid 容器，在 Linux 中运行安卓应用。目前已经能启动并用触控操作，其余功能还在完善。内核侧已收敛为默认关闭的 `static_key` 挂点骨架（日常桌面零侵入），容器脚本稳定后再发布。
 
 ## 支持情况
@@ -33,7 +36,7 @@
 | 键盘保护套 | ✅ | 键盘、触控板、翻折自动切换平板模式，实体键盘拼音候选栏跟随光标 |
 | 音频 | ✅ | 上游 `v7.3.6` 音频栈 + TDM/S3 补丁，6 颗 AW88461 功放（硬件衰减天花板、probe 单次加载固件）、双内置麦、播流态 S3 休眠与 ADSP 深睡续播 |
 | Wi‑Fi / 蓝牙 | ✅ | |
-| 休眠 | ✅ | 挂起到内存（S3），播流合盖也能正常休眠与续播 |
+| 休眠 | ✅ | 挂起到内存（S3），播流合盖正常休眠续播；插电合盖仅锁屏熄屏，配被动 UFS 唤醒监测 |
 | USB‑C | ✅ | USB 3，自动切换主机/设备模式；设备模式常驻 ACM 串口 + NCM 网卡支持与电脑并肩键鼠/剪贴板共享 |
 | 传感器 | ✅ | 自动旋转、自动亮度 |
 | 相机 | 🟡 | 三颗摄像头均可使用，后置主摄支持自动对焦，WL2868C 相机 PMIC 空闲自动断电；画质仍在调校 |
@@ -63,7 +66,7 @@
 | [`video/`](video/) | 视频硬件解码（VA-API）的说明和测试脚本 |
 | [`audio/`](audio/) | ALSA UCM 配置 |
 | [`system/`](system/) | 系统配置文件 |
-| [`tools/`](tools/) | 部署脚本和蓝牙配对工具 |
+| [`tools/`](tools/) | 部署脚本、蓝牙密钥同步、调度/功耗遥测分析、UFS 休眠诊断工具，以及一键离线诊断汇总 [`tools/tb520fu-diag.py`](tools/tb520fu-diag.py)（自动脱敏，只读） |
 | [`docs/`](docs/) | 文档：开机原理、安装概览、构建、硬件说明、桌面、手势、出问题怎么办 |
 
 ## 上游版本
@@ -80,7 +83,7 @@
 内核版本与仓库发布分开编号，方便持续追主线：
 
 - **内核（`uname -r`）**：`<上游版本>-tb<N>`，例如 `7.3.6-tb8`；跟进到下一个上游内核版本（如 `7.4.0`）时从 `7.4.0-tb1` 重新编号。
-- **仓库与桌面发布**：测试阶段使用 `v0.x.y`（如 `v0.3.0`，同时作为 `desktop-rust` workspace 版本 `0.3.0`），正式版后再评估是否切换日期版本。每次发布会在说明中注明各组件版本以及是否需要重刷 `boot_a`。
+- **仓库与桌面发布**：测试阶段使用 `v0.x.y`（如 `v0.4.0`，同时作为 `desktop-rust` workspace 版本 `0.4.0`），正式版后再评估是否切换日期版本。每次发布会在说明中注明各组件版本以及是否需要重刷 `boot_a`。
 
 ## 致谢
 

@@ -166,6 +166,24 @@ pub fn pen_charge_action(session: bool, st: i32, lvl: i32, iin_ma: i32) -> PenAc
     }
 }
 
+#[inline]
+pub fn is_pen_thermal_cutoff(temp_c: f64) -> bool {
+    !temp_c.is_finite() || temp_c >= PEN_THERMAL_CUTOFF_C
+}
+
+#[cfg(test)]
+mod fix03_pen_tests {
+    use super::*;
+
+    #[test]
+    fn pen_thermal_cutoff_fails_closed_on_nan_and_high_temp() {
+        assert!(!is_pen_thermal_cutoff(42.9));
+        assert!(is_pen_thermal_cutoff(43.0));
+        assert!(is_pen_thermal_cutoff(f64::NAN));
+        assert!(is_pen_thermal_cutoff(f64::INFINITY));
+    }
+}
+
 #[repr(C)]
 struct GpioChipInfo {
     name: [u8; 32],
@@ -461,7 +479,7 @@ pub fn spawn_pen_charge_thread(
 
                     // Thermal safety guard: never energize or keep 5V Qi coil on above PEN_THERMAL_CUTOFF_C.
                     let guard_temp_c = read_hbm_guard_temp_c();
-                    if tx_on && guard_temp_c >= PEN_THERMAL_CUTOFF_C {
+                    if tx_on && is_pen_thermal_cutoff(guard_temp_c) {
                         session = false;
                         tx_stop(&hq, &mut tx_on, &mut tx_started_at, &mut wait_started_at);
                         next_probe = Some(Instant::now() + PEN_REPROBE);
@@ -470,7 +488,7 @@ pub fn spawn_pen_charge_thread(
                         );
                     } else if docked != Some(attached) {
                         if attached {
-                            if guard_temp_c >= PEN_THERMAL_CUTOFF_C {
+                            if is_pen_thermal_cutoff(guard_temp_c) {
                                 eprintln!(
                                     "tb520fu-daemon[pen]: attached while hot ({guard_temp_c:.1}°C) -> deferring TX"
                                 );
@@ -777,5 +795,72 @@ mod tests {
         assert!(!is_actively_charging(QI_STATE_FULL, 100, 42));
         assert!(!is_actively_charging(0, 100, 0));
         assert!(!is_actively_charging(QI_STATE_CHARGING, 100, 0));
+    }
+
+    #[test]
+    fn g31_pen_sleep_sync_blocks_tx_and_notifies_waiter() {
+        let sync = Arc::new(PenSleepSync::new());
+        assert!(!sync.is_sleeping());
+        assert!(sync.try_begin_tx());
+
+        let sync_bg = sync.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            sync_bg.mark_tx_stopped();
+        });
+        assert!(sync.enter_sleep_and_wait(-1, Duration::from_millis(500)));
+        stopper.join().unwrap();
+        assert!(sync.is_sleeping());
+        assert!(!sync.try_begin_tx());
+
+        sync.exit_sleep(-1);
+        assert!(!sync.is_sleeping());
+        assert!(sync.try_begin_tx());
+        sync.mark_tx_stopped();
+    }
+
+    #[test]
+    fn g31_pen_sleep_sync_eventfd_interrupts_wait_immediately() {
+        let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(efd >= 0);
+        let shutdown = AtomicBool::new(false);
+        let sync = PenSleepSync::new();
+        assert!(sync.enter_sleep_and_wait(efd, Duration::from_millis(20)));
+        assert!(!wait_interruptible_ms(efd, &shutdown, &sync, 500));
+        sync.exit_sleep(efd);
+        drain_wake_fd(efd);
+        shutdown.store(true, Ordering::Relaxed);
+        assert!(!wait_interruptible_ms(efd, &shutdown, &sync, 500));
+        unsafe {
+            libc::close(efd);
+        }
+    }
+
+    #[test]
+    fn g31_pen_charge_boundary_matrix_and_out_of_range_levels() {
+        assert_eq!(pen_charge_action(false, QI_STATE_CHARGING, -5, 100), PenAction::Wait);
+        assert_eq!(pen_charge_action(true, QI_STATE_CHARGING, 101, 100), PenAction::Wait);
+        assert_eq!(pen_charge_action(false, 0, 100, 3), PenAction::Stop);
+        assert_eq!(pen_charge_action(false, QI_STATE_CHARGING, 84, 120), PenAction::Charge);
+        assert_eq!(pen_charge_action(false, QI_STATE_CHARGING, 85, 120), PenAction::Stop);
+        assert_eq!(pen_charge_action(true, QI_STATE_CHARGING, 89, 120), PenAction::Charge);
+        assert_eq!(pen_charge_action(true, QI_STATE_CHARGING, 90, 120), PenAction::Stop);
+    }
+
+    #[test]
+    fn g31_pen_telemetry_defaults_are_safe_idle() {
+        let t = PenTelemetry::default();
+        assert!(!t.hall_ready.load(Ordering::Relaxed));
+        assert!(!t.docked.load(Ordering::Relaxed));
+        assert!(!t.tx_on.load(Ordering::Relaxed));
+        assert!(!t.charging.load(Ordering::Relaxed));
+        assert_eq!(t.level.load(Ordering::Relaxed), -1);
+        assert_eq!(t.iin_ma.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn g31_gpio_uapi_structs_match_kernel_abi_sizes() {
+        assert_eq!(std::mem::size_of::<GpioChipInfo>(), 68);
+        assert_eq!(std::mem::size_of::<GpioV2LineValues>(), 16);
     }
 }

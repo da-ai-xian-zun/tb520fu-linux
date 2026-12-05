@@ -229,7 +229,9 @@ async fn run_resume_watcher(
                 }
             };
             if let Ok(entering) = msg.body().deserialize::<bool>() {
-                if !entering {
+                if entering {
+                    ctx.sched.notify_prepare_sleep();
+                } else {
                     ctx.sched.notify_resumed();
                     ctx.ab_wake.notify_waiters();
                     let _ = ctx.refresh_safety_if_stale(Duration::ZERO).await;
@@ -304,9 +306,12 @@ async fn handle_client(stream: UnixStream, conn_id: u64, ctx: Arc<TunedCtx>) {
     let (read_half, mut write_half) = stream.into_split();
     if tier == PeerTier::Denied {
         eprintln!("tb520fu-tuned: denied unauthorized IPC peer uid={peer_uid}");
-        let cached = lock_unpoison(&ctx.safety).status.clone();
-        let resp = ctx.build_status(&cached, false, Some("permission denied".into()));
-        write_status_reply(&mut write_half, &resp).await;
+        // Return minimal error JSON without leaking live hardware/battery telemetry.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            write_half.write_all(b"{\"ok\":false,\"error\":\"permission denied\"}\n"),
+        )
+        .await;
         return;
     }
 
@@ -410,7 +415,12 @@ async fn handle_client(stream: UnixStream, conn_id: u64, ctx: Arc<TunedCtx>) {
                     edr_set_for_owner(owner, raw, hbm);
                 }
                 None => {
-                    edr_end();
+                    // Scope non-persist clear to this connection so peers cannot clobber Niri's EDR session.
+                    if persist {
+                        edr_end();
+                    } else {
+                        edr_end_for_owner(Some(conn_id));
+                    }
                 }
             },
             DaemonReq::SetTorch { enabled } => {
@@ -606,8 +616,20 @@ fn main() {
         .expect("tb520fu-tuned tokio runtime");
 
     let exit_code: i32 = rt.block_on(async {
-        let _ = fs::remove_file(SOCK_PATH);
-        let listener = match UnixListener::bind(SOCK_PATH) {
+        if let Ok(meta) = fs::symlink_metadata(SOCK_PATH) {
+            use std::os::unix::fs::FileTypeExt;
+            if !meta.file_type().is_socket() {
+                eprintln!("tb520fu-tuned: refusing to unlink non-socket {SOCK_PATH}");
+                return 1;
+            }
+            let _ = fs::remove_file(SOCK_PATH);
+        }
+        let prev_umask = unsafe { libc::umask(0o077) };
+        let bind_res = UnixListener::bind(SOCK_PATH);
+        unsafe {
+            libc::umask(prev_umask);
+        }
+        let listener = match bind_res {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("tb520fu-tuned: cannot bind {SOCK_PATH}: {e}");
@@ -728,7 +750,7 @@ fn main() {
         ab_wake.notify_waiters();
         edr_wake.notify_waiters();
         ppd_wake.notify_waiters();
-        sched.notify_resumed();
+        sched.wake_worker();
         wake_eventfd(shutdown_efd);
 
         let _ = tokio::time::timeout(Duration::from_millis(600), async {
@@ -757,5 +779,28 @@ fn main() {
     }
     if exit_code != 0 {
         std::process::exit(exit_code);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn g31_tuned_bounded_async_line_handles_eof_and_overflow() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut empty = std::io::Cursor::new(Vec::<u8>::new());
+            let mut buf = String::from("stale");
+            assert_eq!(read_bounded_async_line(&mut empty, &mut buf, 64).await.unwrap(), 0);
+            assert!(buf.is_empty());
+
+            let mut over = std::io::Cursor::new(vec![b'a'; MAX_IPC_LINE_BYTES + 10]);
+            assert!(read_bounded_async_line(&mut over, &mut buf, MAX_IPC_LINE_BYTES).await.is_err());
+        });
     }
 }

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 pub mod app_menu;
+pub mod asr_client;
 pub mod app_watch;
 pub mod clip_popup;
 pub mod curtain;
 pub mod headless_png;
 pub mod ime_popup;
+pub mod lan_mouse_bridge;
 pub mod lockscreen;
 pub mod niri_ipc;
 pub mod notifications;

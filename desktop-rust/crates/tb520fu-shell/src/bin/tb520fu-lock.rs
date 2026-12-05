@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 
 use tb520fu_osk::render::OskRenderer;
 use tb520fu_osk::state::OskState;
+use tb520fu_shell::lan_mouse_bridge::{
+    signal_lan_mouse_release, LanMouseEdges, LockEdgeReleaseState,
+};
 use tb520fu_shell::lockscreen::{LockPhase, Lockscreen};
 use tb520fu_shell::niri_ipc::send_niri_request;
 use tb520fu_shell::notifications::ShellBusEvent;
@@ -113,7 +116,7 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
     // Acquire `ext-session-lock-v1` across ALL connected outputs (both session lock and greeter).
     // For greeter mode only, fall back to overlay layer surfaces on every output if session-lock fails.
     let mut using_session_lock = false;
-    let surfaces: Vec<SurfaceId> = match wl.lock_session() {
+    let mut surfaces: Vec<SurfaceId> = match wl.lock_session() {
         Ok(ids) if !ids.is_empty() => {
             using_session_lock = true;
             ids
@@ -154,7 +157,7 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
         Ok(_) => return Err("ext-session-lock-v1 returned 0 lock surfaces".into()),
     };
 
-    if !greeter_mode {
+    if !greeter_mode && !using_session_lock {
         set_logind_locked_hint_sync(true);
     }
 
@@ -179,6 +182,11 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
     let mut canvas = Canvas::new(64, 64, 2.0);
     canvas.own_backdrop = true;
     let mut touch_coords: HashMap<i32, (f32, f32)> = HashMap::new();
+    let mut lock_edge_release = if greeter_mode {
+        LockEdgeReleaseState::new(LanMouseEdges::default())
+    } else {
+        LockEdgeReleaseState::from_config()
+    };
     let mut sys_local = sys_shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut dirty = true;
     let mut was_portrait: Option<bool> = None;
@@ -274,6 +282,19 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
                     ..
                 } if surfaces.contains(&surface) => {
                     touch_coords.insert(slot, (x, y));
+                    if !greeter_mode && slot == -1 {
+                        if let Some((lw, lh, _)) = wl.surface_geometry(surface) {
+                            if lock_edge_release.on_pointer_motion(
+                                x,
+                                y,
+                                lw as f32,
+                                lh as f32,
+                                Instant::now(),
+                            ) {
+                                signal_lan_mouse_release();
+                            }
+                        }
+                    }
                     if lockscreen.on_touch_motion(&mut osk, slot, x, y) {
                         dirty = true;
                     }
@@ -301,8 +322,21 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
                         dirty = true;
                     }
                 }
-                UiEvent::PointerActivity { surface } if surfaces.contains(&surface) => {
+                UiEvent::PointerActivity { surface, x, y } if surfaces.contains(&surface) => {
                     lockscreen.on_pointer_activity();
+                    if !greeter_mode {
+                        if let Some((lw, lh, _)) = wl.surface_geometry(surface) {
+                            if lock_edge_release.on_pointer_motion(
+                                x,
+                                y,
+                                lw as f32,
+                                lh as f32,
+                                Instant::now(),
+                            ) {
+                                signal_lan_mouse_release();
+                            }
+                        }
+                    }
                 }
                 UiEvent::PointerSecondaryClick { surface, .. } if surfaces.contains(&surface) => {
                     if lockscreen.on_secondary_click(&mut osk) {
@@ -316,6 +350,32 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
                     if lockscreen.on_evdev_key_event(&mut osk, evdev_code, pressed) {
                         dirty = true;
                     }
+                }
+                UiEvent::SessionLocked => {
+                    if !greeter_mode {
+                        set_logind_locked_hint_sync(true);
+                        signal_lan_mouse_release();
+                        lock_edge_release.mark_released(Instant::now());
+                    }
+                }
+                UiEvent::SessionLockFinished => {
+                    if using_session_lock {
+                        wl.abort_session_lock(&surfaces);
+                    }
+                    if !greeter_mode {
+                        set_logind_locked_hint_sync(false);
+                    }
+                    return Err("compositor finished/rejected ext-session-lock-v1".into());
+                }
+                UiEvent::LockSurfaceAdded { surface } => {
+                    if !surfaces.contains(&surface) {
+                        surfaces.push(surface);
+                    }
+                    dirty = true;
+                }
+                UiEvent::LockSurfaceRemoved { surface } => {
+                    surfaces.retain(|&s| s != surface);
+                    dirty = true;
                 }
                 _ => {}
             }

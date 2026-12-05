@@ -176,19 +176,55 @@ impl HardwareConf {
 }
 
 fn save_json_atomic<T: Serialize>(path: &str, val: &T) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let p = Path::new(path);
+    if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(s) = serde_json::to_string_pretty(val) {
         let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = PathBuf::from(format!("{path}.tmp.{}.{seq}", std::process::id()));
-        if fs::write(&tmp, s).is_ok() {
+        let wrote = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| {
+                f.write_all(s.as_bytes())?;
+                f.sync_all()
+            })
+            .is_ok();
+        if wrote {
             if fs::rename(&tmp, p).is_err() {
                 let _ = fs::remove_file(&tmp);
             }
+        } else {
+            let _ = fs::remove_file(&tmp);
         }
+    }
+}
+
+#[cfg(test)]
+mod fix04_hw_tests {
+    use super::*;
+
+    #[test]
+    fn save_json_atomic_refuses_symlink_overwrite() {
+        let dir = std::env::temp_dir().join(format!("tb520fu-fix04-hw-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "keep-me").unwrap();
+        let link = dir.join("safety.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        save_json_atomic(link.to_str().unwrap(), &SafetyConf::default());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -455,5 +491,113 @@ mod tests {
         assert_eq!(decode_protection_limit(55_060), Some(60));
         assert_eq!(decode_protection_limit(0), None);
         assert_eq!(decode_protection_limit(-1), None);
+    }
+
+    fn mock_hq_with_dir(dir: PathBuf) -> LenovoHqSysfs {
+        LenovoHqSysfs {
+            dir: Mutex::new(Some(dir)),
+        }
+    }
+
+    fn temp_mock_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "tb520fu-g31-hw-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn g31_normalize_power_profile_and_charge_limit_ranges() {
+        assert_eq!(normalize_power_profile("powersave"), "power-saver");
+        assert_eq!(normalize_power_profile(" power-saver "), "power-saver");
+        assert_eq!(normalize_power_profile("performance"), "performance");
+        assert_eq!(normalize_power_profile("anything-else"), "balanced");
+
+        assert_eq!(normalize_charge_limit(0), 60);
+        assert_eq!(normalize_charge_limit(59), 60);
+        assert_eq!(normalize_charge_limit(85), 85);
+        assert_eq!(normalize_charge_limit(95), 95);
+        assert_eq!(normalize_charge_limit(98), 95);
+        assert_eq!(normalize_charge_limit(100), 100);
+        assert_eq!(normalize_charge_limit(250), 100);
+    }
+
+    #[test]
+    fn g31_decode_protection_limit_rejects_invalid_and_clamps_valid() {
+        assert_eq!(decode_protection_limit(49), None);
+        assert_eq!(decode_protection_limit(50_050), Some(60));
+        assert_eq!(decode_protection_limit(80_085), Some(85));
+        assert_eq!(decode_protection_limit(95_101), None);
+        assert_eq!(decode_protection_limit(1_000), None);
+    }
+
+    #[test]
+    fn g31_mock_hq_sysfs_get_set_and_pen_attached_files() {
+        let dir = temp_mock_dir("rw");
+        fs::write(dir.join("lenovo_qi_value"), "85090\n").unwrap();
+        let hq = mock_hq_with_dir(dir.clone());
+        assert_eq!(hq.get(HQ_PROP_PROTECTION_SETTING), Some(85_090));
+        assert_eq!(fs::read_to_string(dir.join("lenovo_qi_prop")).unwrap(), "29");
+
+        assert!(hq.set(HQ_PROP_RECHARGE_SETTING, 85));
+        assert_eq!(fs::read_to_string(dir.join("lenovo_qi_prop")).unwrap(), "31");
+        assert_eq!(fs::read_to_string(dir.join("lenovo_qi_value")).unwrap(), "85");
+
+        hq.set_pen_attached(true);
+        assert_eq!(fs::read_to_string(dir.join("pen_attached")).unwrap(), "1\n");
+        hq.set_pen_attached(false);
+        assert_eq!(fs::read_to_string(dir.join("pen_attached")).unwrap(), "0\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn g31_mock_hq_apply_charge_limit_and_fallback_probe() {
+        let dir = temp_mock_dir("limit");
+        let hq = mock_hq_with_dir(dir.clone());
+        assert!(apply_charge_limit(&hq, 90));
+        // Final write in apply_charge_limit enables prop 28 = 1
+        assert_eq!(fs::read_to_string(dir.join("lenovo_qi_prop")).unwrap(), "28");
+        assert_eq!(fs::read_to_string(dir.join("lenovo_qi_value")).unwrap(), "1");
+
+        fs::write(dir.join("lenovo_qi_value"), "75080\n").unwrap();
+        assert_eq!(read_charge_limit_from_adsp(&hq, 90), 80);
+        fs::write(dir.join("lenovo_qi_value"), "0\n").unwrap();
+        assert_eq!(read_charge_limit_from_adsp(&hq, 90), 90);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn g31_mock_hq_battery_maintenance_roundtrip() {
+        let dir = temp_mock_dir("maint");
+        let hq = mock_hq_with_dir(dir.clone());
+        assert!(set_battery_maintenance(&hq, true));
+        assert_eq!(fs::read_to_string(dir.join("lenovo_qi_value")).unwrap(), "1");
+        fs::write(dir.join("lenovo_qi_value"), "4400\n").unwrap();
+        let (maint, cv) = read_battery_maintenance(&hq);
+        assert!(maint);
+        assert_eq!(cv, 4400);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn g31_conf_structs_serde_defaults_and_migration_fields() {
+        let sc = SafetyConf::default();
+        assert_eq!(sc.charge_limit, BYPASS_CHARGE_LIMIT_PCT);
+        assert!(!sc.battery_maintenance);
+
+        let tc: TunedConf = serde_json::from_str("{}").unwrap();
+        assert_eq!(tc.power_profile, "balanced");
+        assert!(tc.high_refresh);
+
+        let hc: HardwareConf = serde_json::from_str("{\"charge_limit\":80}").unwrap();
+        assert_eq!(hc.charge_limit, 80);
+        assert_eq!(hc.power_profile, "balanced");
+        assert!(hc.high_refresh);
     }
 }

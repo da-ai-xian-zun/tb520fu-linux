@@ -32,7 +32,7 @@ use std::io::{Read, Write};
 use std::os::unix::io::RawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,7 @@ use zbus::zvariant::{OwnedValue, Str, Value};
 use crate::haptics_stylus::StylusInputState;
 use crate::pen_charge::PenTelemetry;
 use crate::power_key::{find_niri_socket, is_panel_on};
+use crate::telemetry::{SchedTelemetryInput, TelemetryLogger};
 use crate::sync_util::lock_unpoison;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,7 +201,7 @@ pub fn parse_media_irq_totals(proc_interrupts: &str) -> (Option<u64>, Option<u64
 /// active. Static desktop / web reading / terminal stays at `iris = 0`, `gpu-irq < 30 IRQs/s`.
 #[inline]
 pub fn is_media_irq_rate_active(iris_hz: f64, gpu_irq_hz: f64) -> bool {
-    iris_hz >= 18.0 || gpu_irq_hz >= 240.0
+    (iris_hz.is_finite() && iris_hz >= 18.0) || (gpu_irq_hz.is_finite() && gpu_irq_hz >= 240.0)
 }
 
 const MEDIA_HOLDOFF_TICKS: u8 = 2;
@@ -457,13 +458,9 @@ pub fn evaluate_thermal_degraded(
     skin_mc: i64,
     hw_cooling_active: bool,
 ) -> bool {
-    if hw_cooling_active || skin_mc >= SKIN_DEGRADED_TRIP_MC {
-        true
-    } else if prev_degraded && skin_mc > SKIN_DEGRADED_CLEAR_MC {
-        true
-    } else {
-        false
-    }
+    hw_cooling_active
+        || skin_mc >= SKIN_DEGRADED_TRIP_MC
+        || (prev_degraded && skin_mc > SKIN_DEGRADED_CLEAR_MC)
 }
 
 struct ThermalPaths {
@@ -601,6 +598,22 @@ fn write_minmax_pair(min_path: &Path, max_path: &Path, new_min: u64, new_max: u6
     }
 }
 
+#[inline]
+pub fn eval_bypass_active(
+    charge_limit: u8,
+    usb_online: bool,
+    cap: i64,
+    status: &str,
+    current_now_ua: i64,
+) -> bool {
+    if charge_limit >= 100 || !usb_online {
+        return false;
+    }
+    let st = status.trim().to_ascii_lowercase();
+    let cur_ua = current_now_ua.unsigned_abs();
+    cap >= (i64::from(charge_limit) - 5) && (st != "charging" || cur_ua < 120_000)
+}
+
 fn probe_bypass_active(charge_limit: u8) -> bool {
     if charge_limit >= 100 {
         return false;
@@ -612,12 +625,34 @@ fn probe_bypass_active(charge_limit: u8) -> bool {
         return false;
     }
     let cap = read_i64(&bat.join("capacity")).unwrap_or(0);
-    let status = fs::read_to_string(bat.join("status"))
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let cur_ua = read_i64(&bat.join("current_now")).unwrap_or(0).abs();
-    cap >= (charge_limit as i64 - 5) && (status != "charging" || cur_ua < 120_000)
+    let status = fs::read_to_string(bat.join("status")).unwrap_or_default();
+    let cur_ua = read_i64(&bat.join("current_now")).unwrap_or(0);
+    eval_bypass_active(charge_limit, usb_online, cap, &status, cur_ua)
+}
+
+#[cfg(test)]
+mod fix02_sched_tests {
+    use super::*;
+
+    #[test]
+    fn bypass_eval_handles_i64_min_current_without_overflow() {
+        assert!(!eval_bypass_active(90, true, 90, "Charging", i64::MIN));
+        assert!(eval_bypass_active(90, true, 90, "Not charging", i64::MIN));
+        assert!(eval_bypass_active(90, true, 88, "Charging", -45_000));
+        assert!(!eval_bypass_active(100, true, 100, "Full", 0));
+    }
+
+    #[test]
+    fn refresh_governor_sanitizes_nan_and_negative_irq_rates() {
+        assert_eq!(
+            compute_target_refresh_hz(PowerProfile::Balanced, false, 5_000, true, f64::NAN, f64::NAN, 120),
+            60
+        );
+        assert_eq!(
+            compute_target_refresh_hz(PowerProfile::Balanced, false, 20_000, false, 0.0, f64::INFINITY, 120),
+            30
+        );
+    }
 }
 
 #[derive(Debug)]
@@ -681,13 +716,18 @@ enum DbusEvent {
 pub struct SchedController {
     inner: Mutex<InnerState>,
     cvar: Condvar,
-    dbus_tx: Mutex<Option<mpsc::UnboundedSender<DbusEvent>>>,
+    dbus_tx: Mutex<Option<mpsc::Sender<DbusEvent>>>,
     last_input_ms: AtomicU64,
     applied_refresh_hz: AtomicU32,
     high_refresh: AtomicBool,
     refresh_lock: Mutex<()>,
     pen: Arc<PenTelemetry>,
     stylus: Arc<StylusInputState>,
+    telem_hz_flips: AtomicU32,
+    telem_pulses: AtomicU32,
+    telem_cg_reapplies: AtomicU32,
+    /// Pending logind PrepareForSleep event: 0 = none, 1 = sleep, 2 = resume.
+    pending_sleep_ev: AtomicU8,
 }
 
 fn mono_ms() -> u64 {
@@ -760,6 +800,8 @@ pub fn compute_target_refresh_hz(
     if profile == PowerProfile::Performance || pen_active {
         return 120;
     }
+    let iris_hz = if iris_hz.is_finite() && iris_hz > 0.0 { iris_hz } else { 0.0 };
+    let gpu_irq_hz = if gpu_irq_hz.is_finite() && gpu_irq_hz > 0.0 { gpu_irq_hz } else { 0.0 };
     if iris_video {
         if since_input_ms < VIDEO_INPUT_HOLD_MS {
             return 120;
@@ -1064,6 +1106,10 @@ impl SchedController {
             refresh_lock: Mutex::new(()),
             pen,
             stylus,
+            telem_hz_flips: AtomicU32::new(0),
+            telem_pulses: AtomicU32::new(0),
+            telem_cg_reapplies: AtomicU32::new(0),
+            pending_sleep_ev: AtomicU8::new(0),
         });
 
         let worker = me.clone();
@@ -1116,7 +1162,10 @@ impl SchedController {
             return false;
         }
         if set_niri_dsi_refresh_hz(target_hz) {
-            self.applied_refresh_hz.store(target_hz, Ordering::Relaxed);
+            let prev = self.applied_refresh_hz.swap(target_hz, Ordering::Relaxed);
+            if prev != target_hz {
+                self.telem_hz_flips.fetch_add(1, Ordering::Relaxed);
+            }
             lock_unpoison(&self.inner).dirty_hw = true;
             true
         } else {
@@ -1186,8 +1235,39 @@ impl SchedController {
         application_id: String,
         owner: Option<String>,
     ) -> u32 {
+        const MAX_HOLDS_TOTAL: usize = 64;
+        const MAX_HOLDS_PER_OWNER: usize = 8;
+        const MAX_HOLD_STR_BYTES: usize = 256;
+
+        fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
+            if s.len() > max_bytes {
+                let mut end = max_bytes;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s.truncate(end);
+            }
+            s
+        }
+
+        let reason = truncate_utf8(reason, MAX_HOLD_STR_BYTES);
+        let application_id = truncate_utf8(application_id, MAX_HOLD_STR_BYTES);
+
         let cookie = {
             let mut st = lock_unpoison(&self.inner);
+            if st.holds.len() >= MAX_HOLDS_TOTAL {
+                return 0;
+            }
+            if let Some(ref own) = owner {
+                let own_cnt = st
+                    .holds
+                    .iter()
+                    .filter(|h| h.owner.as_deref() == Some(own.as_str()))
+                    .count();
+                if own_cnt >= MAX_HOLDS_PER_OWNER {
+                    return 0;
+                }
+            }
             let cookie = st.next_cookie;
             st.next_cookie = st.next_cookie.wrapping_add(1).max(1);
             st.holds.push(ProfileHold {
@@ -1205,11 +1285,19 @@ impl SchedController {
         cookie
     }
 
-    pub fn release_profile(&self, cookie: u32) -> bool {
+    pub fn release_profile(&self, cookie: u32, caller: Option<&str>) -> bool {
         let removed = {
             let mut st = lock_unpoison(&self.inner);
             let before = st.holds.len();
-            st.holds.retain(|h| h.cookie != cookie);
+            st.holds.retain(|h| {
+                if h.cookie != cookie {
+                    return true;
+                }
+                match caller {
+                    Some(c) => h.owner.as_deref() != Some(c),
+                    None => false,
+                }
+            });
             let removed = st.holds.len() != before;
             if removed {
                 st.dirty_hw = true;
@@ -1260,6 +1348,7 @@ impl SchedController {
         if st.pulse_until.is_none_or(|cur| target > cur) {
             st.pulse_until = Some(target);
             st.dirty_hw = true;
+            self.telem_pulses.fetch_add(1, Ordering::Relaxed);
             self.cvar.notify_one();
         }
     }
@@ -1300,15 +1389,76 @@ impl SchedController {
         }
     }
 
+    pub fn notify_prepare_sleep(&self) {
+        self.pending_sleep_ev.store(1, Ordering::Release);
+        self.cvar.notify_one();
+    }
+
     pub fn notify_resumed(&self) {
-        let mut st = lock_unpoison(&self.inner);
-        st.dirty_hw = true;
+        {
+            let mut st = lock_unpoison(&self.inner);
+            st.dirty_hw = true;
+        }
+        self.pending_sleep_ev.store(2, Ordering::Release);
+        self.cvar.notify_one();
+    }
+
+    pub fn wake_worker(&self) {
         self.cvar.notify_one();
     }
 
     fn emit_dbus(&self, ev: DbusEvent) {
         if let Some(tx) = lock_unpoison(&self.dbus_tx).as_ref() {
-            let _ = tx.send(ev);
+            let _ = tx.try_send(ev);
+        }
+    }
+
+    fn build_telem_input<'a>(
+        &self,
+        event: &'a str,
+        screen_on: bool,
+        gpu_irq_hz: f64,
+        iris_irq_hz: f64,
+        drain_counters: bool,
+    ) -> SchedTelemetryInput<'a> {
+        let (profile, media_active, waydroid_active, bypass_active, skin_mc, cpu_mc) = {
+            let st = lock_unpoison(&self.inner);
+            (
+                st.effective_profile().as_str(),
+                st.media_active,
+                st.waydroid_active,
+                st.bypass_active,
+                st.skin_mc,
+                st.cpu_mc,
+            )
+        };
+        let (hz_flips, pulses, cg_reapplies) = if drain_counters {
+            (
+                self.telem_hz_flips.swap(0, Ordering::Relaxed),
+                self.telem_pulses.swap(0, Ordering::Relaxed),
+                self.telem_cg_reapplies.swap(0, Ordering::Relaxed),
+            )
+        } else {
+            (0, 0, 0)
+        };
+        let idle_s = mono_ms().saturating_sub(self.last_input_ms.load(Ordering::Relaxed)) / 1000;
+        SchedTelemetryInput {
+            event,
+            screen_on,
+            profile,
+            refresh_hz: self.applied_refresh_hz.load(Ordering::Relaxed),
+            hz_flips,
+            pulses,
+            cg_reapplies,
+            media_active,
+            waydroid_active,
+            pen_active: self.is_pen_active(),
+            bypass_active,
+            idle_s,
+            skin_mc,
+            cpu_mc,
+            gpu_irq_hz,
+            iris_irq_hz,
         }
     }
 
@@ -1328,9 +1478,26 @@ impl SchedController {
         let mut last_gpu_irq_hz: f64 = 0.0;
         let mut last_iris_irq_hz: f64 = 0.0;
         let mut media_primed = false;
+        let mut telem = TelemetryLogger::new();
+        let mut telem_pwr_tick: u8 = 0;
+
+        telem.emit(
+            self.build_telem_input("boot", last_panel_on, 0.0, 0.0, true),
+            true,
+        );
 
         loop {
             if shutdown.load(Ordering::Relaxed) {
+                telem.emit(
+                    self.build_telem_input(
+                        "shutdown",
+                        is_panel_on(),
+                        last_gpu_irq_hz,
+                        last_iris_irq_hz,
+                        true,
+                    ),
+                    true,
+                );
                 let bounds = discover_gpu_bounds_hz();
                 apply_cpufreq_and_gpu(
                     &tuning_for(PowerProfile::Balanced, false, bounds),
@@ -1340,6 +1507,34 @@ impl SchedController {
                     false,
                 );
                 break;
+            }
+
+            match self.pending_sleep_ev.swap(0, Ordering::AcqRel) {
+                1 => {
+                    telem.emit(
+                        self.build_telem_input(
+                            "sleep",
+                            is_panel_on(),
+                            last_gpu_irq_hz,
+                            last_iris_irq_hz,
+                            true,
+                        ),
+                        true,
+                    );
+                }
+                2 => {
+                    telem.emit(
+                        self.build_telem_input(
+                            "resume",
+                            is_panel_on(),
+                            last_gpu_irq_hz,
+                            last_iris_irq_hz,
+                            true,
+                        ),
+                        false,
+                    );
+                }
+                _ => {}
             }
 
             let now = Instant::now();
@@ -1371,7 +1566,7 @@ impl SchedController {
                         .map(|s| parse_media_irq_totals(&s))
                         .unwrap_or((None, None));
                     if let Some((prev_iris, prev_gpu, prev_t)) = last_irq_sample {
-                        let dt = now.duration_since(prev_t).as_secs_f64();
+                        let dt = now.saturating_duration_since(prev_t).as_secs_f64();
                         if dt >= 0.2 {
                             let iris_hz = match (iris_now, prev_iris) {
                                 (Some(c), Some(p)) => (c.saturating_sub(p) as f64) / dt,
@@ -1435,6 +1630,9 @@ impl SchedController {
                         st.dirty_hw = true;
                     }
                     if cg_sig != last_cg_sig {
+                        if last_cg_sig != 0 {
+                            self.telem_cg_reapplies.fetch_add(1, Ordering::Relaxed);
+                        }
                         last_cg_sig = cg_sig;
                         st.dirty_hw = true;
                     }
@@ -1468,6 +1666,43 @@ impl SchedController {
                         saw_rdd_proc = elevate_l0_processes(&mut nice_pids, task_uclamp_on);
                     }
                     proc_scan_tick = (proc_scan_tick + 1) % 3;
+                }
+
+                if panel_flipped {
+                    let ev = if panel_on { "screen_on" } else { "screen_off" };
+                    telem_pwr_tick = 0;
+                    telem.emit(
+                        self.build_telem_input(ev, panel_on, last_gpu_irq_hz, last_iris_irq_hz, true),
+                        !panel_on,
+                    );
+                } else if panel_on {
+                    telem.accumulate_sample(
+                        last_gpu_irq_hz,
+                        last_iris_irq_hz,
+                        telem_pwr_tick == 0,
+                    );
+                    telem_pwr_tick = (telem_pwr_tick + 1) % 5;
+                    if telem.has_pending_anom() {
+                        telem.poll_pending_anom(self.build_telem_input(
+                            "anom",
+                            true,
+                            last_gpu_irq_hz,
+                            last_iris_irq_hz,
+                            false,
+                        ));
+                    }
+                    if telem.tick_due() {
+                        telem.emit(
+                            self.build_telem_input(
+                                "tick",
+                                true,
+                                last_gpu_irq_hz,
+                                last_iris_irq_hz,
+                                true,
+                            ),
+                            false,
+                        );
+                    }
                 }
             }
 
@@ -2178,17 +2413,28 @@ impl UPowerProfilesIface {
             )));
         };
         let owner = hdr.sender().map(|s| s.as_str().to_string());
-        Ok(self.sched.hold_profile(
+        let cookie = self.sched.hold_profile(
             prof,
             reason.to_string(),
             application_id.to_string(),
             owner,
-        ))
+        );
+        if cookie == 0 {
+            return Err(zbus::fdo::Error::LimitsExceeded(
+                "Too many active power profile holds".into(),
+            ));
+        }
+        Ok(cookie)
     }
 
     #[zbus(name = "ReleaseProfile")]
-    fn release_profile(&self, cookie: u32) -> zbus::fdo::Result<()> {
-        if self.sched.release_profile(cookie) {
+    fn release_profile(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        cookie: u32,
+    ) -> zbus::fdo::Result<()> {
+        let caller = hdr.sender().map(|s| s.as_str());
+        if self.sched.release_profile(cookie, caller) {
             Ok(())
         } else {
             Err(zbus::fdo::Error::InvalidArgs(format!(
@@ -2290,17 +2536,28 @@ impl LegacyPowerProfilesIface {
             )));
         };
         let owner = hdr.sender().map(|s| s.as_str().to_string());
-        Ok(self.sched.hold_profile(
+        let cookie = self.sched.hold_profile(
             prof,
             reason.to_string(),
             application_id.to_string(),
             owner,
-        ))
+        );
+        if cookie == 0 {
+            return Err(zbus::fdo::Error::LimitsExceeded(
+                "Too many active power profile holds".into(),
+            ));
+        }
+        Ok(cookie)
     }
 
     #[zbus(name = "ReleaseProfile")]
-    fn release_profile(&self, cookie: u32) -> zbus::fdo::Result<()> {
-        if self.sched.release_profile(cookie) {
+    fn release_profile(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        cookie: u32,
+    ) -> zbus::fdo::Result<()> {
+        let caller = hdr.sender().map(|s| s.as_str());
+        if self.sched.release_profile(cookie, caller) {
             Ok(())
         } else {
             Err(zbus::fdo::Error::InvalidArgs(format!(
@@ -2370,7 +2627,8 @@ pub fn set_persist_callback_and_attach(
     let _ = sched;
 }
 
-static PERSIST_HOOK: Mutex<Option<Arc<dyn Fn(PowerProfile) + Send + Sync>>> = Mutex::new(None);
+type PersistHookFn = Arc<dyn Fn(PowerProfile) + Send + Sync>;
+static PERSIST_HOOK: Mutex<Option<PersistHookFn>> = Mutex::new(None);
 
 fn invoke_persist_hook(p: PowerProfile) {
     if let Some(cb) = lock_unpoison(&PERSIST_HOOK).clone() {
@@ -2385,7 +2643,7 @@ pub async fn run_power_profiles_dbus_task(
     sched: Arc<SchedController>,
     wake: Arc<Notify>,
 ) {
-    let (tx, mut rx) = mpsc::unbounded_channel::<DbusEvent>();
+    let (tx, mut rx) = mpsc::channel::<DbusEvent>(64);
     *lock_unpoison(&sched.dbus_tx) = Some(tx);
 
     let mut backoff_s: u64 = 2;
@@ -2891,5 +3149,274 @@ mod tests {
         assert_eq!(ticks, 1);
         ticks = advance_media_hold_ticks(ticks, false);
         assert_eq!(ticks, 0);
+    }
+
+    #[test]
+    fn g7_release_profile_enforces_owner_and_bounds_holds_and_dbus_queue() {
+        let (tx, mut rx) = mpsc::channel::<DbusEvent>(64);
+        let ctrl = SchedController {
+            inner: Mutex::new(InnerState {
+                base_profile: PowerProfile::Balanced,
+                battery_aware: true,
+                holds: Vec::new(),
+                next_cookie: 1,
+                pulse_until: None,
+                media_active: false,
+                waydroid_active: false,
+                charge_limit: 90,
+                gpu_bounds_hz: DEFAULT_GPU_BOUNDS_HZ,
+                skin_mc: 36_000,
+                cpu_mc: 40_000,
+                thermal_throttled: false,
+                eas_enabled: true,
+                uclamp_enabled: true,
+                bypass_active: true,
+                dirty_hw: false,
+            }),
+            cvar: Condvar::new(),
+            dbus_tx: Mutex::new(Some(tx)),
+            last_input_ms: AtomicU64::new(0),
+            applied_refresh_hz: AtomicU32::new(120),
+            high_refresh: AtomicBool::new(true),
+            refresh_lock: Mutex::new(()),
+            pen: Arc::new(PenTelemetry::default()),
+            stylus: Arc::new(StylusInputState::default()),
+            telem_hz_flips: AtomicU32::new(0),
+            telem_pulses: AtomicU32::new(0),
+            telem_cg_reapplies: AtomicU32::new(0),
+            pending_sleep_ev: AtomicU8::new(0),
+        };
+
+        let cookie_victim = ctrl.hold_profile(
+            PowerProfile::Performance,
+            "game-session".into(),
+            "org.example.VictimApp".into(),
+            Some(":1.42".into()),
+        );
+        assert_ne!(cookie_victim, 0);
+        assert_eq!(ctrl.snapshot().effective_profile, PowerProfile::Performance);
+
+        // Unrelated D-Bus peer cannot release `:1.42`'s hold.
+        assert!(!ctrl.release_profile(cookie_victim, Some(":1.99")));
+        assert_eq!(ctrl.snapshot().effective_profile, PowerProfile::Performance);
+
+        // Original owner releases cleanly.
+        assert!(ctrl.release_profile(cookie_victim, Some(":1.42")));
+        assert_eq!(ctrl.snapshot().effective_profile, PowerProfile::Balanced);
+
+        // Per-owner cap (8) & string truncation (<= 256 bytes) & bounded channel (<= 64).
+        let big = "X".repeat(4096);
+        let mut accepted = 0;
+        for _ in 0..16 {
+            if ctrl.hold_profile(
+                PowerProfile::PowerSaver,
+                big.clone(),
+                big.clone(),
+                Some(":1.99".into()),
+            ) != 0
+            {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 8);
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.holds.len(), 8);
+        assert!(snap.holds[0].reason.len() <= 256);
+        assert!(snap.holds[0].application_id.len() <= 256);
+
+        let mut queued = 0usize;
+        while rx.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert!(queued <= 64);
+    }
+
+    #[test]
+    fn g31_power_profile_parse_strict_and_lossy_variants() {
+        assert_eq!(PowerProfile::parse_strict("power-saver"), Some(PowerProfile::PowerSaver));
+        assert_eq!(PowerProfile::parse_strict(" powersave\n"), Some(PowerProfile::PowerSaver));
+        assert_eq!(PowerProfile::parse_strict("balanced"), Some(PowerProfile::Balanced));
+        assert_eq!(PowerProfile::parse_strict("performance"), Some(PowerProfile::Performance));
+        assert_eq!(PowerProfile::parse_strict("turbo"), None);
+        assert_eq!(PowerProfile::from_str_lossy("unknown"), PowerProfile::Balanced);
+    }
+
+    #[test]
+    fn g31_tuning_table_invariants_and_custom_gpu_opp_bounds() {
+        let custom_gpu = (155_000_000, 903_000_000);
+        let ps = tuning_for(PowerProfile::PowerSaver, false, custom_gpu);
+        let bal = tuning_for(PowerProfile::Balanced, false, custom_gpu);
+        let perf_bat = tuning_for(PowerProfile::Performance, false, custom_gpu);
+        let perf_byp = tuning_for(PowerProfile::Performance, true, custom_gpu);
+
+        assert_eq!(ps.rt_uclamp_min_default, 0);
+        assert_eq!(bal.rt_uclamp_min_default, 0);
+        assert_eq!(perf_bat.rt_uclamp_min_default, 256);
+        for t in [&ps, &bal, &perf_bat, &perf_byp] {
+            assert_eq!(t.clusters[0].max_khz, 1_344_000);
+            assert!(t.gpu_min_hz >= custom_gpu.0 && t.gpu_max_hz <= custom_gpu.1);
+        }
+        assert_eq!(perf_byp.gpu_max_hz, 903_000_000);
+        assert!(perf_byp.clusters[3].min_khz > perf_bat.clusters[3].min_khz);
+    }
+
+    #[test]
+    fn g31_parse_gpu_freq_bounds_handles_unsorted_zero_and_empty() {
+        assert_eq!(
+            parse_gpu_freq_bounds(" 500000000 0 155000000 903000000 bad "),
+            Some((155_000_000, 903_000_000))
+        );
+        assert_eq!(parse_gpu_freq_bounds("0 0   \n"), None);
+        assert_eq!(parse_gpu_freq_bounds("not_a_number"), None);
+    }
+
+    #[test]
+    fn g31_parse_media_irq_totals_handles_multicore_and_malformed_lines() {
+        let sample = "\
+           CPU0       CPU1       CPU2       CPU3
+112:         10         20          5          0  GICv3  192 Level     iris
+145:        100        200        300        400  GICv3  221 Level     gpu-irq
+199:          1          2          3          4  GICv3   99 Level     other-irq
+bad_line_without_colon iris
+201:       oops  GICv3  11 Level  iris
+";
+        assert_eq!(parse_media_irq_totals(sample), (Some(35), Some(1000)));
+        assert_eq!(parse_media_irq_totals(""), (None, None));
+    }
+
+    #[test]
+    fn g31_media_holdoff_ticks_rearm_and_saturating_decay() {
+        let t = advance_media_hold_ticks(0, true);
+        assert_eq!(t, 2);
+        let t = advance_media_hold_ticks(t, false);
+        assert_eq!(t, 1);
+        let t = advance_media_hold_ticks(t, false);
+        assert_eq!(t, 0);
+        assert_eq!(advance_media_hold_ticks(0, false), 0);
+        assert!(is_media_irq_rate_active(18.0, 0.0));
+        assert!(is_media_irq_rate_active(0.0, 240.0));
+        assert!(!is_media_irq_rate_active(17.9, 239.9));
+    }
+
+    #[test]
+    fn g31_refresh_governor_video_deadband_and_scrub_hold() {
+        // Touch scrubbing within 3s holds 120 Hz even on 30fps video
+        assert_eq!(
+            compute_target_refresh_hz(PowerProfile::Balanced, false, 2_999, true, 60.0, 300.0, 60),
+            120
+        );
+        // Settled 60fps video (120 iris IRQ/s < 130) steps down 120 -> 60 Hz despite high gpu-irq
+        assert_eq!(
+            compute_target_refresh_hz(PowerProfile::Balanced, false, 4_000, true, 120.0, 350.0, 120),
+            60
+        );
+        // Deadband 130..140 preserves current refresh rate without flapping
+        assert_eq!(
+            compute_target_refresh_hz(PowerProfile::Balanced, false, 4_000, true, 135.0, 200.0, 120),
+            120
+        );
+        assert_eq!(
+            compute_target_refresh_hz(PowerProfile::Balanced, false, 4_000, true, 135.0, 200.0, 60),
+            60
+        );
+        // Rising edge >= 140 promotes 60 -> 120 Hz (e.g. 2x 60fps playback)
+        assert_eq!(
+            compute_target_refresh_hz(PowerProfile::Balanced, false, 4_000, true, 140.0, 200.0, 60),
+            120
+        );
+    }
+
+    #[test]
+    fn g31_refresh_governor_desktop_idle_30hz_and_stylus_override() {
+        assert_eq!(
+            compute_target_refresh_hz(PowerProfile::Balanced, false, 15_000, false, 0.0, 56.0, 120),
+            30
+        );
+        assert_eq!(
+            compute_target_refresh_hz(PowerProfile::Balanced, false, 20_000, false, 0.0, 85.0, 30),
+            120
+        );
+        assert_eq!(
+            compute_target_refresh_hz(PowerProfile::Balanced, true, 60_000, false, 0.0, 0.0, 30),
+            120
+        );
+        assert_eq!(
+            compute_target_refresh_hz(PowerProfile::Performance, false, 60_000, true, 48.0, 0.0, 60),
+            120
+        );
+    }
+
+    #[test]
+    fn g31_waydroid_zui_wm_island_tracks_focus_and_scopes() {
+        assert_eq!(app_slice_unit_cpus("tb520fu-zui-wm.service", true), "2-7");
+        assert_eq!(app_slice_unit_cpus("tb520fu-zui-wm.service", false), "0-1");
+        assert_eq!(app_slice_unit_cpus("app-gnome-autostart.scope", true), "0-1");
+        assert_eq!(app_slice_unit_cpus("app-org.mozilla.firefox-123.scope", false), "2-7");
+        assert!(is_session_slice_desktop_unit("niri.service"));
+        assert!(!is_session_slice_desktop_unit("wireplumber.service"));
+    }
+
+    #[test]
+    fn g31_interactive_input_filter_rejects_passive_switches() {
+        assert!(!is_interactive_input_device("hall-keys", "0", "0"));
+        assert!(!is_interactive_input_device("pmic_pwrkey", "0", "0"));
+        assert!(!is_interactive_input_device("Lenovo Yoga Tab Lid", "0", "0"));
+        assert!(!is_interactive_input_device("gpio-keys", "0", "0"));
+        assert!(is_interactive_input_device("NVT-ts", "260800000000003", "0"));
+        assert!(is_interactive_input_device("Lenovo Keyboard Pack", "0", "0"));
+    }
+
+    #[test]
+    fn g31_sched_controller_pen_active_and_base_profile_clears_holds() {
+        let pen = Arc::new(PenTelemetry::default());
+        let stylus = Arc::new(StylusInputState::default());
+        let ctrl = SchedController {
+            inner: Mutex::new(InnerState {
+                base_profile: PowerProfile::Balanced,
+                battery_aware: true,
+                holds: Vec::new(),
+                next_cookie: 1,
+                pulse_until: None,
+                media_active: false,
+                waydroid_active: false,
+                charge_limit: 90,
+                gpu_bounds_hz: DEFAULT_GPU_BOUNDS_HZ,
+                skin_mc: 35_000,
+                cpu_mc: 38_000,
+                thermal_throttled: false,
+                eas_enabled: true,
+                uclamp_enabled: true,
+                bypass_active: false,
+                dirty_hw: false,
+            }),
+            cvar: Condvar::new(),
+            dbus_tx: Mutex::new(None),
+            last_input_ms: AtomicU64::new(0),
+            applied_refresh_hz: AtomicU32::new(120),
+            high_refresh: AtomicBool::new(true),
+            refresh_lock: Mutex::new(()),
+            pen: pen.clone(),
+            stylus: stylus.clone(),
+            telem_hz_flips: AtomicU32::new(0),
+            telem_pulses: AtomicU32::new(0),
+            telem_cg_reapplies: AtomicU32::new(0),
+            pending_sleep_ev: AtomicU8::new(0),
+        };
+        assert!(!ctrl.is_pen_active());
+        pen.hall_ready.store(true, Ordering::Release);
+        pen.docked.store(false, Ordering::Relaxed);
+        assert!(ctrl.is_pen_active());
+        pen.docked.store(true, Ordering::Relaxed);
+        assert!(!ctrl.is_pen_active());
+        stylus.hover.store(true, Ordering::Relaxed);
+        assert!(ctrl.is_pen_active());
+
+        let c1 = ctrl.hold_profile(PowerProfile::Performance, "compile".into(), "rustc".into(), Some(":1.5".into()));
+        assert!(c1 > 0);
+        assert_eq!(ctrl.snapshot().effective_profile, PowerProfile::Performance);
+        ctrl.set_base_profile(PowerProfile::PowerSaver);
+        let snap = ctrl.snapshot();
+        assert!(snap.holds.is_empty());
+        assert_eq!(snap.effective_profile, PowerProfile::PowerSaver);
     }
 }

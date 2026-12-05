@@ -356,7 +356,7 @@ fn read_offer_async(
             match f.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if buf.len() + n > cap {
+                    if n > cap.saturating_sub(buf.len()) {
                         eprintln!(
                             "tb520fu-clipd: local clipboard {mime} exceeds cap ({cap} bytes), skipping"
                         );
@@ -403,6 +403,12 @@ fn apply_remote(
         }
     }
     src.offer(MARKER_MIME.into());
+    while state.sources.len() >= 8 {
+        let Some(&oldest_id) = state.sources.keys().min() else { break };
+        if let Some((old_src, _)) = state.sources.remove(&oldest_id) {
+            old_src.destroy();
+        }
+    }
     let sid = src.id().protocol_id();
     dev.set_selection(Some(&src));
     state.sources.insert(sid, (src, payload));
@@ -517,4 +523,80 @@ pub fn spawn_wayland(
         .map_err(|e| format!("spawn wayland thread: {e}"))?;
 
     Ok(handle)
+}
+
+#[cfg(test)]
+mod g32_wl_tests {
+    use super::*;
+    use crate::proto::FileEntry;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    fn run_serve_send(payload: RemoteClipboard, mime: &str) -> Vec<u8> {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let mut rf = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let wf = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        serve_send(payload, mime, wf);
+        let mut out = Vec::new();
+        rf.read_to_end(&mut out).unwrap();
+        out
+    }
+    #[test]
+    fn offer_mimes_blocks_own_marker_and_prioritizes_uris_then_images() {
+        let ours = OfferMimes {
+            is_ours: true,
+            has_uri_list: true,
+            has_png: true,
+            has_utf8: true,
+            ..OfferMimes::default()
+        };
+        assert!(ours.pick().is_none());
+        let img = OfferMimes {
+            has_png: true,
+            has_utf8: true,
+            ..OfferMimes::default()
+        };
+        assert_eq!(img.pick(), Some(("image/png", MAX_BLOB_BYTES as usize)));
+        let uri = OfferMimes {
+            has_gnome_files: true,
+            has_png: true,
+            ..OfferMimes::default()
+        };
+        assert_eq!(
+            uri.pick(),
+            Some(("x-special/gnome-copied-files", MAX_TEXT_BYTES as usize))
+        );
+    }
+    #[test]
+    fn serve_send_caches_lazy_files_across_gnome_and_uri_list_pastes() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cl = Arc::clone(&calls);
+        let manifest = Arc::new(FileManifest {
+            token: "t1".into(),
+            roots: vec!["a b.txt".into()],
+            entries: vec![FileEntry {
+                rel_path: "a b.txt".into(),
+                size: 3,
+                is_dir: false,
+            }],
+            total_bytes: 3,
+        });
+        let cached = Arc::new(Mutex::new(None));
+        let mat: MaterializeFn = Arc::new(move |_| {
+            calls_cl.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![PathBuf::from("/tmp/inbox/a b.txt")])
+        });
+        let payload = RemoteClipboard::Files {
+            manifest,
+            cached,
+            materialize: mat,
+        };
+        assert!(run_serve_send(payload.clone(), MARKER_MIME).is_empty());
+        assert_eq!(run_serve_send(payload.clone(), "application/x-kde-cutselection"), b"0");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let gnome = String::from_utf8(run_serve_send(payload.clone(), "x-special/gnome-copied-files")).unwrap();
+        assert_eq!(gnome, "copy\nfile:///tmp/inbox/a%20b.txt");
+        let uris = String::from_utf8(run_serve_send(payload, "text/uri-list")).unwrap();
+        assert_eq!(uris, "file:///tmp/inbox/a%20b.txt\r\n");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }

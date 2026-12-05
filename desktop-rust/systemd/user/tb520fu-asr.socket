@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=TB520FU Local Streaming ASR Socket (Live Captions & Voice Input)
+ConditionUser=!@system
+PartOf=graphical-session.target
+
+[Socket]
+ListenStream=%t/tb520fu-asr.sock
+SocketMode=0600
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target graphical-session.target niri.service

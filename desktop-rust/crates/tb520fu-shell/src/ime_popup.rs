@@ -175,8 +175,9 @@ impl ImePopupState {
                 }
             }
             KimpanelEvent::Preedit { text, .. } => {
-                if self.preedit != text {
-                    self.preedit = text;
+                let capped = cap_utf8(&text, 1024);
+                if self.preedit != capped {
+                    self.preedit = capped;
                     changed = true;
                 }
             }
@@ -187,8 +188,9 @@ impl ImePopupState {
                 }
             }
             KimpanelEvent::Aux { text, .. } => {
-                if self.aux != text {
-                    self.aux = text;
+                let capped = cap_utf8(&text, 512);
+                if self.aux != capped {
+                    self.aux = capped;
                     changed = true;
                 }
             }
@@ -200,8 +202,8 @@ impl ImePopupState {
                 cursor,
                 layout,
             } => {
-                self.labels = labels;
-                self.candidates = candidates;
+                self.labels = labels.into_iter().take(32).map(|s| cap_utf8(&s, 32)).collect();
+                self.candidates = candidates.into_iter().take(32).map(|s| cap_utf8(&s, 256)).collect();
                 self.has_prev = has_prev;
                 self.has_next = has_next;
                 self.cursor = cursor;
@@ -301,11 +303,12 @@ impl ImePopupState {
                     .unwrap_or_else(|| (idx + 1).to_string());
                 let (lw, _) = text.measure(&lbl, 11.4, FontWeight::SemiBold, scale);
                 let (tw, _) = text.measure(word, 15.2, FontWeight::Medium, scale);
-                let item_w = (9.0 + lw + 4.5 + tw + 9.5).ceil();
+                let raw_item_w = (9.0 + lw + 4.5 + tw + 9.5).ceil();
                 let gap = if self.measured_cands.is_empty() { 0.0 } else { 4.0 };
-                if !self.measured_cands.is_empty() && x + gap + item_w > budget {
+                if !self.measured_cands.is_empty() && x + gap + raw_item_w > budget {
                     break;
                 }
+                let item_w = raw_item_w.min(budget);
                 x += gap + item_w;
                 self.measured_cands.push(MeasuredCand {
                     idx,
@@ -624,13 +627,14 @@ impl ImePopupState {
                     lbl_col,
                     Align::Left,
                 );
-                text.draw_in_rect(
+                let text_avail_w = (item.text_w + 4.0).min((r.w - (8.5 + item.label_w + 4.5 + 7.5)).max(16.0));
+                text.draw_ellipsized(
                     canvas,
                     &item.text,
                     RectF::new(
                         r.x + 8.5 + item.label_w + 4.5,
                         r.y,
-                        item.text_w + 4.0,
+                        text_avail_w,
                         r.h,
                     ),
                     15.2,
@@ -682,18 +686,59 @@ impl ImePopupState {
 
     /// Hit-test a touch/pointer tap inside the candidate bar surface.
     pub fn on_tap(&self, x: f32, y: f32) -> Option<FcitxCmd> {
-        for &(idx, r) in &self.cand_hits {
-            if r.contains(x, y) {
-                return Some(FcitxCmd::KimpanelSelect(idx as i32));
-            }
-        }
         if self.prev_hit.is_some_and(|r| r.contains(x, y)) {
             return Some(FcitxCmd::KimpanelPage { next: false });
         }
         if self.next_hit.is_some_and(|r| r.contains(x, y)) {
             return Some(FcitxCmd::KimpanelPage { next: true });
         }
+        for &(idx, r) in &self.cand_hits {
+            if r.contains(x, y) {
+                return Some(FcitxCmd::KimpanelSelect(idx as i32));
+            }
+        }
         None
+    }
+}
+
+fn cap_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+#[cfg(test)]
+mod g25_fix_05_tests {
+    use super::*;
+    use tb520fu_ui::color::Skin;
+
+    #[test]
+    fn ultra_wide_first_candidate_never_hijacks_next_page_button() {
+        let mut p = ImePopupState::new();
+        p.apply_event(KimpanelEvent::Enable(true));
+        p.apply_event(KimpanelEvent::ShowLookupTable(true));
+        p.apply_event(KimpanelEvent::LookupTable {
+            labels: vec!["1.".into()],
+            candidates: vec!["这是一条长度超过整个候选栏宽度的超长整句拼音候选词条目用于回归测试".into()],
+            has_prev: false,
+            has_next: true,
+            cursor: 0,
+            layout: 0,
+        });
+        p.reveal.snap(1.0);
+        let mut text = TextEngine::new();
+        p.measure_layout(&mut text, 2.0, 640.0);
+        let pal = Palette::for_skin(Skin::GlassDark);
+        let mut canvas = Canvas::new(p.surf_w * 2, p.surf_h * 2, 2.0);
+        let _ = p.render(&mut canvas, &mut text, &pal);
+
+        let (nx, ny) = p.next_hit.expect("next button").center();
+        assert!(matches!(p.on_tap(nx, ny), Some(FcitxCmd::KimpanelPage { next: true })));
     }
 }
 
@@ -839,4 +884,84 @@ mod tests {
         assert!(canvas.instances.is_empty());
         assert!(canvas.blur_rects.is_empty());
     }
+
+    #[test]
+    fn preedit_caret_clamps_multibyte_utf8_mid_codepoint_offsets() {
+        let mut p = ImePopupState::new();
+        p.apply_event(KimpanelEvent::Enable(true));
+        p.apply_event(KimpanelEvent::ShowPreedit(true));
+        p.apply_event(KimpanelEvent::Preedit { text: "你好🦀ni".into(), attr: String::new() });
+        p.reveal.snap(1.0);
+        let mut text = TextEngine::new();
+        let pal = Palette::for_skin(Skin::GlassDark);
+        p.measure_layout(&mut text, 2.0, 1472.0);
+        let mut canvas = Canvas::new(p.surf_w * 2, p.surf_h * 2, 2.0);
+        for bad_offset in [-5, 0, 1, 2, 4, 7, 8, 9, 999] {
+            p.apply_event(KimpanelEvent::PreeditCaret(bad_offset));
+            assert_eq!(p.render(&mut canvas, &mut text, &pal).len(), 1);
+        }
+    }
+
+    #[test]
+    fn narrow_screen_truncates_excess_candidates_within_max_card_width() {
+        let mut p = sample_popup();
+        p.apply_event(KimpanelEvent::LookupTable {
+            labels: (1..=12).map(|i| format!("{i}.")).collect(),
+            candidates: (1..=12).map(|i| format!("超长候选词组测试条目第{i}项")).collect(),
+            has_prev: true,
+            has_next: true,
+            cursor: 0,
+            layout: 0,
+        });
+        let mut text = TextEngine::new();
+        p.measure_layout(&mut text, 2.0, 480.0);
+        assert!(!p.measured_cands.is_empty() && p.measured_cands.len() < 12);
+        assert!(p.card_w <= MAX_CARD_W);
+    }
+
+    #[test]
+    fn spot_rect_zero_clears_anchor_and_shell_caret_takes_priority() {
+        let mut p = sample_popup();
+        assert!(p.apply_event(KimpanelEvent::SpotRect { x: 400, y: 300, w: 0, h: 4 }));
+        assert_eq!(p.kimpanel_spot, Some((400, 300, 1, 18)));
+        assert!(p.apply_event(KimpanelEvent::SpotRect { x: 0, y: 0, w: 0, h: 0 }));
+        assert_eq!(p.kimpanel_spot, None);
+
+        let mut text = TextEngine::new();
+        p.measure_layout(&mut text, 2.0, 1472.0);
+        p.apply_event(KimpanelEvent::SpotRect { x: 900, y: 500, w: 2, h: 24 });
+        let shm = ImeCaretRect { x: 600, y: 400, w: 2, h: 24, seq: 1 };
+        let _ = p.tick(0.016, false, 1472.0, 920.0, Some((120, 160, 2, 24)), Some(shm));
+        assert!(p.margin_left < 200);
+    }
+
+    #[test]
+    fn enable_false_clears_all_state_and_disabled_prev_button_ignores_tap() {
+        let mut p = sample_popup();
+        p.reveal.snap(1.0);
+        let mut text = TextEngine::new();
+        p.measure_layout(&mut text, 2.0, 1472.0);
+        let pal = Palette::for_skin(Skin::GlassLight);
+        let mut canvas = Canvas::new(p.surf_w * 2, p.surf_h * 2, 2.0);
+        let _ = p.render(&mut canvas, &mut text, &pal);
+
+        let next_r = p.next_hit.expect("next_hit");
+        assert!(p.on_tap(next_r.x - 14.0, next_r.y + 12.0).is_none());
+        assert!(p.apply_event(KimpanelEvent::Enable(false)));
+        assert!(!p.enabled && p.preedit.is_empty() && p.candidates.is_empty() && !p.is_visible());
+    }
+
+    #[test]
+    fn large_caret_jump_snaps_immediately_while_small_move_glides() {
+        let mut p = sample_popup();
+        let mut text = TextEngine::new();
+        p.measure_layout(&mut text, 2.0, 1472.0);
+        let _ = p.tick(0.016, false, 1472.0, 920.0, Some((200, 200, 2, 24)), None);
+        let x0 = p.pos_x;
+        let _ = p.tick(0.016, false, 1472.0, 920.0, Some((240, 200, 2, 24)), None);
+        assert!(p.pos_x > x0 && p.pos_x < x0 + 39.5);
+        let _ = p.tick(0.016, false, 1472.0, 920.0, Some((900, 200, 2, 24)), None);
+        assert!((p.pos_x - (900.0 - 12.0)).abs() < 1.0);
+    }
+
 }

@@ -123,6 +123,10 @@ impl AppDirWatcher {
         deadline: &mut Option<Instant>,
         readd: &mut Vec<PathBuf>,
     ) {
+        if mask & libc::IN_Q_OVERFLOW != 0 {
+            *deadline = Some(Instant::now() + DEBOUNCE);
+            return;
+        }
         if mask & libc::IN_IGNORED != 0 {
             self.watches.remove(&wd);
             return;
@@ -291,6 +295,23 @@ pub fn spawn_app_menu_watcher(bus_tx: mpsc::Sender<ShellBusEvent>, wakeup_fd: Op
 }
 
 #[cfg(test)]
+mod g25_fix_06_watch_tests {
+    use super::*;
+
+    #[test]
+    fn inotify_queue_overflow_schedules_debounced_rescan() {
+        let dir = std::env::temp_dir().join(format!("tb520fu_watch_ovf_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut w = AppDirWatcher::new(std::slice::from_ref(&dir)).expect("watcher");
+        let mut deadline = None;
+        let mut readd = Vec::new();
+        w.on_event(-1, libc::IN_Q_OVERFLOW, "", &mut deadline, &mut readd);
+        assert!(deadline.is_some(), "IN_Q_OVERFLOW must schedule fallback rescan");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -396,4 +417,48 @@ mod tests {
         assert!(rx2.recv_timeout(Duration::from_secs(3)).unwrap());
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn on_event_handles_delete_self_and_stale_in_ignored_without_dropping_readd() {
+        let dir = temp_dir("delself");
+        let mut w = AppDirWatcher::new(std::slice::from_ref(&dir)).expect("watcher");
+        let (&wd0, _) = w.watches.iter().next().expect("initial watch");
+        let mut deadline = None;
+        let mut readd = Vec::new();
+        w.on_event(wd0, libc::IN_DELETE_SELF, "", &mut deadline, &mut readd);
+        assert!(w.watches.is_empty() && readd == vec![dir.clone()] && deadline.is_some());
+        w.on_event(wd0, libc::IN_IGNORED, "", &mut deadline, &mut readd);
+        assert!(w.watches.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_list_key_tracks_categories_and_icon_name_while_ignoring_bitmap() {
+        let mut a = app("org.foo.Bar", "Bar");
+        let mut b = a.clone();
+        let pm = tiny_skia::Pixmap::new(4, 4).expect("pixmap");
+        b.icon = Some(tb520fu_ui::widgets::BitmapIcon::from_pixmap(pm));
+        assert_eq!(app_list_key(&[a.clone()]), app_list_key(&[b.clone()]));
+        b.icon_name = "bar-symbolic".into();
+        assert_ne!(app_list_key(&[a.clone()]), app_list_key(&[b.clone()]));
+        a.icon_name = "bar-symbolic".into();
+        b.categories = vec!["Development".into()];
+        assert_ne!(app_list_key(&[a]), app_list_key(&[b]));
+    }
+
+    #[test]
+    fn watcher_handles_atomic_rename_into_watched_dir() {
+        let base = temp_dir("atomic");
+        let staging = base.join("staging");
+        let apps_dir = base.join("applications");
+        std::fs::create_dir_all(&staging).expect("staging");
+        std::fs::create_dir_all(&apps_dir).expect("apps");
+        let rx = change_rx(AppDirWatcher::new(std::slice::from_ref(&apps_dir)).expect("watcher"));
+        let tmp_file = staging.join("new.desktop.tmp");
+        std::fs::write(&tmp_file, "[Desktop Entry]\nType=Application\nName=New\nExec=new\n").expect("write");
+        std::fs::rename(&tmp_file, apps_dir.join("new.desktop")).expect("rename");
+        assert!(rx.recv_timeout(Duration::from_secs(3)).expect("atomic rename event"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }

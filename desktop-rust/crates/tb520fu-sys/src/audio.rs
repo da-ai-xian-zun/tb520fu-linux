@@ -42,9 +42,16 @@ impl Default for AudioState {
 
 pub fn parse_wpctl_volume(raw: &str) -> Option<(u8, bool)> {
     // Example: "Volume: 0.60" or "Volume: 0.45 [MUTED]"
-    let muted = raw.contains("MUTED");
-    let val_str = raw.split_whitespace().nth(1)?;
+    let mut parts = raw.split_whitespace();
+    if parts.next()? != "Volume:" {
+        return None;
+    }
+    let val_str = parts.next()?;
     let v: f32 = val_str.parse().ok()?;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    let muted = parts.any(|p| p.contains("MUTED"));
     let pct = (v * 100.0).round().clamp(0.0, 100.0) as u8;
     Some((pct, muted))
 }
@@ -129,7 +136,8 @@ pub fn parse_wpctl_status_nodes(raw: &str) -> (Vec<AudioNode>, Vec<AudioNode>) {
         if trimmed.contains("Filters:")
             || trimmed.contains("Streams:")
             || trimmed.contains("Devices:")
-            || trimmed.contains(" Sink endpoints:")
+            || trimmed.contains("Sink endpoints:")
+            || trimmed.contains("Source endpoints:")
         {
             sec = Sec::None;
             continue;
@@ -400,5 +408,134 @@ Video
         assert!(!is_relevant_pactl_event("Event 'change' on sink-input #91"));
         assert!(!is_relevant_pactl_event("Event 'new' on source-output #12"));
         assert!(!is_relevant_pactl_event("Event 'change' on client #44"));
+    }
+
+    const REAL_WPCTL_VOL: &str = include_str!("testdata/wpctl-get-volume.txt");
+    const REAL_WPCTL_STATUS: &str = include_str!("testdata/wpctl-status.txt");
+    const REAL_PACTL_SUB: &str = include_str!("testdata/pactl-subscribe.txt");
+
+    #[test]
+    fn parse_wpctl_volume_real_sample_boundaries_and_invalid() {
+        // 平板真实样本：wpctl-get-volume.txt 两行真实输出
+        let lines: Vec<&str> = REAL_WPCTL_VOL.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(parse_wpctl_volume(lines[0]), Some((62, true)));
+        assert_eq!(parse_wpctl_volume(lines[1]), Some((100, false)));
+
+        // 构造样例：边界值（0、四舍五入、超 1.0 放大限幅、负数限幅）
+        assert_eq!(parse_wpctl_volume("Volume: 0.00\n"), Some((0, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 0.00 [MUTED]\n"), Some((0, true)));
+        assert_eq!(parse_wpctl_volume("Volume: 0.005"), Some((1, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 1.35"), Some((100, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 1.50 [MUTED]"), Some((100, true)));
+        assert_eq!(parse_wpctl_volume("Volume: -0.20"), None);
+
+        // 构造样例：缺字段与非法数字
+        assert_eq!(parse_wpctl_volume(""), None);
+        assert_eq!(parse_wpctl_volume("   "), None);
+        assert_eq!(parse_wpctl_volume("Volume:"), None);
+        assert_eq!(parse_wpctl_volume("Volume: [MUTED]"), None);
+        assert_eq!(parse_wpctl_volume("Volume: nope"), None);
+
+        // 构造样例：拒绝非有限浮点、负数及首字段非 "Volume:" 的报错文本
+        assert_eq!(parse_wpctl_volume("Volume: NaN"), None);
+        assert_eq!(parse_wpctl_volume("Volume: inf"), None);
+        assert_eq!(parse_wpctl_volume("Volume: -inf"), None);
+        assert_eq!(parse_wpctl_volume("Node 54 missing"), None);
+    }
+
+    #[test]
+    fn parse_wpctl_status_nodes_real_sample_and_edge_cases() {
+        // 平板真实样本：wpctl-status.txt（含 speaker-protect 滤波节点与 Video 摄像头源）
+        let (sinks, sources) = parse_wpctl_status_nodes(REAL_WPCTL_STATUS);
+        assert_eq!(
+            sinks,
+            vec![AudioNode {
+                id: 54,
+                name: "Built-in Audio Speakers".into(),
+                is_default: true,
+            }]
+        );
+        assert_eq!(
+            sources,
+            vec![AudioNode {
+                id: 55,
+                name: "Built-in Audio Internal Microphones".into(),
+                is_default: true,
+            }]
+        );
+
+        // 构造样例：空输入、仅有 Video 段、Sinks 内直接混入 speaker-protect、无 [vol:] 后缀及缺字段行
+        assert_eq!(parse_wpctl_status_nodes(""), (Vec::new(), Vec::new()));
+        assert_eq!(
+            parse_wpctl_status_nodes("Video\n ├─ Sources:\n │  * 94. 前置摄像头\n"),
+            (Vec::new(), Vec::new())
+        );
+        let crafted = "\
+Audio
+ ├─ Sinks:
+ │      36. tb520fu.speaker-protect             [vol: 1.00]
+ │      61. USB-C Audio Adapter
+ │      bad_id. Broken Sink                     [vol: 0.50]
+ │      62.                                     [vol: 0.50]
+ │      no_dot_line
+ ├─ Sources:
+ │      70. Headset Mic [Mono]                  [vol: 0.80]
+Settings
+ ├─ Sinks:
+ │      99. Ignored After Settings              [vol: 1.00]
+";
+        let (c_sinks, c_sources) = parse_wpctl_status_nodes(crafted);
+        assert_eq!(
+            c_sinks,
+            vec![AudioNode {
+                id: 61,
+                name: "USB-C Audio Adapter".into(),
+                is_default: false,
+            }]
+        );
+        assert_eq!(
+            c_sources,
+            vec![AudioNode {
+                id: 70,
+                name: "Headset Mic [Mono]".into(),
+                is_default: false,
+            }]
+        );
+
+        // 构造样例：Sink endpoints: 与 Source endpoints:（无论前导缩进）均正确终止分段
+        let with_endpoints = "\
+Audio
+ ├─ Sinks:
+ │  *   54. Built-in Speakers                   [vol: 0.60]
+Sink endpoints:
+ │      77. Sink Endpoint Ghost                 [vol: 1.00]
+ ├─ Sources:
+ │  *   55. Built-in Mic                        [vol: 1.00]
+ ├─ Source endpoints:
+ │      88. Endpoint Ghost                      [vol: 1.00]
+";
+        let (ep_sinks, ep_sources) = parse_wpctl_status_nodes(with_endpoints);
+        assert_eq!(ep_sinks.len(), 1);
+        assert_eq!(ep_sinks[0].id, 54);
+        assert_eq!(ep_sources.len(), 1);
+        assert_eq!(ep_sources[0].id, 55);
+    }
+
+    #[test]
+    fn pactl_event_real_sample_and_edge_cases() {
+        // 平板真实样本：pactl-subscribe.txt（仅含 client 启停与 SIGINT 退出提示，应全部忽略）
+        assert!(!REAL_PACTL_SUB.is_empty());
+        for line in REAL_PACTL_SUB.lines() {
+            assert!(!is_relevant_pactl_event(line), "unexpected match on {line:?}");
+        }
+
+        // 构造样例：new/remove 事件、边界空格与无关对象类型
+        assert!(is_relevant_pactl_event("Event 'new' on sink #54"));
+        assert!(is_relevant_pactl_event("Event 'remove' on source #55"));
+        assert!(is_relevant_pactl_event("Event 'change' on server #0"));
+        assert!(!is_relevant_pactl_event(""));
+        assert!(!is_relevant_pactl_event("Event 'change' on card #0"));
+        assert!(!is_relevant_pactl_event("Event 'change' on sink"));
     }
 }

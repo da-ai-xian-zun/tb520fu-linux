@@ -29,12 +29,32 @@
 #define RESET_REASON_RECOVERY	0x01
 #define RESET_REASON_BOOTLOADER	0x02
 #define BOOTFLAG_TEST_VALUE	0x5a		/* never a real request */
+#define BOOTFLAG_STRICT_HEX	1
+
+static int parse_hex_u32(const char *arg, uint *out)
+{
+	char *endp = NULL;
+	unsigned long parsed;
+
+	if (!arg || !*arg)
+		return -EINVAL;
+	parsed = hextoul(arg, &endp);
+	if (!endp || endp == arg || *endp != '\0' || parsed > 0xffffffffUL)
+		return -EINVAL;
+	*out = (uint)parsed;
+	return 0;
+}
 
 static int bootflag_open(const char *arg, bool writable,
 			 struct udevice **devp, uint *regp)
 {
-	uint reg = hextoul(arg, NULL);
+	uint reg;
 	int ret;
+
+	if (parse_hex_u32(arg, &reg)) {
+		printf("bootflag: invalid register %s\n", arg ? arg : "<null>");
+		return -EINVAL;
+	}
 
 	if (writable) {
 		if (reg != SDAM2_BOOTFLAG_REG) {
@@ -152,8 +172,12 @@ static int do_bootflag(struct cmd_tbl *cmdtp, int flag, int argc, char *const ar
 	if (!strcmp(argv[1], "take")) {
 		if (argc != 4)
 			return CMD_RET_USAGE;
-		want = hextoul(argv[3], NULL);
-		if (val != want)
+		if (parse_hex_u32(argv[3], &want) || want == 0 || want > 0xff) {
+			printf("bootflag: invalid one-shot flag value %s (must be 0x01..0xff)\n",
+			       argv[3]);
+			return CMD_RET_FAILURE;
+		}
+		if ((uint)val != want)
 			return CMD_RET_FAILURE;
 		if (bootflag_set(dev, reg, 0)) {
 			printf("bootflag: request ignored, flag not cleared\n");

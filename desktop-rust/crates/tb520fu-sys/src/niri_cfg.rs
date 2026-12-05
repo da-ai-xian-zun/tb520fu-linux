@@ -129,6 +129,8 @@ pub struct ExternalOutputInfo {
 #[derive(Debug, Clone)]
 pub struct NiriDisplaySnapshot {
     pub dsi_scale: f64,
+    pub dsi_refresh_hz: Option<f64>,
+    pub dsi_current_mode: Option<String>,
     pub external: Option<ExternalOutputInfo>,
 }
 
@@ -237,28 +239,20 @@ pub fn focus_window_by_app_id(app_id: &str) {
     }
 }
 
-pub fn query_niri_outputs() -> NiriDisplaySnapshot {
-    let map: Option<HashMap<String, RawOutput>> = send_niri_request("\"Outputs\"")
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+pub fn parse_niri_outputs_json(raw: &str) -> Option<NiriDisplaySnapshot> {
+    let map: HashMap<String, RawOutput> = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
         .and_then(|v| v.get("Ok")?.get("Outputs").cloned())
-        .and_then(|o| serde_json::from_value::<HashMap<String, RawOutput>>(o).ok());
-    let Some(map) = map else {
-        return NiriDisplaySnapshot {
-            dsi_scale: 2.0,
-            external: None,
-        };
-    };
+        .and_then(|o| serde_json::from_value::<HashMap<String, RawOutput>>(o).ok())?;
 
-    let dsi_scale = map
-        .get("DSI-1")
-        .and_then(|o| o.logical.as_ref())
-        .map(|l| l.scale)
-        .unwrap_or(2.0);
-    let dsi_x = map
-        .get("DSI-1")
-        .and_then(|o| o.logical.as_ref())
-        .map(|l| l.x)
-        .unwrap_or(0);
+    let dsi_out = map.get("DSI-1");
+    let dsi_scale = dsi_out.and_then(|o| o.logical.as_ref()).map(|l| l.scale).unwrap_or(2.0);
+    let dsi_x = dsi_out.and_then(|o| o.logical.as_ref()).map(|l| l.x).unwrap_or(0);
+    let dsi_mode_obj = dsi_out.and_then(|o| o.current_mode.and_then(|idx| o.modes.get(idx)));
+    let dsi_refresh_hz = dsi_mode_obj.map(|m| ((m.refresh_rate as f64) / 10.0).round() / 100.0);
+    let dsi_current_mode = dsi_mode_obj.map(|m| {
+        format!("{}x{}@{:.3}", m.width, m.height, (m.refresh_rate as f64) / 1000.0)
+    });
 
     let mut external = None;
     for (k, o) in &map {
@@ -296,10 +290,23 @@ pub fn query_niri_outputs() -> NiriDisplaySnapshot {
         break;
     }
 
-    NiriDisplaySnapshot {
+    Some(NiriDisplaySnapshot {
         dsi_scale,
+        dsi_refresh_hz,
+        dsi_current_mode,
         external,
-    }
+    })
+}
+
+pub fn query_niri_outputs() -> NiriDisplaySnapshot {
+    send_niri_request("\"Outputs\"")
+        .and_then(|raw| parse_niri_outputs_json(&raw))
+        .unwrap_or(NiriDisplaySnapshot {
+            dsi_scale: 2.0,
+            dsi_refresh_hz: None,
+            dsi_current_mode: None,
+            external: None,
+        })
 }
 
 /// Strictly validate a Wayland output mode string (`WxH` or `WxH@Hz`, e.g. `2560x1440@60.000`)
@@ -349,8 +356,9 @@ pub fn is_valid_ext_mode(mode: &str) -> bool {
 /// Strictly validate an output name (e.g. `DP-1`, `HDMI-A-1`, `DSI-1`) to block KDL control-char
 /// or quote breakout injection.
 pub fn is_valid_ext_name(name: &str) -> bool {
-    !name.is_empty()
+    !name.trim().is_empty()
         && name.len() <= 64
+        && name.bytes().any(|b| b.is_ascii_alphanumeric())
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b' '))
@@ -361,10 +369,20 @@ pub fn render_fragment_kdl(p: &NiriManagedPrefs) -> String {
 }
 
 fn render_fragment_kdl_inner(p: &NiriManagedPrefs, allow_hdr_node: bool) -> String {
-    let scale = p.dsi_scale.clamp(1.0, 3.0);
+    let raw_scale = if p.dsi_scale.is_finite() {
+        p.dsi_scale
+    } else {
+        2.0
+    };
+    let scale = raw_scale.clamp(1.0, 3.0);
     let dsi_logical_w = ((2944.0 / scale).round() as i32).max(640);
     let dsi_logical_h = ((1840.0 / scale).round() as i32).max(400);
-    let speed = ((p.tp_speed_pct as f64 / 50.0) - 1.0).clamp(-1.0, 1.0);
+    let raw_speed = (p.tp_speed_pct.min(100) as f64 / 50.0) - 1.0;
+    let speed = if raw_speed.is_finite() {
+        raw_speed.clamp(-1.0, 1.0)
+    } else {
+        0.10
+    };
 
     let mut s = String::new();
     s.push_str("// Managed from ~/.config/tb520fu/config.toml — validated via `niri validate`.\n");
@@ -449,7 +467,12 @@ fn render_fragment_kdl_inner(p: &NiriManagedPrefs, allow_hdr_node: bool) -> Stri
         "window-rule {{\n    geometry-corner-radius {rad}\n    clip-to-geometry {}\n}}\n\n",
         if rad > 0 { "true" } else { "false" }
     ));
-    let slowdown = 1.0 / p.animation_speed.clamp(0.25, 3.0);
+    let raw_anim = if p.animation_speed.is_finite() {
+        p.animation_speed
+    } else {
+        default_animation_speed()
+    };
+    let slowdown = 1.0 / raw_anim.clamp(0.25, 3.0);
     s.push_str(&format!("animations {{\n    slowdown {slowdown:.3}\n}}\n\n"));
 
     s.push_str("input {\n");
@@ -745,7 +768,7 @@ pub fn save_and_apply_niri_prefs(p: &NiriManagedPrefs) -> Result<(), String> {
     }
 
     // Also apply live scale immediately via Niri Unix IPC (`0` forks) for instant visual feedback
-    let scale = p.dsi_scale.clamp(1.0, 3.0);
+    let scale = (if p.dsi_scale.is_finite() { p.dsi_scale } else { 2.0 }).clamp(1.0, 3.0);
     let scale_req = format!(
         "{{\"Output\":{{\"output\":\"DSI-1\",\"action\":{{\"Scale\":{{\"scale\":{{\"Fixed\":{scale:.2}}}}}}}}}}}"
     );
@@ -760,6 +783,7 @@ pub fn save_and_apply_niri_prefs(p: &NiriManagedPrefs) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::field_reassign_with_default)]
     use super::*;
 
     #[test]
@@ -865,5 +889,116 @@ mod tests {
         let kdl2 = render_fragment_kdl(&p);
         assert!(!kdl2.contains("evil"));
         assert!(!kdl2.contains("Mod+Z"));
+    }
+
+    const REAL_CONFIG_TOML: &str = include_str!("testdata/config.toml");
+    const REAL_SETTINGS_KDL: &str = include_str!("testdata/tb520fu-settings.kdl");
+
+    #[test]
+    fn render_fragment_kdl_matches_real_tablet_kdl_and_handles_edges() {
+        // 平板真实样本：由真实 config.toml 渲染出的 KDL 必须与平板上的 tb520fu-settings.kdl 逐字节完全一致
+        let real_cfg = config::parse_config_str(REAL_CONFIG_TOML).expect("real config parses");
+        let rendered = render_fragment_kdl(&real_cfg.to_niri_prefs());
+        assert_eq!(rendered, REAL_SETTINGS_KDL);
+
+        // 构造样例：锁 60Hz（mode 必须在 hdr 块之前）、外接屏关闭与左/上/右摆放及参数极值限幅
+        let locked_60 = NiriManagedPrefs {
+            dsi_scale: 0.5,
+            dsi_hdr: true,
+            dsi_hdr_peak: 2000,
+            dsi_high_refresh: false,
+            tp_speed_pct: 200,
+            ext_name: Some("HDMI-A-1".into()),
+            ext_enabled: true,
+            ext_mode: Some("2560x1440@120.000".into()),
+            ext_pos: "above".into(),
+            gaps: 999,
+            corner_radius: 999,
+            border_width: 99,
+            border_color: "invalid\"color".into(),
+            animation_speed: 10.0,
+            ..Default::default()
+        };
+        let kdl_60 = render_fragment_kdl(&locked_60);
+        let mode_pos = kdl_60.find("mode \"2944x1840@60.000\"").expect("60Hz mode line");
+        let hdr_pos = kdl_60.find("hdr {").expect("hdr block");
+        assert!(mode_pos < hdr_pos);
+        assert!(kdl_60.contains("scale 1.00"));
+        assert!(kdl_60.contains("panel-peak-luminance 950"));
+        assert!(kdl_60.contains("output \"HDMI-A-1\" {\n    mode \"2560x1440@120.000\"\n    position x=0 y=-1440\n}"));
+        assert!(kdl_60.contains("gaps 64"));
+        assert!(kdl_60.contains("geometry-corner-radius 48"));
+        assert!(kdl_60.contains("width 12"));
+        assert!(kdl_60.contains("active-color \"#3b82f6\""));
+        assert!(kdl_60.contains("slowdown 0.333"));
+        assert!(kdl_60.contains("accel-speed 1.00"));
+
+        let ext_off = NiriManagedPrefs {
+            ext_name: Some("DP-1".into()),
+            ext_enabled: false,
+            ..Default::default()
+        };
+        assert!(render_fragment_kdl(&ext_off).contains("output \"DP-1\" {\n    off\n}"));
+
+        // 构造样例：dsi_scale 或 animation_speed 为 NaN/±Inf 时先回退默认值再限幅，杜绝渲染非法 KDL
+        for (bad_scale, bad_anim) in [
+            (f64::NAN, f32::NAN),
+            (f64::INFINITY, f32::INFINITY),
+            (f64::NEG_INFINITY, f32::NEG_INFINITY),
+        ] {
+            let safe_kdl = render_fragment_kdl(&NiriManagedPrefs {
+                dsi_scale: bad_scale,
+                animation_speed: bad_anim,
+                ..Default::default()
+            });
+            assert!(safe_kdl.contains("scale 2.00"));
+            assert!(safe_kdl.contains("slowdown 1.000"));
+            assert!(!safe_kdl.contains("NaN") && !safe_kdl.contains("inf"));
+        }
+    }
+
+    #[test]
+    fn ext_mode_and_ext_name_boundaries_and_suspects() {
+        // 构造样例：is_valid_ext_mode 极值边界（1..=16384，1..=1000Hz，长度上限）与非法/注入向量
+        assert!(is_valid_ext_mode("1x1@1"));
+        assert!(is_valid_ext_mode("16384x16384@1000.000"));
+        assert!(is_valid_ext_mode("1920x1080@60.0000000")); // hz 恰好 10 字节
+        assert!(!is_valid_ext_mode(""));
+        assert!(!is_valid_ext_mode("1920"));
+        assert!(!is_valid_ext_mode("16385x1080"));
+        assert!(!is_valid_ext_mode("1920x0"));
+        assert!(!is_valid_ext_mode("1920X1080"));
+        assert!(!is_valid_ext_mode("1920x1080@0.999"));
+        assert!(!is_valid_ext_mode("1920x1080@1000.001"));
+        assert!(!is_valid_ext_mode("1920x1080@60.00000000")); // hz 超 10 字节
+        assert!(!is_valid_ext_mode("1920x1080@.5"));
+        assert!(!is_valid_ext_mode("1920x1080@60."));
+        assert!(!is_valid_ext_mode("1920x1080{}"));
+        assert!(!is_valid_ext_mode("1920x1080 \""));
+
+        // 构造样例：is_valid_ext_name 正常名称、64 字节边界与引号/换行/花括号注入向量
+        assert!(is_valid_ext_name("HDMI-A-1"));
+        assert!(is_valid_ext_name("Dell Inc. U2723QE:0_1"));
+        assert!(is_valid_ext_name(&"D".repeat(64)));
+        assert!(!is_valid_ext_name(""));
+        assert!(!is_valid_ext_name(&"D".repeat(65)));
+        for bad in ["DP-1\"", "DP-1\n", "DP-1\r", "DP-1{", "DP-1}", "DP-1;", "DP-1\\", "DP-1/", "外接屏"] {
+            assert!(!is_valid_ext_name(bad), "must reject {bad:?}");
+        }
+
+        // 构造样例：纯空白或无字母数字的外接屏名称拒绝通过
+        assert!(!is_valid_ext_name("   "));
+        assert!(!is_valid_ext_name("---"));
+    }
+
+    #[test]
+    fn niri_outputs_parser_extracts_dsi_refresh_hz() {
+        // 构造样例：模拟 Niri IPC Outputs 返回 DSI-1 (120Hz/30Hz) 与外接 DP-1
+        let sample = r#"{"Ok":{"Outputs":{"DSI-1":{"name":"DSI-1","modes":[{"width":2944,"height":1840,"refresh_rate":120000},{"width":2944,"height":1840,"refresh_rate":30000}],"current_mode":0,"logical":{"x":0,"y":0,"width":1472,"height":920,"scale":2.0}},"DP-1":{"name":"DP-1","modes":[{"width":3840,"height":2160,"refresh_rate":120000}],"current_mode":0,"logical":{"x":0,"y":-1440,"width":2560,"height":1440,"scale":1.5}}}}}"#;
+        let snap = parse_niri_outputs_json(sample).unwrap();
+        assert_eq!(snap.dsi_refresh_hz, Some(120.0));
+        assert_eq!(snap.dsi_current_mode.as_deref(), Some("2944x1840@120.000"));
+        assert_eq!(snap.external.unwrap().pos, "above");
+        assert!(parse_niri_outputs_json("invalid").is_none());
     }
 }

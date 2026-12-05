@@ -133,6 +133,9 @@ fn append_suspend_log(entry: &SuspendLogEntry) {
         return;
     };
     let p = std::path::Path::new(SUSPEND_LOG_PATH);
+    if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -150,10 +153,8 @@ fn append_suspend_log(entry: &SuspendLogEntry) {
     let mut out = lines.join("\n");
     out.push('\n');
     let tmp = PathBuf::from(format!("{SUSPEND_LOG_PATH}.tmp.{}", std::process::id()));
-    if fs::write(&tmp, out).is_ok() {
-        if fs::rename(&tmp, p).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
+    if fs::write(&tmp, out).is_ok() && fs::rename(&tmp, p).is_err() {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -344,7 +345,7 @@ async fn run_sleep_monitor(
                         let uah1 =
                             read_i64_sysfs(&format!("{bat_dir}/charge_counter")).unwrap_or(-1);
                         let drain_mah = if uah0 > 0 && uah1 > 0 {
-                            ((uah0 - uah1) as f64) / 1000.0
+                            ((uah0 as f64) - (uah1 as f64)) / 1000.0
                         } else {
                             0.0
                         };
@@ -623,8 +624,20 @@ fn main() {
         let shutdown_notify = Arc::new(Notify::new());
 
         // Bind root-only safety socket `/run/tb520fu-safetyd.sock` (`0600 root:root`)
-        let _ = fs::remove_file(SAFETY_SOCK_PATH);
-        let listener = match UnixListener::bind(SAFETY_SOCK_PATH) {
+        if let Ok(meta) = fs::symlink_metadata(SAFETY_SOCK_PATH) {
+            use std::os::unix::fs::FileTypeExt;
+            if !meta.file_type().is_socket() {
+                eprintln!("tb520fu-safetyd: refusing to unlink non-socket {SAFETY_SOCK_PATH}");
+                return 1;
+            }
+            let _ = fs::remove_file(SAFETY_SOCK_PATH);
+        }
+        let prev_umask = unsafe { libc::umask(0o077) };
+        let bind_res = UnixListener::bind(SAFETY_SOCK_PATH);
+        unsafe {
+            libc::umask(prev_umask);
+        }
+        let listener = match bind_res {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("tb520fu-safetyd: cannot bind {SAFETY_SOCK_PATH}: {e}");
@@ -746,5 +759,63 @@ fn main() {
     }
     if exit_code != 0 {
         std::process::exit(exit_code);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn g31_safetyd_bounded_async_line_enforces_max_bytes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut ok_cur = std::io::Cursor::new(b"{\"op\":\"status\"}\n".to_vec());
+            let mut buf = String::new();
+            let n = read_bounded_async_line(&mut ok_cur, &mut buf, 64).await.unwrap();
+            assert!(n > 0 && buf.contains("status"));
+
+            let mut big_cur = std::io::Cursor::new(vec![b'x'; 128]);
+            assert!(read_bounded_async_line(&mut big_cur, &mut buf, 32).await.is_err());
+            assert!(buf.is_empty());
+        });
+    }
+
+    #[test]
+    fn g31_safety_ctx_masks_pen_level_and_current_when_undocked() {
+        let pen = Arc::new(PenTelemetry::default());
+        pen.hall_ready.store(true, Ordering::Release);
+        pen.docked.store(false, Ordering::Relaxed);
+        pen.tx_on.store(true, Ordering::Relaxed);
+        pen.charging.store(true, Ordering::Relaxed);
+        pen.level.store(88, Ordering::Relaxed);
+        pen.iin_ma.store(140, Ordering::Relaxed);
+
+        let ctx = SafetyCtx {
+            hq: Arc::new(LenovoHqSysfs::new()),
+            pen: pen.clone(),
+            state: Mutex::new(SafetyRuntimeState {
+                conf: SafetyConf::default(),
+                torch_on: false,
+                maint_active: false,
+                battery_cv_mv: 4400,
+            }),
+            resume_seq: AtomicU64::new(7),
+        };
+        let st = ctx.build_status(true, None);
+        assert!(!st.pen_docked && !st.pen_tx && !st.pen_charging);
+        assert_eq!(st.pen_level, -1);
+        assert_eq!(st.pen_iin_ma, 0);
+        assert_eq!(st.resume_seq, 7);
+
+        pen.docked.store(true, Ordering::Relaxed);
+        let st_docked = ctx.build_status(true, None);
+        assert!(st_docked.pen_docked && st_docked.pen_tx && st_docked.pen_charging);
+        assert_eq!(st_docked.pen_level, 88);
+        assert_eq!(st_docked.pen_iin_ma, 140);
     }
 }

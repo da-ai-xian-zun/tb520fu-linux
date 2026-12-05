@@ -282,12 +282,64 @@ impl OskRenderer {
             return;
         }
 
+        // Voice dictation live preview strip (keeps "voice" & "collapse" toolbar buttons interactive)
+        if state.voice_active {
+            let btns = state.toolbar_buttons();
+            let mut voice_btn_r = None;
+            let mut collapse_btn_r = None;
+            for (id, icon_name, local_r) in btns {
+                if id == "voice" {
+                    let r = RectF::new(ox + local_r.x, oy + local_r.y, local_r.w, local_r.h);
+                    canvas.fill_round_rect(r.inset(3.0 * u, 3.0 * u), 13.0 * u, pal.danger.with_alpha(0.22));
+                    let ic_sz = 23.0 * u * m.fs.max(0.90);
+                    let ic_r = RectF::new(r.x + (r.w - ic_sz) * 0.5, r.y + (r.h - ic_sz) * 0.5, ic_sz, ic_sz);
+                    self.icons.draw(canvas, icon_name, ic_r, pal.danger, 2.0);
+                    voice_btn_r = Some(local_r);
+                } else if id == "collapse" {
+                    let r = RectF::new(ox + local_r.x, oy + local_r.y, local_r.w, local_r.h);
+                    let ic_sz = 23.0 * u * m.fs.max(0.90);
+                    let ic_r = RectF::new(r.x + (r.w - ic_sz) * 0.5, r.y + (r.h - ic_sz) * 0.5, ic_sz, ic_sz);
+                    self.icons.draw(canvas, icon_name, ic_r, pal.icon2, 1.9);
+                    collapse_btn_r = Some(local_r);
+                }
+            }
+            let pill_left = voice_btn_r.map_or(16.0 * u, |vr| vr.x + vr.w + 8.0 * u);
+            let pill_right = collapse_btn_r.map_or(m.kb_w - 16.0 * u, |cr| cr.x - 8.0 * u);
+            if pill_right > pill_left + 48.0 * u {
+                let pr = RectF::new(
+                    ox + pill_left,
+                    oy + 7.0 * u,
+                    pill_right - pill_left,
+                    m.band_h - 14.0 * u,
+                );
+                canvas.fill_round_rect(pr, 12.0 * u, pal.acc_soft);
+                let dot_r = RectF::new(pr.x + 12.0 * u, oy + (m.band_h - 8.0 * u) * 0.5, 8.0 * u, 8.0 * u);
+                canvas.fill_round_rect(dot_r, 4.0 * u, pal.danger);
+                let preview = if state.voice_partial.is_empty() {
+                    "正在聆听语音…（再次轻触麦克风结束）"
+                } else {
+                    state.voice_partial.as_str()
+                };
+                self.text.draw_in_rect(
+                    canvas,
+                    preview,
+                    RectF::new(pr.x + 26.0 * u, pr.y, (pr.w - 34.0 * u).max(10.0), pr.h),
+                    14.5 * u,
+                    FontWeight::Medium,
+                    if state.voice_partial.is_empty() { pal.acc_ink } else { pal.ink },
+                    Align::Left,
+                );
+            }
+            return;
+        }
+
         // Idle toolbar buttons
         let btns = state.toolbar_buttons();
         for (id, icon_name, local_r) in btns {
             let active = (id == "toolbox" && state.panel == PanelKind::Toolbox)
                 || (id == "emoji" && state.panel == PanelKind::Emoji)
                 || (id == "layout" && state.panel == PanelKind::LayoutPicker)
+                || (id == "voice" && state.voice_active)
                 || (id == "clip" && state.panel == PanelKind::Clipboard)
                 || (id == "edit" && state.panel == PanelKind::TextEdit)
                 || (id == "toggle_split" && state.prefs.mode == KbMode::Split);

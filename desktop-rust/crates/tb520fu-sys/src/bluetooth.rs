@@ -51,40 +51,34 @@ impl BtDevKind {
     pub fn from_bluez_hints(icon_hint: &str, name: &str) -> Self {
         let ic = icon_hint.to_ascii_lowercase();
         let nm = name.to_ascii_lowercase();
-        if nm.contains("pen")
+        if ic.contains("tablet") {
+            Self::Stylus
+        } else if ic.contains("keyboard") {
+            Self::Keyboard
+        } else if ic.contains("mouse") {
+            Self::Mouse
+        } else if ic.contains("audio") || ic.contains("headset") || ic.contains("headphones") {
+            Self::Audio
+        } else if ic.contains("gaming") || ic.contains("joypad") {
+            Self::Gamepad
+        } else if has_ascii_word(&nm, "pen")
             || nm.contains("stylus")
             || nm.contains("pencil")
-            || ic.contains("tablet")
+            || is_official_pen(name)
         {
             Self::Stylus
-        } else if ic.contains("keyboard")
-            || nm.contains("keyboard")
-            || nm.contains("keychron")
-            || nm.contains("hhkb")
-        {
+        } else if nm.contains("keyboard") || nm.contains("keychron") || nm.contains("hhkb") {
             Self::Keyboard
-        } else if ic.contains("mouse")
-            || nm.contains("mouse")
-            || nm.contains("mx master")
-            || nm.contains("trackpad")
-        {
+        } else if nm.contains("mouse") || nm.contains("mx master") || nm.contains("trackpad") {
             Self::Mouse
-        } else if ic.contains("audio")
-            || ic.contains("headset")
-            || ic.contains("headphones")
-            || nm.contains("buds")
+        } else if nm.contains("buds")
             || nm.contains("inzone")
             || nm.contains("xm")
             || nm.contains("airpods")
             || nm.contains("head")
         {
             Self::Audio
-        } else if ic.contains("gaming")
-            || ic.contains("joypad")
-            || nm.contains("controller")
-            || nm.contains("xbox")
-            || nm.contains("dualsense")
-        {
+        } else if nm.contains("controller") || nm.contains("xbox") || nm.contains("dualsense") {
             Self::Gamepad
         } else {
             Self::Other
@@ -210,24 +204,64 @@ impl BtPenTracker {
     }
 }
 
+fn has_ascii_word(lower_s: &str, word: &str) -> bool {
+    lower_s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+fn parse_delimited_mac_octets(s: &str) -> Option<[&str; 6]> {
+    let t = s.trim();
+    if t.len() != 17 {
+        return None;
+    }
+    let sep = if t.contains(':') && !t.contains('-') {
+        ':'
+    } else if t.contains('-') && !t.contains(':') {
+        '-'
+    } else {
+        return None;
+    };
+    let mut out = [""; 6];
+    let mut parts = t.split(sep);
+    for slot in &mut out {
+        let p = parts.next()?;
+        if p.len() != 2 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *slot = p;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
 pub fn is_official_pen(name: &str) -> bool {
     let nl = name.to_ascii_lowercase();
-    (nl.contains("lenovo") && nl.contains("pen"))
-        || nl.contains("tab pen")
+    (has_ascii_word(&nl, "lenovo") && has_ascii_word(&nl, "pen"))
+        || (has_ascii_word(&nl, "tab") && has_ascii_word(&nl, "pen"))
         || nl.contains("ap500u")
         || nl.contains("ap501u")
 }
 
 pub fn looks_like_raw_mac(s: &str) -> bool {
-    let clean: String = s.trim().chars().filter(|c| *c != ':' && *c != '-').collect();
-    clean.len() == 12 && clean.chars().all(|c| c.is_ascii_hexdigit())
+    parse_delimited_mac_octets(s).is_some()
 }
 
 pub fn device_path_from_mac(mac: &str) -> String {
-    format!(
-        "/org/bluez/hci0/dev_{}",
-        mac.trim().replace(':', "_").to_ascii_uppercase()
-    )
+    if let Some(octets) = parse_delimited_mac_octets(mac) {
+        return format!(
+            "/org/bluez/hci0/dev_{}_{}_{}_{}_{}_{}",
+            octets[0].to_ascii_uppercase(),
+            octets[1].to_ascii_uppercase(),
+            octets[2].to_ascii_uppercase(),
+            octets[3].to_ascii_uppercase(),
+            octets[4].to_ascii_uppercase(),
+            octets[5].to_ascii_uppercase(),
+        );
+    }
+    String::new()
 }
 
 /// Read kernel HID/BLE peripheral battery lookup table (`lowercase_model -> capacity`).
@@ -418,14 +452,14 @@ async fn collect_bluez_objects(
         if name.is_empty() {
             continue;
         }
-        if !paired && !connected {
-            if !include_discovered
+        if !paired
+            && !connected
+            && (!include_discovered
                 || raw_name.is_empty()
                 || looks_like_raw_mac(&name)
-                || name.eq_ignore_ascii_case(&mac)
-            {
-                continue;
-            }
+                || name.eq_ignore_ascii_case(&mac))
+        {
+            continue;
         }
 
         let icon_hint = dev
@@ -640,6 +674,9 @@ pub async fn toggle_bt_device_by_mac(
     paired: bool,
 ) -> bool {
     let dev_path = device_path_from_mac(mac);
+    if dev_path.is_empty() {
+        return false;
+    }
     if disconnect {
         return toggle_bt_connection(sys_bus, &dev_path, true).await;
     }
@@ -984,5 +1021,73 @@ mod tests {
         let docked = sort_topbar_peripherals(true, &devs, true, true, 96);
         assert_eq!(docked[0].battery_pct, Some(96));
         assert!(docked[0].charging);
+    }
+
+    #[test]
+    fn official_pen_and_bluez_hints_cover_categories_case_and_suspects() {
+        // 构造样例：官方手写笔型号与大小写匹配及非官方笔排除
+        for pen in ["Lenovo Tab Pen Pro", "lenovo tab pen plus", "Tab Pen", "AP500U", "ap501u"] {
+            assert!(is_official_pen(pen), "expected official pen: {pen}");
+        }
+        for other in ["", "Apple Pencil", "Surface Slim Pen", "Lenovo ThinkPad Keyboard", "Lenovo Buds"] {
+            assert!(!is_official_pen(other), "expected non-official: {other}");
+        }
+        // 构造样例：名称含 "open" 的联想耳机（如 "Lenovo Open Earbuds"）不误判为官方手写笔
+        assert!(!is_official_pen("Lenovo Open Earbuds"));
+
+        // 构造样例：BtDevKind::from_bluez_hints 全 6 类图标与名称推断
+        assert_eq!(BtDevKind::from_bluez_hints("input-tablet", "Wacom"), BtDevKind::Stylus);
+        assert_eq!(BtDevKind::from_bluez_hints("", "Apple Pencil"), BtDevKind::Stylus);
+        assert_eq!(BtDevKind::from_bluez_hints("input-keyboard", "K380"), BtDevKind::Keyboard);
+        assert_eq!(BtDevKind::from_bluez_hints("", "Keychron K2"), BtDevKind::Keyboard);
+        assert_eq!(BtDevKind::from_bluez_hints("input-mouse", "G304"), BtDevKind::Mouse);
+        assert_eq!(BtDevKind::from_bluez_hints("", "MX Master 3S"), BtDevKind::Mouse);
+        assert_eq!(BtDevKind::from_bluez_hints("audio-headset", "QC45"), BtDevKind::Audio);
+        assert_eq!(BtDevKind::from_bluez_hints("", "INZONE Buds"), BtDevKind::Audio);
+        assert_eq!(BtDevKind::from_bluez_hints("input-gaming", "8BitDo"), BtDevKind::Gamepad);
+        assert_eq!(BtDevKind::from_bluez_hints("", "DualSense Wireless Controller"), BtDevKind::Gamepad);
+        assert_eq!(BtDevKind::from_bluez_hints("", ""), BtDevKind::Other);
+        assert_eq!(BtDevKind::from_bluez_hints("phone", "Pixel 9"), BtDevKind::Other);
+
+        // 构造样例：优先参考明确 icon_hint 且名称匹配使用词边界，"OpenRun Pro" 不误判为手写笔
+        assert_eq!(BtDevKind::from_bluez_hints("audio-headset", "OpenRun Pro"), BtDevKind::Audio);
+        assert_eq!(BtDevKind::from_bluez_hints("", "OpenRun Pro"), BtDevKind::Other);
+    }
+
+    #[test]
+    fn mac_helpers_cover_casing_separators_invalid_and_suspects() {
+        // 构造样例：looks_like_raw_mac 大小写、冒号/连字符/紧凑格式与非法长度/字符
+        assert!(looks_like_raw_mac("02:00:00:00:4B:9F"));
+        assert!(looks_like_raw_mac("aa:bb:cc:dd:ee:ff"));
+        assert!(looks_like_raw_mac("AA-BB-CC-DD-EE-FF"));
+        assert!(!looks_like_raw_mac("  001122aabbcc\n"));
+        assert!(!looks_like_raw_mac(""));
+        assert!(!looks_like_raw_mac("02:00:00:00:4B"));
+        assert!(!looks_like_raw_mac("02:00:00:00:4B:9F:00"));
+        assert!(!looks_like_raw_mac("GG:00:00:00:4B:9F"));
+        assert!(!looks_like_raw_mac("Sony WH-1000XM5"));
+
+        // 构造样例：严格要求 6 组两位十六进制与统一 ':'/'-' 分隔符，拒绝纯 12 位数字与畸形分隔串
+        assert!(!looks_like_raw_mac("123456789012"));
+        assert!(!looks_like_raw_mac("---deadbeefcafe---"));
+        assert!(!looks_like_raw_mac("02:00-00:00:4B:9F"));
+
+        // 构造样例：device_path_from_mac 大小写及首尾空白转换
+        assert_eq!(
+            device_path_from_mac("02:00:00:00:4B:9F"),
+            "/org/bluez/hci0/dev_02_00_00_00_4B_9F"
+        );
+        assert_eq!(
+            device_path_from_mac("  aa:bb:cc:11:22:ef\n"),
+            "/org/bluez/hci0/dev_AA_BB_CC_11_22_EF"
+        );
+
+        // 构造样例：连字符 MAC 统一规范化为下划线 D-Bus ObjectPath，非法/空输入返回空串拒绝构造畸形路径
+        assert_eq!(
+            device_path_from_mac("aa-bb-cc-dd-ee-ff"),
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
+        );
+        assert_eq!(device_path_from_mac(""), "");
+        assert_eq!(device_path_from_mac("not-a-mac"), "");
     }
 }

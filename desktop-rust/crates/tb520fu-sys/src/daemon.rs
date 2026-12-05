@@ -2,6 +2,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -147,7 +148,8 @@ pub fn get_status() -> Result<DaemonStatus, String> {
 // Shared by the shell's slider drags and frequent commands. Keeps a pooled connection
 // (350ms timeouts, auto-reconnect) so brightness/volume drags stay snappy; the typed
 // `send_req` above opens a fresh connection per call (1800ms) for occasional settings ops.
-static FAST_CONN: OnceLock<Mutex<Option<(UnixStream, BufReader<UnixStream>)>>> = OnceLock::new();
+type FastConnPair = (UnixStream, BufReader<UnixStream>);
+static FAST_CONN: OnceLock<Mutex<Option<FastConnPair>>> = OnceLock::new();
 static BOOST_CONN: OnceLock<Mutex<Option<UnixStream>>> = OnceLock::new();
 
 fn fast_roundtrip(
@@ -399,12 +401,12 @@ pub fn compute_bat_charging(
     if !usb_online {
         return false;
     }
-    if charge_limit < 100 {
+    if charge_limit > 0 && charge_limit < 100 {
         if bat_pct >= charge_limit {
             return false;
         }
         let recharge_floor = charge_limit.saturating_sub(5);
-        if bat_pct >= recharge_floor && current_ua.is_some_and(|ua| ua <= 50_000) {
+        if bat_pct >= recharge_floor && current_ua.is_some_and(|ua| (-50_000..=50_000).contains(&ua)) {
             return false;
         }
         return s.eq_ignore_ascii_case("Charging");
@@ -427,7 +429,178 @@ pub fn compute_bypass_active(
         return true;
     }
     let recharge_floor = charge_limit.saturating_sub(5);
-    bat_pct >= recharge_floor && current_ua.is_some_and(|ua| ua <= 50_000)
+    bat_pct >= recharge_floor && current_ua.is_some_and(|ua| (-50_000..=50_000).contains(&ua))
+}
+
+
+/// Zero-fork real-time battery power reading derived strictly from
+/// `qcom-battmgr-bat/{current_now,voltage_now}` (`None` if sysfs nodes are absent).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RealtimePowerReading {
+    pub current_ua: i64,
+    pub voltage_uv: i64,
+    pub current_ma: f64,
+    pub voltage_mv: f64,
+    pub watts: f64,
+    pub signed_watts: f64,
+    pub discharging: bool,
+}
+
+pub fn parse_battmgr_power_raw(
+    current_now_raw: &str,
+    voltage_now_raw: &str,
+) -> Option<RealtimePowerReading> {
+    let ua: i64 = current_now_raw.trim().parse().ok()?;
+    let uv: i64 = voltage_now_raw.trim().parse().ok()?;
+    if uv <= 0 {
+        return None;
+    }
+    let signed_w_f64 = ((ua as f64) * (uv as f64)) / 1.0e12;
+    if !signed_w_f64.is_finite() {
+        return None;
+    }
+    let abs_w = (signed_w_f64.abs() * 100.0).round() / 100.0;
+    let signed_w = (signed_w_f64 * 100.0).round() / 100.0;
+    Some(RealtimePowerReading {
+        current_ua: ua,
+        voltage_uv: uv,
+        current_ma: ((ua as f64) / 100.0).round() / 10.0,
+        voltage_mv: ((uv as f64) / 100.0).round() / 10.0,
+        watts: abs_w,
+        signed_watts: if signed_w == -0.0 { 0.0 } else { signed_w },
+        discharging: ua < 0,
+    })
+}
+
+pub fn read_realtime_power_from_dir(bat_dir: &Path) -> Option<RealtimePowerReading> {
+    let cur = fs::read_to_string(bat_dir.join("current_now")).ok()?;
+    let vol = fs::read_to_string(bat_dir.join("voltage_now")).ok()?;
+    parse_battmgr_power_raw(&cur, &vol)
+}
+
+pub fn read_realtime_power_sysfs() -> Option<RealtimePowerReading> {
+    read_realtime_power_from_dir(Path::new(BAT_DIR))
+}
+
+/// Zero-fork skin, CPU, and battery thermal snapshot (`daemon` Status or `/sys/class/thermal`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThermalSnapshot {
+    pub skin_temp_c: Option<f32>,
+    pub cpu_temp_c: Option<f32>,
+    pub battery_temp_c: Option<f32>,
+    pub thermal_throttled: Option<bool>,
+    pub source: String,
+}
+
+pub fn is_skin_thermal_zone_type(ty: &str) -> bool {
+    matches!(
+        ty.trim(),
+        "quiet-thermal"
+            | "back-chg-thermal"
+            | "top-chg-thermal"
+            | "skin-msm-thermal"
+            | "quiet-therm"
+            | "back-chg-therm"
+            | "top-chg-therm"
+            | "skin-msm-therm"
+    )
+}
+
+pub fn is_cpu_thermal_zone_type(ty: &str) -> bool {
+    let t = ty.trim();
+    t.starts_with("cpuss") || t.starts_with("cpu7-") || t.starts_with("cpu2-") || t.starts_with("cpu-")
+}
+
+pub fn parse_millideg_temp_c(raw: &str) -> Option<f32> {
+    let mc: i64 = raw.trim().parse().ok()?;
+    let c = (mc as f64) * 0.001;
+    if (-20.0..130.0).contains(&c) {
+        Some(((c * 10.0).round() * 0.1) as f32)
+    } else {
+        None
+    }
+}
+
+pub fn read_thermal_zones_from_dir(
+    thermal_root: &Path,
+    bat_temp_path: Option<&Path>,
+) -> ThermalSnapshot {
+    let mut skin_max: Option<f32> = None;
+    let mut msm_fallback: Option<f32> = None;
+    let mut cpu_max: Option<f32> = None;
+    let mut throttled: Option<bool> = None;
+
+    if let Ok(entries) = fs::read_dir(thermal_root) {
+        for e in entries.flatten() {
+            let fname = e.file_name();
+            let name = fname.to_string_lossy();
+            let p = e.path();
+            if name.starts_with("thermal_zone") {
+                let Ok(ty_raw) = fs::read_to_string(p.join("type")) else { continue };
+                let ty = ty_raw.trim();
+                let Some(tc) = fs::read_to_string(p.join("temp"))
+                    .ok()
+                    .and_then(|s| parse_millideg_temp_c(&s))
+                else {
+                    continue;
+                };
+                if is_skin_thermal_zone_type(ty) {
+                    skin_max = Some(skin_max.map_or(tc, |cur| cur.max(tc)));
+                } else if ty == "msm-thermal" {
+                    msm_fallback = Some(msm_fallback.map_or(tc, |cur| cur.max(tc)));
+                } else if is_cpu_thermal_zone_type(ty) {
+                    cpu_max = Some(cpu_max.map_or(tc, |cur| cur.max(tc)));
+                }
+            } else if name.starts_with("cooling_device") {
+                let Ok(cd_raw) = fs::read_to_string(p.join("type")) else { continue };
+                let cd_ty = cd_raw.trim();
+                if cd_ty.starts_with("cpufreq-") || cd_ty.starts_with("devfreq-3d00000.gpu") {
+                    if let Ok(cur_s) = fs::read_to_string(p.join("cur_state")) {
+                        if let Ok(st) = cur_s.trim().parse::<i64>() {
+                            throttled = Some(throttled.unwrap_or(false) || st > 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let battery_temp_c = bat_temp_path
+        .and_then(|bp| fs::read_to_string(bp).ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|d| (d as f64) * 0.1)
+        .filter(|c| (-20.0..120.0).contains(c))
+        .map(|c| ((c * 10.0).round() * 0.1) as f32);
+
+    ThermalSnapshot {
+        skin_temp_c: skin_max.or(msm_fallback),
+        cpu_temp_c: cpu_max,
+        battery_temp_c,
+        thermal_throttled: throttled,
+        source: "sysfs".into(),
+    }
+}
+
+pub fn read_thermal_snapshot() -> ThermalSnapshot {
+    let bat_temp_file = format!("{BAT_DIR}/temp");
+    let bat_temp_c = read_i64(&bat_temp_file)
+        .map(|t| (t as f64) * 0.1)
+        .filter(|c| (-20.0..120.0).contains(c))
+        .map(|c| ((c * 10.0).round() * 0.1) as f32);
+
+    if let Ok(st) = get_status() {
+        return ThermalSnapshot {
+            skin_temp_c: Some(st.skin_temp_c),
+            cpu_temp_c: Some(st.cpu_temp_c),
+            battery_temp_c: bat_temp_c,
+            thermal_throttled: Some(st.thermal_throttled),
+            source: "daemon".into(),
+        };
+    }
+    read_thermal_zones_from_dir(
+        Path::new("/sys/class/thermal"),
+        Some(Path::new(&bat_temp_file)),
+    )
 }
 
 pub fn read_battery_snapshot(charge_limit: u8) -> BatterySnapshot {
@@ -498,18 +671,26 @@ fn format_epoch_local(ts: i64) -> String {
 }
 
 pub fn format_suspend_record(r: &SuspendRecord) -> FormattedSuspendRow {
-    let mins = (r.slept_s / 60.0).round() as i64;
+    let slept_s = if r.slept_s.is_finite() && r.slept_s > 0.0 {
+        r.slept_s
+    } else {
+        0.0
+    };
+    let mins = (slept_s / 60.0).round() as i64;
     let duration = if mins < 1 {
-        format!("{:.0} 秒", r.slept_s)
+        format!("{slept_s:.0} 秒")
     } else if mins < 60 {
         format!("{mins} 分钟")
     } else {
         format!("{} 小时 {:02} 分", mins / 60, mins % 60)
     };
 
+    let valid_caps = r.cap_before >= 0 && r.cap_after >= 0;
     let dcap = r.cap_after - r.cap_before;
-    let delta_cap = if r.cap_before >= 0 && r.cap_after >= 0 {
-        if dcap > 0 || r.drain_mah < -5.0 {
+    let recharged = r.drain_mah < -5.0 || (valid_caps && dcap > 0 && r.drain_mah < 0.0);
+
+    let delta_cap = if valid_caps {
+        if recharged {
             format!("{}% → {}% (充电)", r.cap_before, r.cap_after)
         } else {
             format!("{}% → {}% ({}%)", r.cap_before, r.cap_after, dcap)
@@ -518,8 +699,8 @@ pub fn format_suspend_record(r: &SuspendRecord) -> FormattedSuspendRow {
         "—".into()
     };
 
-    let avg_power = if r.drain_mah < -5.0 {
-        format!("+{:.0} mAh 补电", -r.drain_mah)
+    let avg_power = if recharged {
+        format!("+{:.0} mAh 补电", (-r.drain_mah).max(0.0))
     } else if r.avg_ma > 0.01 {
         let mw = r.avg_ma * 3.85;
         format!("~{:.0} mW ({:.1} mA)", mw, r.avg_ma)
@@ -588,5 +769,161 @@ mod tests {
         // Unplugged -> neither charging nor bypass
         assert!(!compute_bat_charging("Full\n", false, 100, 100, Some(0)));
         assert!(!compute_bypass_active(false, 90, 90, Some(0)));
+    }
+
+    const REAL_SUSPEND_JSONL: &str = include_str!("testdata/suspend-log.jsonl");
+
+    #[test]
+    fn charging_and_bypass_boundaries_and_suspects() {
+        // 构造样例：90% 充电上限与 85%..90% 50mA 零电流迟滞带精确边界
+        assert!(compute_bat_charging("Charging", true, 84, 90, Some(0)));
+        assert!(!compute_bypass_active(true, 84, 90, Some(0)));
+
+        assert!(!compute_bat_charging("Charging", true, 85, 90, Some(50_000)));
+        assert!(compute_bypass_active(true, 85, 90, Some(50_000)));
+
+        assert!(compute_bat_charging(" charging \n", true, 85, 90, Some(50_001)));
+        assert!(!compute_bypass_active(true, 85, 90, Some(50_001)));
+
+        assert!(compute_bat_charging("Charging", true, 85, 90, None));
+        assert!(!compute_bypass_active(true, 85, 90, None));
+
+        assert!(!compute_bat_charging("Charging", true, 95, 90, Some(800_000)));
+        assert!(compute_bypass_active(true, 95, 90, Some(800_000)));
+
+        // 构造样例：100% 充满模式、极小上限 saturating_sub 防下溢、非法/未知状态串
+        assert!(compute_bat_charging("Full", true, 100, 100, Some(0)));
+        assert!(!compute_bypass_active(true, 100, 100, Some(0)));
+        assert!(!compute_bypass_active(true, 100, 105, Some(0)));
+        assert!(!compute_bat_charging("Not charging", true, 80, 90, Some(100_000)));
+        assert!(!compute_bat_charging("Discharging", true, 70, 100, Some(-500_000)));
+        assert!(!compute_bat_charging("", true, 70, 90, Some(500_000)));
+        assert!(compute_bypass_active(true, 0, 3, Some(0)));
+        assert!(!compute_bat_charging("Charging", true, 0, 3, Some(0)));
+
+        // 构造样例：charge_limit == 0 表示关闭旁路限充，充电态如实反映底层供电；大电流负向放电不误判为旁路激活
+        assert!(compute_bat_charging("Charging", true, 50, 0, Some(2_000_000)));
+        assert!(!compute_bypass_active(true, 50, 0, Some(2_000_000)));
+        assert!(!compute_bypass_active(true, 88, 90, Some(-1_500_000)));
+    }
+
+    #[test]
+    fn format_suspend_record_real_jsonl_and_boundaries() {
+        // 平板真实样本：suspend-log.jsonl 全部 8 条休眠记录（含 drain_mah < 0 补电与 == 0 旁路静置）
+        let records: Vec<SuspendRecord> = REAL_SUSPEND_JSONL
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<SuspendRecord>(l).expect("valid suspend jsonl"))
+            .collect();
+        assert_eq!(records.len(), 8);
+
+        let r0 = format_suspend_record(&records[0]); // slept_s=4.2, drain_mah=-0.89
+        assert_eq!(r0.started_at.len(), 11);
+        assert_eq!(r0.duration, "4 秒");
+        assert_eq!(r0.delta_cap, "89% → 89% (0%)");
+        assert_eq!(r0.avg_power, "< 35 mW");
+
+        let r1 = format_suspend_record(&records[1]); // slept_s=3.5, drain_mah=0.0, avg_ma=0.0
+        assert_eq!(r1.duration, "4 秒");
+        assert_eq!(r1.delta_cap, "89% → 89% (0%)");
+        assert_eq!(r1.avg_power, "< 35 mW");
+
+        let r2 = format_suspend_record(&records[2]); // slept_s=1756.0, drain_mah=-0.89
+        assert_eq!(r2.duration, "29 分钟");
+        assert_eq!(r2.delta_cap, "89% → 89% (0%)");
+        assert_eq!(r2.avg_power, "< 35 mW");
+
+        let r4 = format_suspend_record(&records[4]); // slept_s=1776.7, drain_mah=-27.59
+        assert_eq!(r4.duration, "30 分钟");
+        assert_eq!(r4.delta_cap, "89% → 89% (充电)");
+        assert_eq!(r4.avg_power, "+28 mAh 补电");
+
+        let r7 = format_suspend_record(&records[7]); // slept_s=26.3, 89->90, drain_mah=-98.19
+        assert_eq!(r7.duration, "26 秒");
+        assert_eq!(r7.delta_cap, "89% → 90% (充电)");
+        assert_eq!(r7.avg_power, "+98 mAh 补电");
+
+        // 构造样例：常规纯放电、分钟/小时进位边界与未知电量（cap < 0）
+        let discharge = format_suspend_record(&SuspendRecord {
+            ts_start: 1_795_378_899,
+            ts_end: 1_795_386_399,
+            slept_s: 7500.0,
+            cap_before: 82,
+            cap_after: 79,
+            uah_before: 8_200_000,
+            uah_after: 7_950_000,
+            drain_mah: 250.0,
+            avg_ma: 100.0,
+        });
+        assert_eq!(discharge.duration, "2 小时 05 分");
+        assert_eq!(discharge.delta_cap, "82% → 79% (-3%)");
+        assert_eq!(discharge.avg_power, "~385 mW (100.0 mA)");
+
+        let edge_30s = format_suspend_record(&SuspendRecord {
+            slept_s: 30.0,
+            cap_before: -1,
+            cap_after: 80,
+            drain_mah: -5.0,
+            avg_ma: 0.01,
+            ..records[1]
+        });
+        assert_eq!(edge_30s.duration, "1 分钟");
+        assert_eq!(edge_30s.delta_cap, "—");
+        assert_eq!(edge_30s.avg_power, "< 35 mW");
+
+        // 构造样例：小幅跨 1% 补电时 delta_cap 与 avg_power 充电判定一致，负时长钳制为 0 秒
+        let small_topup = format_suspend_record(&SuspendRecord {
+            slept_s: -5.0,
+            cap_before: 89,
+            cap_after: 90,
+            drain_mah: -2.0,
+            avg_ma: -50.0,
+            ..records[0]
+        });
+        assert_eq!(small_topup.duration, "0 秒");
+        assert_eq!(small_topup.delta_cap, "89% → 90% (充电)");
+        assert_eq!(small_topup.avg_power, "+2 mAh 补电");
+    }
+
+    #[test]
+    fn realtime_power_and_thermal_zones_offline_parsers() {
+        // 构造样例：放电/充电/旁路 0uA 与缺失 sysfs 返回 None（不依赖恒为 0 的 power_now）
+        let dis = parse_battmgr_power_raw("-1250000\n", "4000000\n").unwrap();
+        assert!(dis.discharging && dis.watts == 5.0 && dis.signed_watts == -5.0);
+        let chg = parse_battmgr_power_raw("3000000", "4200000").unwrap();
+        assert!(!chg.discharging && chg.watts == 12.6 && chg.signed_watts == 12.6);
+        let byp = parse_battmgr_power_raw("0", "4150000").unwrap();
+        assert!(!byp.discharging && byp.watts == 0.0 && byp.signed_watts == 0.0);
+        assert!(parse_battmgr_power_raw("100000", "0").is_none());
+        assert!(parse_battmgr_power_raw("100000", "-4000000").is_none());
+        assert!(read_realtime_power_from_dir(Path::new("/nonexistent/qcom-battmgr-bat")).is_none());
+
+        let tmp = std::env::temp_dir().join(format!("tb520fu_therm_pwr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("bat")).unwrap();
+        fs::write(tmp.join("bat/power_now"), "0\n").unwrap();
+        fs::write(tmp.join("bat/current_now"), "-800000\n").unwrap();
+        fs::write(tmp.join("bat/voltage_now"), "3900000\n").unwrap();
+        fs::write(tmp.join("bat/temp"), "315\n").unwrap();
+        let pwr = read_realtime_power_from_dir(&tmp.join("bat")).unwrap();
+        assert_eq!((pwr.watts, pwr.signed_watts), (3.12, -3.12));
+
+        fs::create_dir_all(tmp.join("tz/thermal_zone0")).unwrap();
+        fs::write(tmp.join("tz/thermal_zone0/type"), "back-chg-thermal\n").unwrap();
+        fs::write(tmp.join("tz/thermal_zone0/temp"), "35800\n").unwrap();
+        fs::create_dir_all(tmp.join("tz/thermal_zone1")).unwrap();
+        fs::write(tmp.join("tz/thermal_zone1/type"), "cpuss-0-usr\n").unwrap();
+        fs::write(tmp.join("tz/thermal_zone1/temp"), "46200\n").unwrap();
+        fs::create_dir_all(tmp.join("tz/cooling_device0")).unwrap();
+        fs::write(tmp.join("tz/cooling_device0/type"), "cpufreq-cpu7\n").unwrap();
+        fs::write(tmp.join("tz/cooling_device0/cur_state"), "2\n").unwrap();
+
+        let th = read_thermal_zones_from_dir(&tmp.join("tz"), Some(&tmp.join("bat/temp")));
+        assert_eq!(th.skin_temp_c, Some(35.8));
+        assert_eq!(th.cpu_temp_c, Some(46.2));
+        assert_eq!(th.battery_temp_c, Some(31.5));
+        assert_eq!(th.thermal_throttled, Some(true));
+        assert!(parse_millideg_temp_c("250000").is_none());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -1,3 +1,5 @@
+[English](README.en.md)
+
 # 从 Linux 重启进入 Android
 
 原理见 [开机原理](../docs/boot.md#从-linux-重启进入-android)：在 PMIC 的一个寄存器里写入一次性标记后重启，U-Boot 读到标记就清除它，跳过菜单直接启动 Android（或进入 fastboot）。

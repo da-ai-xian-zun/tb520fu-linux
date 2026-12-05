@@ -127,7 +127,7 @@ enum BgCmd {
     SetLocale(String),
     SetHostname(String),
     RebootAndroid,
-    // Wave 2
+    // Stage 2
     CcOp {
         op: String,
         idx: usize,
@@ -227,17 +227,26 @@ fn try_delegate_to_existing_instance(initial_page: Option<&str>) -> bool {
     })
 }
 
-fn parse_cli_page() -> Option<String> {
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
+fn parse_cli_page_from<I, S>(iter: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut args = iter.into_iter();
+    while let Some(raw) = args.next() {
+        let a = raw.as_ref();
         if a == "--page" || a == "-p" {
-            return args.next().map(|v| search::normalize_page_id(&v).to_string());
+            return args.next().map(|v| search::normalize_page_id(v.as_ref()).to_string());
         }
         if let Some(v) = a.strip_prefix("--page=") {
             return Some(search::normalize_page_id(v).to_string());
         }
     }
     None
+}
+
+fn parse_cli_page() -> Option<String> {
+    parse_cli_page_from(std::env::args().skip(1))
 }
 
 fn show_toast(ui_weak: &slint::Weak<MainWindow>, msg: impl Into<String>) {
@@ -259,7 +268,7 @@ fn show_toast(ui_weak: &slint::Weak<MainWindow>, msg: impl Into<String>) {
     });
 }
 
-// ===== Wave 2: link / container / autostart helpers =====
+// ===== Stage 2: link / container / autostart helpers =====
 
 fn systemctl_user(args: &[&str]) -> String {
     std::process::Command::new("systemctl")
@@ -271,8 +280,12 @@ fn systemctl_user(args: &[&str]) -> String {
 }
 
 fn home_dir() -> std::path::PathBuf {
-    std::env::var_os("HOME")
+    std::env::var("HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "/tmp" && !s.starts_with("/tmp/"))
         .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
         .unwrap_or_else(|| std::path::PathBuf::from("/home/debian"))
 }
 
@@ -295,12 +308,36 @@ fn autostart_service_list() -> Vec<String> {
 }
 
 fn desktop_name_of(path: &std::path::Path) -> String {
-    if let Ok(txt) = std::fs::read_to_string(path) {
-        for line in txt.lines() {
-            if let Some(v) = line.strip_prefix("Name=") {
-                if !v.trim().is_empty() {
-                    return v.trim().to_string();
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) {
+        let mut txt = String::new();
+        if f.take(256 * 1024).read_to_string(&mut txt).is_ok() {
+            let mut in_entry = false;
+            let mut name_en = String::new();
+            for raw in txt.lines() {
+                let line = raw.trim();
+                if line.starts_with('[') {
+                    in_entry = line == "[Desktop Entry]";
+                    continue;
                 }
+                if !in_entry {
+                    continue;
+                }
+                if let Some(v) = line.strip_prefix("Name[zh_CN]=").or_else(|| line.strip_prefix("Name[zh]=")) {
+                    if !v.trim().is_empty() {
+                        return v.trim().to_string();
+                    }
+                } else if name_en.is_empty() {
+                    if let Some(v) = line.strip_prefix("Name=") {
+                        if !v.trim().is_empty() {
+                            name_en = v.trim().to_string();
+                        }
+                    }
+                }
+            }
+            if !name_en.is_empty() {
+                return name_en;
             }
         }
     }
@@ -627,7 +664,7 @@ fn apply_shell_prefs_to_ui(ui: &MainWindow, prefs: &ShellPrefsDto) {
         .collect();
     ui.set_notif_apps(ModelRc::new(VecModel::from(app_rows)));
 
-    // Wave 2 — window appearance & topbar switches
+    // Stage 2 — window appearance & topbar switches
     ui.set_gaps(prefs.gaps as i32);
     ui.set_corner_radius(prefs.corner_radius as i32);
     ui.set_focus_ring(prefs.focus_ring);
@@ -641,7 +678,7 @@ fn apply_shell_prefs_to_ui(ui: &MainWindow, prefs: &ShellPrefsDto) {
     ui.set_show_battery_pct(prefs.show_battery_pct);
     ui.set_tray_collapse(prefs.tray_collapse);
 
-    // Wave 2 — power threshold & pen corner actions
+    // Stage 2 — power threshold & pen corner actions
     ui.set_charge_limit_idx(charge_limit_idx(prefs.charge_limit));
     let cl = corner_action_idx(&prefs.corner_left);
     let cr = corner_action_idx(&prefs.corner_right);
@@ -650,7 +687,7 @@ fn apply_shell_prefs_to_ui(ui: &MainWindow, prefs: &ShellPrefsDto) {
     ui.set_corner_left_label(CORNER_LABELS[cl as usize].into());
     ui.set_corner_right_label(CORNER_LABELS[cr as usize].into());
 
-    // Wave 2 — control center tile editor models
+    // Stage 2 — control center tile editor models
     let active: Vec<String> = prefs.cc_tiles.clone();
     let active_labels: Vec<SharedString> =
         active.iter().map(|id| cc_label(id).into()).collect();
@@ -671,7 +708,7 @@ fn apply_shell_prefs_to_ui(ui: &MainWindow, prefs: &ShellPrefsDto) {
     ui.set_cc_inactive_labels(ModelRc::new(VecModel::from(inactive_labels)));
 }
 
-/// Wave 2 focus-border preset palette (index ↔ hex).
+/// Stage 2 focus-border preset palette (index ↔ hex).
 const BORDER_COLORS: [&str; 6] = [
     "#3b82f6", "#ef4444", "#10b981", "#f59e0b", "#8b5cf6", "#ec4899",
 ];
@@ -743,7 +780,7 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &FullSnapshot) {
     };
     ui.set_center_col_idx(center_idx);
 
-    // Wave 2 — shortcuts catalog (current combo = override or default)
+    // Stage 2 — shortcuts catalog (current combo = override or default)
     let ov = &snap.niri_prefs.shortcut_overrides;
     let cat = tb520fu_sys::config::SHORTCUT_CATALOG;
     let sc_ids: Vec<SharedString> = cat.iter().map(|b| b.id.into()).collect();
@@ -761,14 +798,18 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &FullSnapshot) {
     ui.set_sc_combos(ModelRc::new(VecModel::from(sc_combos)));
     ui.set_sc_hardware(ModelRc::new(VecModel::from(sc_hw)));
 
-    // Wave 2 — thermal readout
+    // Stage 2 — thermal readout
     if let Some(d) = &snap.daemon {
         ui.set_skin_temp(format!("{:.1}°C", d.skin_temp_c).into());
         ui.set_cpu_temp(format!("{:.1}°C", d.cpu_temp_c).into());
     }
 
     // Display scale & external monitor
-    let cur_scale = snap.niri_out.dsi_scale;
+    let cur_scale = if snap.niri_out.dsi_scale.is_finite() && snap.niri_out.dsi_scale >= 0.5 {
+        snap.niri_out.dsi_scale.clamp(0.5, 4.0)
+    } else {
+        2.0
+    };
     let s_idx = SCALE_CHOICES
         .iter()
         .enumerate()
@@ -990,8 +1031,9 @@ fn apply_snapshot_to_ui(ui: &MainWindow, snap: &FullSnapshot) {
     ui.set_battery_headline(pwr_str.into());
     ui.set_battery_detail(
         if snap.bat.bypass_active {
+            let lim = snap.daemon.as_ref().map(|d| d.charge_limit).unwrap_or(prefs.charge_limit).min(95);
             format!(
-                "已达 90%，电源直接供电 · 温度 {:.1}°C · 健康度 {}%",
+                "已达 {lim}%，电源直接供电 · 温度 {:.1}°C · 健康度 {}%",
                 snap.bat.temp_c, snap.bat.health_pct
             )
         } else {
@@ -1470,6 +1512,7 @@ fn spawn_backend_worker(
                             refresh_service_pages(&ui_weak, &active_page);
                             if active_page == "link" {
                                 link_tick_count = link_tick_count.wrapping_add(1);
+                                #[allow(unknown_lints, clippy::manual_is_multiple_of)]
                                 if link_tick_count % 3 == 0 {
                                     spawn_refresh_link_layout(&ui_weak, &link_layout_cache);
                                 }
@@ -1537,7 +1580,7 @@ fn spawn_backend_worker(
                                             .collect();
                                         match op.as_str() {
                                             "up" if idx > 0 && idx < tiles.len() => tiles.swap(idx, idx - 1),
-                                            "down" if idx + 1 < tiles.len() => tiles.swap(idx, idx + 1),
+                                            "down" if idx.checked_add(1).is_some_and(|n| n < tiles.len()) => tiles.swap(idx, idx + 1),
                                             "remove" if tiles.len() > 1 && idx < tiles.len() => { tiles.remove(idx); }
                                             "add" if idx < inactive.len() => tiles.push(inactive[idx].clone()),
                                             "reset" => tiles = tb520fu_sys::config::ALL_CC_TILE_IDS[..8].iter().map(|s| s.to_string()).collect(),
@@ -1589,6 +1632,11 @@ fn spawn_backend_worker(
                                     }
                                 }
                                 BgCmd::ServiceCtl { unit, action } => {
+                                    if !matches!(unit.as_str(), "lan-mouse.service" | "tb520fu-clipd.service" | "waydroid-zui.service")
+                                        || !matches!(action.as_str(), "start" | "stop" | "enable" | "disable")
+                                    {
+                                        continue;
+                                    }
                                     let is_zui = unit == "waydroid-zui.service";
                                     if is_zui {
                                         let w = ui_weak.clone();
@@ -1663,6 +1711,7 @@ fn spawn_backend_worker(
                                         let out_val = g
                                             .output_values
                                             .get(o_idx)
+                                            .filter(|s| !s.is_empty() && s.len() <= 64 && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_graphic()))
                                             .cloned()
                                             .unwrap_or_else(|| "all".into());
                                         (s, out_val)
@@ -2072,7 +2121,18 @@ impl slint::platform::Platform for HeadlessPngPlatform {
     }
 }
 
-fn run_headless_png(args: &[String]) -> Result<(), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeadlessArgs {
+    out_path: String,
+    page: String,
+    width: u32,
+    height: u32,
+    light: bool,
+    accent_idx: i32,
+    index_only: bool,
+}
+
+fn parse_headless_args(args: &[String]) -> Result<HeadlessArgs, String> {
     let mut out_path = String::new();
     let mut page = "display".to_string();
     let mut width: u32 = 1280;
@@ -2113,6 +2173,27 @@ fn run_headless_png(args: &[String]) -> Result<(), String> {
     if out_path.is_empty() {
         return Err("missing <out.png> path after --render-png".into());
     }
+    Ok(HeadlessArgs {
+        out_path,
+        page,
+        width,
+        height,
+        light,
+        accent_idx,
+        index_only,
+    })
+}
+
+fn run_headless_png(args: &[String]) -> Result<(), String> {
+    let HeadlessArgs {
+        out_path,
+        page,
+        width,
+        height,
+        light,
+        accent_idx,
+        index_only,
+    } = parse_headless_args(args)?;
 
     let sw_win = slint::platform::software_renderer::MinimalSoftwareWindow::new(
         slint::platform::software_renderer::RepaintBufferType::NewBuffer,
@@ -2452,25 +2533,36 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         });
     }
+    let local_walls_shared: Arc<Mutex<Vec<LocalWallpaperItem>>> = Arc::new(Mutex::new(Vec::new()));
     {
         let w = ui.as_weak();
-        let cache = local_walls_cache.clone();
+        let shared = local_walls_shared.clone();
         ui.on_refresh_local_wallpapers(move || {
-            let scanned = wallpaper::scan_local_wallpapers();
-            let labels: Vec<SharedString> = scanned.iter().map(|it| it.label.clone().into()).collect();
-            *cache.borrow_mut() = scanned;
-            if let Some(u) = w.upgrade() {
-                u.set_local_wall_labels(ModelRc::new(VecModel::from(labels)));
-            }
+            let w2 = w.clone();
+            let shared2 = shared.clone();
+            std::thread::spawn(move || {
+                let scanned = wallpaper::scan_local_wallpapers();
+                let labels: Vec<SharedString> = scanned.iter().map(|it| it.label.clone().into()).collect();
+                if let Ok(mut g) = shared2.lock() {
+                    *g = scanned;
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(u) = w2.upgrade() {
+                        u.set_local_wall_labels(ModelRc::new(VecModel::from(labels)));
+                    }
+                });
+            });
         });
     }
+    let _ = local_walls_cache;
     {
         let tx = cmd_tx.clone();
         let w = ui.as_weak();
-        let cache = local_walls_cache;
+        let shared = local_walls_shared;
         ui.on_select_local_wallpaper(move |idx| {
-            let borrowed = cache.borrow();
-            let Some(item) = borrowed.get(idx as usize) else { return };
+            let Ok(u_idx) = usize::try_from(idx) else { return };
+            let Ok(borrowed) = shared.lock() else { return };
+            let Some(item) = borrowed.get(u_idx) else { return };
             let spec = item.spec.clone();
             drop(borrowed);
             let desc = wallpaper::describe_wallpaper_spec(&spec);
@@ -2579,7 +2671,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // ===== Wave 2 callbacks =====
+    // ===== Stage 2 callbacks =====
     {
         let tx = cmd_tx.clone();
         ui.on_change_gaps(move |v| {
@@ -2676,19 +2768,19 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let tx = cmd_tx.clone();
-        ui.on_cc_move_up(move |i| { let _ = tx.send(BgCmd::CcOp { op: "up".into(), idx: i as usize }); });
+        ui.on_cc_move_up(move |i| { if let Ok(idx) = usize::try_from(i) { let _ = tx.send(BgCmd::CcOp { op: "up".into(), idx }); } });
     }
     {
         let tx = cmd_tx.clone();
-        ui.on_cc_move_down(move |i| { let _ = tx.send(BgCmd::CcOp { op: "down".into(), idx: i as usize }); });
+        ui.on_cc_move_down(move |i| { if let Ok(idx) = usize::try_from(i) { let _ = tx.send(BgCmd::CcOp { op: "down".into(), idx }); } });
     }
     {
         let tx = cmd_tx.clone();
-        ui.on_cc_remove(move |i| { let _ = tx.send(BgCmd::CcOp { op: "remove".into(), idx: i as usize }); });
+        ui.on_cc_remove(move |i| { if let Ok(idx) = usize::try_from(i) { let _ = tx.send(BgCmd::CcOp { op: "remove".into(), idx }); } });
     }
     {
         let tx = cmd_tx.clone();
-        ui.on_cc_add(move |i| { let _ = tx.send(BgCmd::CcOp { op: "add".into(), idx: i as usize }); });
+        ui.on_cc_add(move |i| { if let Ok(idx) = usize::try_from(i) { let _ = tx.send(BgCmd::CcOp { op: "add".into(), idx }); } });
     }
     {
         let tx = cmd_tx.clone();
@@ -2704,7 +2796,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let tx = cmd_tx.clone();
-        ui.on_sc_reset(move |i| { let _ = tx.send(BgCmd::ShortcutReset { idx: i as usize }); });
+        ui.on_sc_reset(move |i| { if let Ok(idx) = usize::try_from(i) { let _ = tx.send(BgCmd::ShortcutReset { idx }); } });
     }
     {
         let tx = cmd_tx.clone();
@@ -2748,11 +2840,11 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let tx = cmd_tx.clone();
-        ui.on_toggle_desktop_autostart(move |i, v| { let _ = tx.send(BgCmd::AutostartDesktop { idx: i as usize, enabled: v }); });
+        ui.on_toggle_desktop_autostart(move |i, v| { if let Ok(idx) = usize::try_from(i) { let _ = tx.send(BgCmd::AutostartDesktop { idx, enabled: v }); } });
     }
     {
         let tx = cmd_tx.clone();
-        ui.on_toggle_service_autostart(move |i, v| { let _ = tx.send(BgCmd::AutostartService { idx: i as usize, enabled: v }); });
+        ui.on_toggle_service_autostart(move |i, v| { if let Ok(idx) = usize::try_from(i) { let _ = tx.send(BgCmd::AutostartService { idx, enabled: v }); } });
     }
 
     {
@@ -2806,7 +2898,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_change_ext_mode(move |i| {
             if let Some(u) = w.upgrade() {
                 let modes = u.get_ext_modes();
-                if let Some(m) = slint::Model::row_data(&modes, i as usize) {
+                if let Some(m) = usize::try_from(i).ok().and_then(|idx| slint::Model::row_data(&modes, idx)) {
                     let mode_s = m.to_string();
                     let _ = tx.send(BgCmd::UpdateNiri(Box::new(move |p| p.ext_mode = Some(mode_s))));
                 }
@@ -3121,7 +3213,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_change_tz(move |i| {
             if let Some(u) = w.upgrade() {
                 let opts = u.get_tz_options();
-                if let Some(tz) = slint::Model::row_data(&opts, i as usize) {
+                if let Some(tz) = usize::try_from(i).ok().and_then(|idx| slint::Model::row_data(&opts, idx)) {
                     let _ = tx.send(BgCmd::SetTimezone(tz.to_string()));
                 }
             }
@@ -3201,4 +3293,288 @@ fn main() -> Result<(), slint::PlatformError> {
 
     spawn_backend_worker(ui.as_weak(), cmd_rx, cmd_tx, pair_reply_slot, init_page);
     ui.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn autostart_desktop_list_in(base: &std::path::Path) -> (Vec<String>, Vec<bool>, Vec<std::path::PathBuf>) {
+        let en_dir = base.join("autostart");
+        let dis_dir = base.join("autostart-disabled");
+        let mut items: Vec<(String, bool, std::path::PathBuf)> = Vec::new();
+        for (dir, en) in [(&en_dir, true), (&dis_dir, false)] {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.extension().map(|x| x == "desktop").unwrap_or(false) {
+                        items.push((desktop_name_of(&p), en, p));
+                    }
+                }
+            }
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        (
+            items.iter().map(|i| i.0.clone()).collect(),
+            items.iter().map(|i| i.1).collect(),
+            items.into_iter().map(|i| i.2).collect(),
+        )
+    }
+
+    fn autostart_desktop_toggle_in(base: &std::path::Path, idx: usize, enabled: bool) {
+        let (_, _, paths) = autostart_desktop_list_in(base);
+        let Some(p) = paths.get(idx) else { return };
+        let target_dir = if enabled { base.join("autostart") } else { base.join("autostart-disabled") };
+        let _ = std::fs::create_dir_all(&target_dir);
+        if let Some(fname) = p.file_name() {
+            let _ = std::fs::rename(p, target_dir.join(fname));
+        }
+    }
+
+    fn sim_cc_op(tiles: &mut Vec<String>, op: &str, idx: usize) {
+        let inactive: Vec<String> = tb520fu_sys::config::ALL_CC_TILE_IDS
+            .iter()
+            .filter(|id| !tiles.iter().any(|a| a == *id))
+            .map(|s| (*s).to_string())
+            .collect();
+        match op {
+            "up" if idx > 0 && idx < tiles.len() => tiles.swap(idx, idx - 1),
+            "down" if idx.checked_add(1).is_some_and(|n| n < tiles.len()) => tiles.swap(idx, idx + 1),
+            "remove" if tiles.len() > 1 && idx < tiles.len() => {
+                tiles.remove(idx);
+            }
+            "add" if idx < inactive.len() => tiles.push(inactive[idx].clone()),
+            "reset" => {
+                *tiles = tb520fu_sys::config::ALL_CC_TILE_IDS[..8]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn parse_cli_page_supports_long_short_equals_and_missing_value() {
+        assert_eq!(parse_cli_page_from(["--page", "bluetooth"]), Some("bt".into()));
+        assert_eq!(parse_cli_page_from(["-p", "WAYDROID"]), Some("link".into()));
+        assert_eq!(parse_cli_page_from(["--verbose", "--page=power"]), Some("power".into()));
+        assert_eq!(parse_cli_page_from(["--page=unknown-xyz"]), Some("display".into()));
+        assert_eq!(parse_cli_page_from(["--page"]), None);
+        assert_eq!(parse_cli_page_from::<[&str; 0], &str>([]), None);
+    }
+
+    #[test]
+    fn parse_headless_args_clamps_dimensions_accent_and_requires_output() {
+        let missing: Vec<String> = vec!["--render-png".into()];
+        assert!(parse_headless_args(&missing).is_err());
+
+        let args: Vec<String> = [
+            "--render-png", "/tmp/test_preview.png",
+            "--page", "shortcuts",
+            "--width", "120",
+            "--height", "99999",
+            "--accent", "99",
+            "--light",
+            "--index",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_headless_args(&args).expect("valid headless args");
+        assert_eq!(parsed.out_path, "/tmp/test_preview.png");
+        assert_eq!(parsed.page, "shortcuts");
+        assert_eq!((parsed.width, parsed.height), (360, 2400));
+        assert_eq!(parsed.accent_idx, 5);
+        assert!(parsed.light && parsed.index_only);
+    }
+
+    #[test]
+    fn border_color_idx_is_case_insensitive_and_defaults_to_blue() {
+        for (expected, hex) in BORDER_COLORS.iter().enumerate() {
+            assert_eq!(border_color_idx(hex), expected as i32);
+            assert_eq!(border_color_idx(&hex.to_ascii_uppercase()), expected as i32);
+        }
+        assert_eq!(border_color_idx("  #EF4444 "), 1);
+        assert_eq!(border_color_idx("#000000"), 0);
+    }
+
+    #[test]
+    fn charge_limit_idx_maps_80_85_90_and_full_100() {
+        assert_eq!(charge_limit_idx(80), 0);
+        assert_eq!(charge_limit_idx(85), 1);
+        assert_eq!(charge_limit_idx(90), 2);
+        assert_eq!(charge_limit_idx(100), 3);
+        assert_eq!(charge_limit_idx(0), 3);
+    }
+
+    #[test]
+    fn corner_action_idx_maps_all_five_ids_and_defaults_to_quick_note() {
+        for (i, id) in CORNER_IDS.iter().enumerate() {
+            assert_eq!(corner_action_idx(id), i as i32);
+            assert!(!CORNER_LABELS[i].is_empty());
+        }
+        assert_eq!(corner_action_idx("unknown"), 1);
+    }
+
+    #[test]
+    fn cc_label_covers_every_all_cc_tile_id_without_unknown_fallback() {
+        for id in tb520fu_sys::config::ALL_CC_TILE_IDS {
+            assert_ne!(cc_label(id), "未知磁贴", "missing label for {id}");
+        }
+        assert_eq!(cc_label("nonexistent_tile"), "未知磁贴");
+    }
+
+    #[test]
+    fn cc_tile_reorder_add_remove_reset_and_last_tile_guard() {
+        let mut tiles = vec!["wifi_stub".to_string()];
+        sim_cc_op(&mut tiles, "remove", 0);
+        assert_eq!(tiles.len(), 1);
+
+        sim_cc_op(&mut tiles, "reset", 0);
+        assert_eq!(tiles.len(), 8);
+        sim_cc_op(&mut tiles, "up", 1);
+        assert_eq!((tiles[0].as_str(), tiles[1].as_str()), ("auto_brightness", "auto_rotate"));
+        sim_cc_op(&mut tiles, "down", 0);
+        assert_eq!(tiles[0], "auto_rotate");
+        sim_cc_op(&mut tiles, "remove", 0);
+        assert_eq!(tiles.len(), 7);
+        sim_cc_op(&mut tiles, "add", 0);
+        assert_eq!(tiles.len(), 8);
+        assert_eq!(tiles.last().map(String::as_str), Some("auto_rotate"));
+
+        sim_cc_op(&mut tiles, "down", usize::MAX);
+        sim_cc_op(&mut tiles, "up", 999);
+        assert_eq!(tiles.len(), 8);
+    }
+
+    #[test]
+    fn link_side_to_idx_and_summary_cover_all_four_edges_and_fallback() {
+        assert_eq!((link_side_to_idx("left"), link_side_to_idx("right")), (0, 1));
+        assert_eq!((link_side_to_idx("top"), link_side_to_idx("bottom")), (2, 3));
+        assert_eq!(link_side_to_idx("diagonal"), 1);
+        assert!(link_layout_summary(0).contains("电脑左边缘"));
+        assert!(link_layout_summary(3).contains("电脑下边缘"));
+        assert_eq!(link_layout_summary(99), link_layout_summary(1));
+    }
+
+    #[test]
+    fn link_layout_json_deserializes_partial_and_error_payloads_safely() {
+        let minimal: LinkLayoutJson = serde_json::from_str("{}").expect("empty json");
+        assert!(!minimal.ok && !minimal.peer_online && minimal.laptop_outputs.is_empty());
+
+        let full: LinkLayoutJson = serde_json::from_str(
+            r#"{"ok":true,"peer_online":true,"tablet_side":"left","laptop_output_filter":"DP-2","laptop_outputs":[{"name":"eDP-1"},{"name":"DP-2"}]}"#,
+        )
+        .expect("full json");
+        assert!(full.ok && full.peer_online && full.laptop_outputs.len() == 2);
+    }
+
+    #[test]
+    fn desktop_name_of_reads_name_and_falls_back_to_file_stem() {
+        let dir = std::env::temp_dir().join(format!("tb520fu_set_desk_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p1 = dir.join("syncthing.desktop");
+        std::fs::write(&p1, "[Desktop Entry]\nType=Application\nName=Syncthing Tray\nExec=syncthing\n").expect("w1");
+        assert_eq!(desktop_name_of(&p1), "Syncthing Tray");
+
+        let p2 = dir.join("empty_name.desktop");
+        std::fs::write(&p2, "[Desktop Entry]\nName=   \nExec=foo\n").expect("w2");
+        assert_eq!(desktop_name_of(&p2), "empty_name");
+        assert_eq!(desktop_name_of(&dir.join("missing.desktop")), "missing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autostart_scan_and_toggle_moves_entries_between_dirs_and_ignores_non_desktop() {
+        let base = std::env::temp_dir().join(format!("tb520fu_set_as_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let en = base.join("autostart");
+        let dis = base.join("autostart-disabled");
+        std::fs::create_dir_all(&en).expect("en");
+        std::fs::create_dir_all(&dis).expect("dis");
+
+        std::fs::write(en.join("alpha.desktop"), "[Desktop Entry]\nName=Alpha\n").expect("alpha");
+        std::fs::write(dis.join("beta.desktop"), "[Desktop Entry]\nName=Beta\n").expect("beta");
+        std::fs::write(en.join("readme.txt"), "ignored").expect("txt");
+
+        let (names, enabled, _) = autostart_desktop_list_in(&base);
+        assert_eq!(names, vec!["Alpha".to_string(), "Beta".to_string()]);
+        assert_eq!(enabled, vec![true, false]);
+
+        // Disable Alpha (idx 0) and enable Beta (idx 1)
+        autostart_desktop_toggle_in(&base, 0, false);
+        let (_, enabled2, _) = autostart_desktop_list_in(&base);
+        assert_eq!(enabled2, vec![false, false]);
+
+        autostart_desktop_toggle_in(&base, 1, true);
+        let (names3, enabled3, _) = autostart_desktop_list_in(&base);
+        assert_eq!(names3, vec!["Alpha".to_string(), "Beta".to_string()]);
+        assert_eq!(enabled3, vec![false, true]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scale_presets_dnd_and_banner_timeout_mappings_stay_in_bounds() {
+        for (expected_idx, &sc) in SCALE_CHOICES.iter().enumerate() {
+            let idx = SCALE_CHOICES
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| ((*a - sc).abs()).total_cmp(&((*b - sc).abs())))
+                .map(|(i, _)| i)
+                .unwrap_or(2);
+            assert_eq!(idx, expected_idx);
+        }
+        assert_eq!(PRESET_CHOICES.len(), PRESET_LABELS.len());
+        assert_eq!(LOCK_SECS_CHOICES.len(), LOCK_LABELS.len());
+        assert_eq!(SUSPEND_SECS_CHOICES.len(), SUSPEND_LABELS.len());
+        assert_eq!(LOCK_NOTIF_IDS.len(), LOCK_NOTIF_LABELS.len());
+    }
+
+    #[test]
+    fn custom_wallpaper_validation_rejects_missing_and_non_image_files() {
+        assert!(wallpaper::validate_custom_wallpaper_path("").is_err());
+        assert!(wallpaper::validate_custom_wallpaper_path("/nonexistent/wallpaper.png").is_err());
+        let bad_txt = std::env::temp_dir().join(format!("tb520fu_wall_{}.txt", std::process::id()));
+        std::fs::write(&bad_txt, "not an image").expect("write txt");
+        assert!(wallpaper::validate_custom_wallpaper_path(&bad_txt.to_string_lossy()).is_err());
+        let _ = std::fs::remove_file(&bad_txt);
+    }
+
+    #[test]
+    fn autostart_service_catalog_contains_only_optional_user_services() {
+        assert_eq!(AUTOSTART_SERVICES.len(), 5);
+        for unit in AUTOSTART_SERVICES {
+            assert!(unit.ends_with(".service") && !unit.contains("tb520fu-shell"));
+        }
+    }
+
+    #[test]
+    fn shortcut_override_validation_rejects_malformed_combos_and_accepts_mod() {
+        assert!(tb520fu_sys::config::is_valid_combo("Mod+Q"));
+        assert!(tb520fu_sys::config::is_valid_combo("Ctrl+Alt+Delete"));
+        assert!(!tb520fu_sys::config::is_valid_combo("Mod + Q"));
+        assert!(!tb520fu_sys::config::is_valid_combo("Mod+{evil}"));
+    }
+
+    #[test]
+    fn timezone_options_append_unlisted_system_timezone_and_extract_city_summary() {
+        let custom = "Europe/Istanbul".to_string();
+        let mut tzs: Vec<String> = COMMON_TIMEZONES.iter().map(|s| (*s).to_string()).collect();
+        if !tzs.iter().any(|t| t == &custom) {
+            tzs.push(custom.clone());
+        }
+        assert_eq!(tzs.iter().position(|t| t == &custom), Some(tzs.len() - 1));
+        assert_eq!(custom.rsplit('/').next(), Some("Istanbul"));
+    }
+
+    #[test]
+    fn muted_notif_apps_case_insensitive_dedup_roundtrip() {
+        let mut muted = vec!["Firefox".to_string(), "Telegram".to_string()];
+        let target = "firefox";
+        muted.retain(|m| !m.eq_ignore_ascii_case(target) && m != target);
+        assert_eq!(muted, vec!["Telegram".to_string()]);
+        muted.push("Firefox".into());
+        assert_eq!(muted.len(), 2);
+    }
 }

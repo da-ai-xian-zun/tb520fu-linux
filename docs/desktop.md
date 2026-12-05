@@ -1,3 +1,5 @@
+[English](desktop.en.md)
+
 # 桌面
 
 桌面由 Niri 合成器和 [`desktop-rust/`](../desktop-rust/) 中的一组 Rust 程序组成，界面按平板触控设计，用 Vulkan 渲染。
@@ -10,8 +12,12 @@
 | `tb520fu-lock` | 独立锁屏与 `greetd` 登录界面（全输出 `ext-session-lock-v1`，与外壳进程隔离，同步 `logind` `LockedHint`） |
 | `tb520fu-settings` | 12 页系统设置：网络与飞行模式、蓝牙、显示（含 HDR）、声音、外观与 Niri 窗口定制、控制中心磁贴编排、快捷键与底角手势、通知与专注、电池与电源（含旁路停充阈值）、手写笔和键盘、互联与容器、开机自启与系统管理 |
 | `tb520fu-safetyd` | 硬件安全守护进程（root，带 systemd watchdog 与 `SO_PEERCRED` 鉴权）：电源键、键盘保护套翻盖 S3、手写笔吸附无线充、HBM 温控/占空比与 HDR 背光、旁路供电、静音指示灯、手电筒、重启进 Android |
-| `tb520fu-tuned` | 性能与显示调优守护进程（与安全守护故障隔离）：EAS / RT `uclamp` 调度、大小核岛隔离、30/60/120Hz 刷率策略、自动亮度与 PPD 联动、休眠耗电记录 |
-| `tb520fu-clipd` | 并肩互联跨设备图文/文件剪贴板与屏幕相对位置同步守护 |
+| `tb520fu-tuned` | 性能与显示调优守护进程（与安全守护故障隔离）：EAS / RT `uclamp` 调度、大小核岛隔离、30/60/120Hz 刷率策略、自动亮度与 PPD 联动、低开销 JSONL 调度/功耗遥测（可用 [`tools/telemetry-report.py`](../tools/telemetry-report.py) 离线汇总） |
+| `tb520fu-clipd` | 并肩互联跨设备图文/惰性文件剪贴板与屏幕相对位置同步守护（v2 双向 HMAC-SHA256 挑战应答鉴权，支持 `--accept-v1` 滚动升级） |
+| `tb520fu-asr` | 按需启动的本地 `sherpa-onnx` 流式语音识别服务（PipeWire 采集 + `$XDG_RUNTIME_DIR/tb520fu-asr.sock`，供软键盘语音键与外壳实时字幕条调用） |
+| `tb520fu-mcp` | 本地 stdio MCP 服务：默认只读暴露 8 项零 fork 系统与桌面观测工具，显式加 `--allow-write` 时额外开放 5 项低风险可逆控制（音量、亮度、护眼、专注模式、Niri 动作） |
+| `tb520fu-kdeconnect` | 纯 Rust 轻量 KDE Connect 局域网协议原型（支持 UDP 发现、v7/v8 角色反转 TLS、ECDSA P-256 证书指纹钉扎与配对/剪贴板/通知/文件收发） |
+| `tb520fu-assistant` | 语音与圈屏多模态助手编排器：把本机语音识别、截图和 MCP 工具串成一次对话，云端模型可插拔（OpenAI 兼容接口或 Gemini），密钥从 `0600` 文件读取、拒绝命令行传参 |
 | `fcitx5-addon/` | fcitx5 插件，提供输入法候选词联动 |
 
 控制中心里有 Wi‑Fi 和蓝牙的快速连接、音量和亮度调节、常用开关，以及“重启 / 进安卓 / 关机”按钮。
@@ -28,7 +34,7 @@ Niri 配置在 [`desktop-rust/niri/`](../desktop-rust/niri/)，登录界面的�
 
 ## 安装
 
-1. 编译桌面组件（见 [从源码构建](building.md#桌面)），把 `tb520fu-safetyd`、`tb520fu-tuned`、`tb520fu-shell`、`tb520fu-lock`、`tb520fu-settings`、`tb520fu-clipd` 放到 `desktop-rust/dist/aarch64/`。
+1. 编译桌面组件（见 [从源码构建](building.md#桌面)）。安装脚本会从 `desktop-rust/dist/aarch64/` 取 7 个必需程序：`tb520fu-safetyd`、`tb520fu-tuned`、`tb520fu-daemon`、`tb520fu-osk`、`tb520fu-shell`、`tb520fu-lock`、`tb520fu-settings`，缺一个就会停下。`tb520fu-asr`、`tb520fu-clipd`、`tb520fu-mcp`、`tb520fu-kdeconnect`、`tb520fu-assistant` 是可选程序，放了才装。
 2. 在平板上运行：
 
    ```bash
@@ -51,6 +57,8 @@ sudo ./desktop-rust/install-on-tablet.sh --rollback
 | 服务 | 类型 |
 |---|---|
 | `tb520fu-safetyd.service`、`tb520fu-tuned.service` | 系统服务（故障隔离双守护） |
-| `tb520fu-shell.service`、`tb520fu-idle.service` | 用户服务，随 Niri 会话启动（屏幕键盘已三合一内置于 `tb520fu-shell`） |
+| `tb520fu-ufs-watch.service` | 系统服务：被动跟踪休眠唤醒后的 UFS 链路与内核日志（仅写 `/dev/shm` tmpfs） |
+| `tb520fu-shell.service`、`tb520fu-idle.service`、`tb520fu-clipd.service` | 用户服务，随图形会话启动（屏幕键盘已三合一内置于 `tb520fu-shell`） |
+| `tb520fu-asr.socket`、`tb520fu-asr.service` | 用户按需 Socket 激活服务（首次按下语音键时拉起，空闲自动释放） |
 
 `tb520fu-idle` 负责空闲锁屏，设置保存在 `~/.config/tb520fu/idle.conf`。

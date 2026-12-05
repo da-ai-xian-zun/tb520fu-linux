@@ -1,3 +1,5 @@
+[English](README.en.md)
+
 # 视频硬件解码（VA-API）
 
 让浏览器、mpv、GStreamer 通过标准的 VA-API 使用 `qcom-iris` 硬件解码器，支持 H.264、HEVC（含 10 位）、VP9、AV1（含 10 位）。

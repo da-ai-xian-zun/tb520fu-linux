@@ -196,6 +196,22 @@ enum CcHit {
     DismissNotif(u32),
 }
 
+impl ActiveGesture {
+    #[inline]
+    fn slot(&self) -> Option<i32> {
+        match *self {
+            Self::None => None,
+            Self::VolSlider { slot, .. }
+            | Self::BriSlider { slot, .. }
+            | Self::AppMenu { slot }
+            | Self::DrawerScroll { slot, .. }
+            | Self::CcTapOrScroll { slot, .. }
+            | Self::NotifScroll { slot, .. }
+            | Self::ScrimOrSwipeUp { slot, .. } => Some(slot),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ActiveGesture {
     None,
@@ -390,12 +406,8 @@ impl Curtain {
         self.progress.set_target(1.0);
     }
 
-    pub fn close(&mut self) {
-        crate::sys_state::request_gpu_boost(650);
-        self.scroll_pull_active = false;
-        self.touchpad_edge_pull_active = false;
-        self.swipe_3f_active = false;
-        self.open = false;
+    fn reset_transient_overlays(&mut self) {
+        self.gesture = ActiveGesture::None;
         self.power_open = false;
         self.power_spring.set_target(0.0);
         self.android_confirm_until = None;
@@ -403,12 +415,38 @@ impl Curtain {
         self.edit_selected_idx = None;
         self.wifi_pw_ssid = None;
         self.wifi_pw_buf.clear();
+        if self.wifi_open {
+            self.wifi_open = false;
+            self.wifi_spring.set_target(0.0);
+        }
         if self.bt_open {
             self.bt_open = false;
             self.bt_spring.set_target(0.0);
         }
         set_bt_discovery(false);
         self.app_menu.search_focused = false;
+    }
+
+    #[inline]
+    fn sanitize_screen_h(&mut self, screen_h: f32) -> f32 {
+        let sh = if screen_h.is_finite() {
+            screen_h.max(400.0)
+        } else if self.last_screen_h.is_finite() {
+            self.last_screen_h.max(400.0)
+        } else {
+            920.0
+        };
+        self.last_screen_h = sh;
+        sh
+    }
+
+    pub fn close(&mut self) {
+        crate::sys_state::request_gpu_boost(650);
+        self.scroll_pull_active = false;
+        self.touchpad_edge_pull_active = false;
+        self.swipe_3f_active = false;
+        self.open = false;
+        self.reset_transient_overlays();
         self.progress.set_target(0.0);
     }
 
@@ -434,9 +472,11 @@ impl Curtain {
         finished: bool,
         screen_h: f32,
     ) {
+        let sh = self.sanitize_screen_h(screen_h);
+        if !finished && !frac.is_finite() {
+            return;
+        }
         crate::sys_state::request_gpu_boost(650);
-        let sh = screen_h.max(400.0);
-        self.last_screen_h = sh;
         self.scroll_pull_active = false;
         if !finished {
             self.touchpad_edge_pull_active = true;
@@ -445,7 +485,8 @@ impl Curtain {
             self.progress.snap(frac.clamp(0.015, 1.0));
         } else {
             self.touchpad_edge_pull_active = false;
-            self.finish_pull(wing, velocity, sh);
+            let vel = if velocity.is_finite() { velocity } else { 0.0 };
+            self.finish_pull(wing, vel, sh);
         }
     }
 
@@ -460,20 +501,19 @@ impl Curtain {
     }
 
     pub fn on_3f_swipe_update(&mut self, uninverted_dy: f32, screen_h: f32) -> bool {
-        if !self.swipe_3f_active && !self.is_mapped() {
+        if !uninverted_dy.is_finite() || (!self.swipe_3f_active && !self.is_mapped()) {
             return false;
         }
         crate::sys_state::request_gpu_boost(650);
         self.swipe_3f_active = true;
-        let sh = screen_h.max(400.0);
-        self.last_screen_h = sh;
+        let sh = self.sanitize_screen_h(screen_h);
         let now = Instant::now();
         let dt = self
             .swipe_3f_last_at
-            .map(|t| now.duration_since(t).as_secs_f32().clamp(0.001, 0.08))
+            .map(|t| now.saturating_duration_since(t).as_secs_f32().clamp(0.001, 0.08))
             .unwrap_or(0.008);
         self.swipe_3f_last_at = Some(now);
-        let step_px = uninverted_dy * 1.75;
+        let step_px = (uninverted_dy * 1.75).clamp(-sh * 2.0, sh * 2.0);
         self.swipe_3f_vy = self.swipe_3f_vy * 0.45 + (step_px / dt) * 0.55;
         let next_p = (self.progress.pos + step_px / sh).clamp(0.015, 1.0);
         self.open = true;
@@ -487,23 +527,24 @@ impl Curtain {
         }
         self.swipe_3f_active = false;
         self.swipe_3f_last_at = None;
-        self.finish_pull(self.wing, self.swipe_3f_vy, screen_h);
+        let sh = self.sanitize_screen_h(screen_h);
+        self.finish_pull(self.wing, self.swipe_3f_vy, sh);
         true
     }
 
     /// Touchpad 2-finger downward scroll starting on `tb520fu-bar` (`dy < 0` with `natural-scroll`).
     pub fn on_topbar_scroll(&mut self, x: f32, dy: f32, screen_w: f32, screen_h: f32) -> bool {
-        if self.touchpad_edge_pull_active || self.swipe_3f_active {
+        if !x.is_finite() || !dy.is_finite() || self.touchpad_edge_pull_active || self.swipe_3f_active {
             return false;
         }
         if !self.scroll_pull_active && dy >= -0.4 {
             return false;
         }
         crate::sys_state::request_gpu_boost(650);
-        let sh = screen_h.max(400.0);
-        self.last_screen_h = sh;
+        let sh = self.sanitize_screen_h(screen_h);
+        let sw = if screen_w.is_finite() && screen_w > 0.0 { screen_w } else { self.last_screen_w };
         if !self.scroll_pull_active {
-            self.wing = if x < screen_w * 0.5 {
+            self.wing = if x < sw * 0.5 {
                 PullWing::Left
             } else {
                 PullWing::Right
@@ -518,10 +559,10 @@ impl Curtain {
         let now = Instant::now();
         let dt = self
             .scroll_pull_last_at
-            .map(|t| now.duration_since(t).as_secs_f32().clamp(0.001, 0.08))
+            .map(|t| now.saturating_duration_since(t).as_secs_f32().clamp(0.001, 0.08))
             .unwrap_or(0.008);
         self.scroll_pull_last_at = Some(now);
-        let step_px = -dy * 1.65;
+        let step_px = (-dy * 1.65).clamp(-sh * 2.0, sh * 2.0);
         self.scroll_pull_vy = self.scroll_pull_vy * 0.45 + (step_px / dt) * 0.55;
         let next_p = (self.progress.pos + step_px / sh).clamp(0.015, 1.0);
         self.progress.snap(next_p);
@@ -534,17 +575,20 @@ impl Curtain {
         }
         self.scroll_pull_active = false;
         self.scroll_pull_last_at = None;
-        self.finish_pull(self.wing, self.scroll_pull_vy, screen_h);
+        let sh = self.sanitize_screen_h(screen_h);
+        self.finish_pull(self.wing, self.scroll_pull_vy, sh);
         true
     }
 
     /// Exact 1:1 fingertip pixel-locked pull-down tracking (`vis_h == finger_y`).
     pub fn drag_open(&mut self, wing: PullWing, finger_y: f32, screen_h: f32) {
+        if !finger_y.is_finite() {
+            return;
+        }
         crate::sys_state::request_gpu_boost(650);
         self.wing = wing;
         self.open = true;
-        let sh = screen_h.max(400.0);
-        self.last_screen_h = sh;
+        let sh = self.sanitize_screen_h(screen_h);
         let p = (finger_y / sh).clamp(0.015, 1.0);
         self.progress.snap(p);
     }
@@ -552,20 +596,14 @@ impl Curtain {
     pub fn finish_pull(&mut self, wing: PullWing, vy: f32, screen_h: f32) {
         crate::sys_state::request_gpu_boost(650);
         self.wing = wing;
-        let sh = screen_h.max(400.0);
-        self.last_screen_h = sh;
+        let sh = self.sanitize_screen_h(screen_h);
+        let vy = if vy.is_finite() { vy } else { 0.0 };
         if vy > 320.0 || (self.progress.pos > 0.32 && vy > -240.0) {
             self.open = true;
             self.progress.fling(1.0, (vy / sh).clamp(-2.5, 4.5));
         } else {
             self.open = false;
-            self.power_open = false;
-            self.power_spring.set_target(0.0);
-            self.android_confirm_until = None;
-            self.wifi_pw_ssid = None;
-            self.wifi_pw_buf.clear();
-            set_bt_discovery(false);
-            self.app_menu.search_focused = false;
+            self.reset_transient_overlays();
             self.progress.fling(0.0, (vy / sh).clamp(-4.5, 1.5));
         }
     }
@@ -584,6 +622,7 @@ impl Curtain {
 
     /// Returns `(needs_redraw, should_unmap, long_press_launched)`.
     pub fn tick(&mut self, dt: f32, niri: &NiriSnapshot) -> (bool, bool, bool) {
+        let dt = if dt.is_finite() && dt > 0.0 { dt.min(0.1) } else { 0.0 };
         let mut rd = false;
         if self.scroll_pull_active
             && self
@@ -2457,6 +2496,14 @@ impl Curtain {
         y: f32,
         sys: &mut SysSnapshot,
     ) -> CurtainEffect {
+        if !x.is_finite() || !y.is_finite() {
+            return CurtainEffect::None;
+        }
+        if let Some(active_slot) = self.gesture.slot() {
+            if active_slot != slot {
+                return CurtainEffect::None;
+            }
+        }
         // 0. Bottom grab-handle zone (`sh - 42..sh`): always route to 1:1 swipe-up dismiss
         if self.last_screen_h > 200.0
             && !self.app_menu.search_focused
@@ -2566,6 +2613,9 @@ impl Curtain {
         y: f32,
         sys: &mut SysSnapshot,
     ) -> CurtainEffect {
+        if !x.is_finite() || !y.is_finite() {
+            return CurtainEffect::None;
+        }
         let mut promote_swipe_up: Option<f32> = None;
         match &mut self.gesture {
             ActiveGesture::VolSlider { slot: s, rect } if *s == slot => {
@@ -2710,7 +2760,13 @@ impl Curtain {
     }
 
     pub fn on_scroll(&mut self, x: f32, y: f32, dy: f32) -> bool {
-        if self.touchpad_edge_pull_active || self.swipe_3f_active || dy.abs() < 0.01 {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !dy.is_finite()
+            || self.touchpad_edge_pull_active
+            || self.swipe_3f_active
+            || dy.abs() < 0.01
+        {
             return false;
         }
 
@@ -2799,7 +2855,16 @@ impl Curtain {
         auto_rotate_flag: &AtomicBool,
         notifs: &mut Vec<NotifItem>,
     ) -> CurtainEffect {
+        if self.gesture.slot() != Some(slot) {
+            return CurtainEffect::None;
+        }
         let g = std::mem::replace(&mut self.gesture, ActiveGesture::None);
+        if !x.is_finite() || !y.is_finite() {
+            if matches!(g, ActiveGesture::ScrimOrSwipeUp { .. }) {
+                self.close();
+            }
+            return CurtainEffect::None;
+        }
         match g {
             ActiveGesture::VolSlider { slot: s, .. } | ActiveGesture::BriSlider { slot: s, .. }
                 if s == slot =>
@@ -2940,12 +3005,7 @@ impl Curtain {
                     let sh = self.last_screen_h.max(400.0);
                     if vy < -260.0 || (self.progress.pos < 0.72 && vy < 200.0) {
                         self.open = false;
-                        self.power_open = false;
-                        self.power_spring.set_target(0.0);
-                        self.wifi_pw_ssid = None;
-                        self.wifi_pw_buf.clear();
-                        set_bt_discovery(false);
-                        self.app_menu.search_focused = false;
+                        self.reset_transient_overlays();
                         self.progress.fling(0.0, (vy / sh).clamp(-4.5, 1.5));
                     } else {
                         self.open = true;
@@ -3619,6 +3679,9 @@ fn draw_expandable_hero_card(
 }
 
 fn apply_vol_drag(x: f32, rect: RectF, sys: &mut SysSnapshot) -> CurtainEffect {
+    if !x.is_finite() || !rect.x.is_finite() || !rect.w.is_finite() {
+        return CurtainEffect::None;
+    }
     crate::sys_state::request_gpu_boost(450);
     let frac = ((x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
     let pct = (frac * 100.0).round() as u8;
@@ -3634,6 +3697,9 @@ fn apply_vol_drag(x: f32, rect: RectF, sys: &mut SysSnapshot) -> CurtainEffect {
 }
 
 fn apply_bri_drag(x: f32, rect: RectF, sys: &mut SysSnapshot) -> CurtainEffect {
+    if !x.is_finite() || !rect.x.is_finite() || !rect.w.is_finite() {
+        return CurtainEffect::None;
+    }
     crate::sys_state::request_gpu_boost(450);
     let frac = ((x - rect.x) / rect.w.max(1.0)).clamp(0.02, 1.0);
     let pct = (frac * 100.0).round() as u8;
@@ -3645,6 +3711,61 @@ fn apply_bri_drag(x: f32, rect: RectF, sys: &mut SysSnapshot) -> CurtainEffect {
         set_brightness_pct(pct);
     }
     CurtainEffect::None
+}
+
+#[cfg(test)]
+mod g30_fix_03_curtain_tests {
+    use super::*;
+
+    #[test]
+    fn nan_and_infinity_inputs_never_poison_curtain_springs_or_sliders() {
+        let mut curtain = Curtain::new(Vec::new());
+        let niri = NiriSnapshot::default();
+        curtain.drag_open(PullWing::Right, f32::NAN, f32::NAN);
+        assert!(curtain.progress.pos.is_finite());
+        curtain.on_touchpad_edge_pull(PullWing::Left, f32::NAN, f32::INFINITY, false, 920.0);
+        assert!(curtain.progress.pos.is_finite());
+        curtain.open_with_wing(PullWing::Right);
+        assert!(!curtain.on_3f_swipe_update(f32::NAN, 920.0));
+        assert!(!curtain.on_topbar_scroll(100.0, f32::NEG_INFINITY, 1472.0, 920.0));
+        let _ = curtain.tick(f32::NAN, &niri);
+        assert!(curtain.progress.pos.is_finite());
+
+        let mut sys = SysSnapshot { brightness_pct: 55, ..SysSnapshot::default() };
+        apply_bri_drag(f32::NAN, RectF::new(0.0, 0.0, 200.0, 40.0), &mut sys);
+        assert_eq!(sys.brightness_pct, 55);
+    }
+
+    #[test]
+    fn secondary_touch_slot_lift_does_not_clobber_active_swipe_and_close_resets_wifi() {
+        let mut curtain = Curtain::new(Vec::new());
+        let mut sys = SysSnapshot::default();
+        let mut niri = NiriSnapshot::default();
+        let mut prefs = ShellPrefs::default();
+        let auto_rot = AtomicBool::new(false);
+        let mut notifs = Vec::new();
+
+        curtain.open_with_wing(PullWing::Right);
+        curtain.progress.snap(1.0);
+        curtain.wifi_open = true;
+        curtain.wifi_spring.snap(1.0);
+        curtain.last_screen_h = 920.0;
+
+        // Primary finger (slot 0) begins bottom-handle swipe-up
+        curtain.on_touch_down(0, 500.0, 900.0, &mut sys);
+        curtain.on_touch_motion(0, 500.0, 450.0, &mut sys);
+        assert!(curtain.progress.pos < 0.65);
+
+        // Secondary finger (slot 1) taps and lifts -> must NOT wipe slot 0's active gesture!
+        curtain.on_touch_down(1, 200.0, 200.0, &mut sys);
+        curtain.on_touch_up(1, 200.0, 200.0, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert!(curtain.open, "slot 0 is still held");
+
+        // Now primary finger (slot 0) lifts -> completes swipe-up retract and closes wifi_open!
+        curtain.on_touch_up(0, 500.0, 400.0, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert!(!curtain.open);
+        assert!(!curtain.wifi_open);
+    }
 }
 
 #[cfg(test)]
@@ -4060,5 +4181,289 @@ mod tests {
         curtain.on_touch_down(0, cx, cy, &mut sys);
         curtain.on_touch_up(0, cx, cy, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
         assert!(curtain.open, "tapping blank area during tile edit mode must not dismiss curtain");
+    }
+
+    #[test]
+    fn g30_quick_toggle_id_roundtrip_and_meta_reflection() {
+        for q in QuickToggleId::ALL {
+            assert_eq!(QuickToggleId::from_id(q.as_id()), Some(q));
+        }
+        assert_eq!(QuickToggleId::from_id("  high_refresh "), Some(QuickToggleId::HighRefresh));
+        assert_eq!(QuickToggleId::from_id("nonexistent_tile"), None);
+
+        let sys = SysSnapshot { charge_limit: 90, screen_recording: true, ..SysSnapshot::default() };
+        let prefs = ShellPrefs { skin: Skin::GlassLight, ..ShellPrefs::default() };
+        assert!(QuickToggleId::BypassPower.meta(&sys, &prefs).2);
+        assert!(QuickToggleId::ScreenRecord.meta(&sys, &prefs).2);
+        assert!(!QuickToggleId::DarkMode.meta(&sys, &prefs).2);
+    }
+
+    #[test]
+    fn g30_tile_edit_select_swap_add_remove_and_floor_guard() {
+        let mut curtain = Curtain::new(Vec::new());
+        let mut sys = SysSnapshot::default();
+        let mut niri = NiriSnapshot::default();
+        let mut prefs = ShellPrefs::default();
+        let auto_rot = AtomicBool::new(false);
+        let mut notifs = Vec::new();
+
+        prefs.cc_tiles = vec!["wifi".into()];
+        // normalize_cc_tiles yields valid QuickToggleIds; set explicit two-tile list
+        prefs.cc_tiles = vec!["auto_rotate".into(), "dnd".into()];
+        curtain.hits = vec![
+            (RectF::new(0.0, 0.0, 40.0, 40.0), CcHit::TileEditSelectOrSwap(0)),
+            (RectF::new(50.0, 0.0, 40.0, 40.0), CcHit::TileEditSelectOrSwap(1)),
+            (RectF::new(100.0, 0.0, 40.0, 40.0), CcHit::TileEditAdd(QuickToggleId::Torch)),
+            (RectF::new(150.0, 0.0, 40.0, 40.0), CcHit::TileEditRemove(QuickToggleId::AutoRotate)),
+        ];
+        curtain.dispatch_hit(10.0, 10.0, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert_eq!(curtain.edit_selected_idx, Some(0));
+        curtain.dispatch_hit(60.0, 10.0, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert_eq!(curtain.edit_selected_idx, None);
+        assert_eq!(prefs.cc_tiles, vec!["dnd".to_string(), "auto_rotate".to_string()]);
+
+        curtain.dispatch_hit(110.0, 10.0, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert!(prefs.cc_tiles.contains(&"torch".to_string()));
+
+        // Removing down to 1 tile is allowed, but removing the last remaining tile is blocked
+        prefs.cc_tiles = vec!["auto_rotate".into()];
+        curtain.dispatch_hit(160.0, 10.0, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert_eq!(prefs.cc_tiles.len(), 1);
+    }
+
+    #[test]
+    fn g30_wifi_and_bt_drawers_mutually_close_each_other() {
+        let mut curtain = Curtain::new(Vec::new());
+        let mut sys = SysSnapshot { wifi_on: false, bt_on: false, ..SysSnapshot::default() };
+        let mut niri = NiriSnapshot::default();
+        let mut prefs = ShellPrefs::default();
+        let auto_rot = AtomicBool::new(false);
+        let mut notifs = Vec::new();
+
+        curtain.hits = vec![
+            (RectF::new(0.0, 0.0, 40.0, 40.0), CcHit::WifiExpand),
+            (RectF::new(50.0, 0.0, 40.0, 40.0), CcHit::BtExpand),
+        ];
+        curtain.dispatch_hit(10.0, 10.0, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert!(curtain.wifi_open && !curtain.bt_open);
+        curtain.wifi_pw_ssid = Some("CorpNet".into());
+        curtain.wifi_pw_buf = "secret".into();
+
+        let eff = curtain.dispatch_hit(60.0, 10.0, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert_eq!(eff, CurtainEffect::HideInlineOsk);
+        assert!(curtain.bt_open && !curtain.wifi_open);
+        assert!(curtain.wifi_pw_ssid.is_none() && curtain.wifi_pw_buf.is_empty());
+    }
+
+    #[test]
+    fn g30_submit_wifi_password_rejects_missing_ssid_or_blank_secret() {
+        let mut curtain = Curtain::new(Vec::new());
+        assert!(!curtain.submit_wifi_password());
+
+        curtain.wifi_pw_ssid = Some("HomeWiFi".into());
+        curtain.wifi_pw_buf = "   ".into();
+        assert!(!curtain.submit_wifi_password());
+        assert!(curtain.wifi_pw_ssid.is_none());
+        assert!(curtain.wifi_pw_buf.is_empty());
+    }
+
+    #[test]
+    fn g30_power_reboot_android_arms_confirmation_on_first_tap() {
+        let mut curtain = Curtain::new(Vec::new());
+        curtain.open_with_wing(PullWing::Right);
+        let mut sys = SysSnapshot::default();
+        let mut niri = NiriSnapshot::default();
+        let mut prefs = ShellPrefs::default();
+        let auto_rot = AtomicBool::new(false);
+        let mut notifs = Vec::new();
+
+        curtain.hits = vec![(RectF::new(0.0, 0.0, 50.0, 50.0), CcHit::PowerRebootAndroid)];
+        curtain.dispatch_hit(10.0, 10.0, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert!(curtain.open);
+        assert!(curtain.android_confirm_until.is_some());
+    }
+
+    #[test]
+    fn g30_touchpad_edge_pull_and_3f_swipe_state_transitions() {
+        let mut curtain = Curtain::new(Vec::new());
+        curtain.on_touchpad_edge_pull(PullWing::Left, 0.45, 100.0, false, 920.0);
+        assert!(curtain.open && curtain.touchpad_edge_pull_active);
+        assert_eq!(curtain.wing, PullWing::Left);
+        assert!((curtain.progress.pos - 0.45).abs() < 1e-4);
+
+        curtain.on_touchpad_edge_pull(PullWing::Left, 0.45, 500.0, true, 920.0);
+        assert!(!curtain.touchpad_edge_pull_active && curtain.open);
+
+        curtain.progress.snap(1.0);
+        curtain.on_3f_swipe_begin();
+        assert!(curtain.swipe_3f_active);
+        assert!(curtain.on_3f_swipe_update(-350.0, 920.0));
+        assert!(curtain.progress.pos < 0.5);
+        assert!(curtain.on_3f_swipe_end(920.0));
+        assert!(!curtain.swipe_3f_active);
+    }
+
+    #[test]
+    fn g30_topbar_scroll_pull_selects_wing_and_stops_cleanly() {
+        let mut curtain = Curtain::new(Vec::new());
+        // Upward or tiny scroll while closed is ignored
+        assert!(!curtain.on_topbar_scroll(200.0, 2.0, 1472.0, 920.0));
+        assert!(!curtain.on_scroll_stop(920.0));
+
+        // Downward scroll (`dy < -0.4`) on left half opens Left wing
+        assert!(curtain.on_topbar_scroll(300.0, -24.0, 1472.0, 920.0));
+        assert!(curtain.scroll_pull_active);
+        assert_eq!(curtain.wing, PullWing::Left);
+        assert!(curtain.on_scroll_stop(920.0));
+        assert!(!curtain.scroll_pull_active);
+    }
+
+    #[test]
+    fn g30_touch_cancel_settles_scrim_swipe_by_threshold() {
+        let mut curtain = Curtain::new(Vec::new());
+        let mut sys = SysSnapshot::default();
+        curtain.open_with_wing(PullWing::Right);
+        curtain.last_screen_h = 920.0;
+        curtain.progress.snap(0.40);
+        curtain.on_touch_down(0, 500.0, 900.0, &mut sys);
+        curtain.on_touch_cancel();
+        assert!(!curtain.open);
+
+        curtain.open_with_wing(PullWing::Right);
+        curtain.progress.snap(0.80);
+        curtain.on_touch_down(0, 500.0, 900.0, &mut sys);
+        curtain.on_touch_cancel();
+        assert!(curtain.open);
+        assert!((curtain.progress.target - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn g30_slider_helpers_clamp_extremes_and_keep_min_brightness() {
+        // Ensure async bus channel is populated so slider updates stay purely in-memory
+        let _ = crate::sys_state::send_async_bus_cmd(crate::sys_state::AsyncBusCmd::FlushSliders);
+        let rect = RectF::new(100.0, 200.0, 200.0, 44.0);
+        let mut sys = SysSnapshot::default();
+
+        // Brightness slider never drops below 2%
+        apply_bri_drag(0.0, rect, &mut sys);
+        assert_eq!(sys.brightness_pct, 2);
+        apply_bri_drag(500.0, rect, &mut sys);
+        assert_eq!(sys.brightness_pct, 100);
+
+        // Volume slider mutes at 0% and unmutes above 0%
+        apply_vol_drag(50.0, rect, &mut sys);
+        assert_eq!(sys.volume_pct, 0);
+        assert!(sys.muted);
+        apply_vol_drag(200.0, rect, &mut sys);
+        assert_eq!(sys.volume_pct, 50);
+        assert!(!sys.muted);
+    }
+
+    #[test]
+    fn g30_notif_horizontal_swipe_dismisses_single_item_and_clear_all_drains() {
+        let mut curtain = Curtain::new(Vec::new());
+        curtain.open_with_wing(PullWing::Left);
+        curtain.notif_panel_rect = RectF::new(20.0, 60.0, 400.0, 700.0);
+        curtain.hits = vec![
+            (RectF::new(30.0, 120.0, 380.0, 80.0), CcHit::DismissNotif(101)),
+            (RectF::new(320.0, 70.0, 80.0, 32.0), CcHit::ClearAllNotifs),
+        ];
+        let mut sys = SysSnapshot::default();
+        let mut niri = NiriSnapshot::default();
+        let mut prefs = ShellPrefs::default();
+        let auto_rot = AtomicBool::new(false);
+        let mut notifs = vec![
+            NotifItem {
+                id: 101,
+                app_name: "Mail".into(),
+                summary: "S1".into(),
+                body: "B1".into(),
+                time_hm: "10:00".into(),
+                created_at: Instant::now(),
+                has_default_action: false,
+            },
+            NotifItem {
+                id: 102,
+                app_name: "Chat".into(),
+                summary: "S2".into(),
+                body: "B2".into(),
+                time_hm: "10:01".into(),
+                created_at: Instant::now(),
+                has_default_action: false,
+            },
+        ];
+
+        // Horizontal swipe (>72px) over card 101 dismisses only 101
+        curtain.on_touch_down(0, 80.0, 150.0, &mut sys);
+        curtain.on_touch_up(0, 190.0, 155.0, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert_eq!(notifs.len(), 1);
+        assert_eq!(notifs[0].id, 102);
+
+        // Tap ClearAllNotifs empties remaining items
+        curtain.on_touch_down(0, 350.0, 85.0, &mut sys);
+        curtain.on_touch_up(0, 350.0, 85.0, &mut sys, &mut niri, &mut prefs, &auto_rot, &mut notifs);
+        assert!(notifs.is_empty());
+    }
+
+    #[test]
+    fn g30_notif_app_style_and_long_press_settings_pages() {
+        assert_eq!(notif_app_style("Telegram Desktop").2, "chat");
+        assert_eq!(notif_app_style("日程提醒").2, "cal");
+        assert_eq!(notif_app_style("Thunderbird Mail").2, "mail");
+        assert_eq!(notif_app_style("手写笔守护").2, "stylus");
+        assert_eq!(notif_app_style("BlueZ").2, "bluetooth");
+        assert_eq!(notif_app_style("OtherApp").2, "bell");
+
+        let mut curtain = Curtain::new(Vec::new());
+        curtain.hits = vec![
+            (RectF::new(0.0, 0.0, 30.0, 30.0), CcHit::WifiToggle),
+            (RectF::new(40.0, 0.0, 30.0, 30.0), CcHit::QuickToggle(QuickToggleId::NightLight)),
+            (RectF::new(80.0, 0.0, 30.0, 30.0), CcHit::QuickToggle(QuickToggleId::BypassPower)),
+            (RectF::new(120.0, 0.0, 30.0, 30.0), CcHit::QuickToggle(QuickToggleId::LockScreen)),
+        ];
+        assert_eq!(curtain.resolve_long_press_settings_page(10.0, 10.0), Some("wifi"));
+        assert_eq!(curtain.resolve_long_press_settings_page(50.0, 10.0), Some("display"));
+        assert_eq!(curtain.resolve_long_press_settings_page(90.0, 10.0), Some("power"));
+        assert_eq!(curtain.resolve_long_press_settings_page(130.0, 10.0), None);
+    }
+
+    #[test]
+    fn g30_bt_drawer_synthesizes_qi_pen_when_unpaired_and_sorts_connected() {
+        use crate::sys_state::{BtDevKind, BtPeripheral};
+        let sys = SysSnapshot {
+            bt_on: true,
+            pen_docked: true,
+            pen_charging: false,
+            pen_pct: 87,
+            bt_peripherals: vec![
+                BtPeripheral {
+                    name: "Paired Speaker".into(),
+                    mac: "11:22".into(),
+                    kind: BtDevKind::Audio,
+                    battery_pct: None,
+                    official_pen: false,
+                    paired: true,
+                    connected: false,
+                    charging: false,
+                },
+                BtPeripheral {
+                    name: "Active Mouse".into(),
+                    mac: "33:44".into(),
+                    kind: BtDevKind::Mouse,
+                    battery_pct: Some(50),
+                    official_pen: false,
+                    paired: true,
+                    connected: true,
+                    charging: false,
+                },
+            ],
+            ..SysSnapshot::default()
+        };
+        let items = build_bt_drawer_items(&sys);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].name, "Active Mouse");
+        assert_eq!(items[1].name, "Paired Speaker");
+        assert_eq!(items[2].mac, "QI:PEN");
+        assert_eq!(items[2].battery_pct, Some(87));
     }
 }

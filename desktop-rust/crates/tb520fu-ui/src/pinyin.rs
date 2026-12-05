@@ -333,4 +333,73 @@ mod tests {
         assert_eq!(pre, "ni'hao'shi'jie");
         assert_eq!(cands.first().map(|s| s.as_str()), Some("你好世界"));
     }
+
+    #[test]
+    fn empty_whitespace_punctuation_and_special_utf8_never_panic() {
+        for weird in ["", "   \t\r\n", "123456!@#$%^&*()", "😀🔥👨‍👩‍👧‍👦\u{FEFF}\u{200D}中\u{0301}"] {
+            let (pre, segs) = segment_pinyin(weird);
+            let (pre2, cands) = lookup_pinyin_candidates(weird);
+            assert_eq!(pre, pre2);
+            assert!(segs.is_empty() && cands.is_empty());
+            let (init, full) = pinyin_keys_for_text(weird);
+            assert!(init.is_ascii() && full.is_ascii());
+        }
+        assert!(matches_app_query("文件管理器", "nautilus", "   "));
+        assert!(!matches_app_query("文件管理器", "nautilus", "???"));
+    }
+
+    #[test]
+    fn full_pinyin_mixed_case_apostrophes_and_unknown_consonants() {
+        let (pre, segs) = segment_pinyin("Ni'Hao, Shi-Jie! 2026");
+        assert_eq!(pre, "ni'hao'shi'jie");
+        assert_eq!(segs, vec!["ni", "hao", "shi", "jie"]);
+
+        // Single consonant initial (`z`) and non-Mandarin vowel/consonant (`v`, `i`, `u`) must not panic
+        let (pz, cz) = lookup_pinyin_candidates("z");
+        assert_eq!(pz, "z");
+        assert!(!cz.is_empty());
+
+        let (pv, cv) = lookup_pinyin_candidates("vvv");
+        assert_eq!(pv, "v'v'v");
+        assert_eq!(cv, vec!["vvv"]);
+    }
+
+    #[test]
+    fn polyphonic_and_homophone_phrase_candidates_deduplicated() {
+        let (_, c_sj) = lookup_pinyin_candidates("shijian");
+        assert!(c_sj.contains(&"时间".to_string()) && c_sj.contains(&"事件".to_string()) && c_sj.contains(&"实践".to_string()));
+        let mut uniq = c_sj.clone();
+        uniq.dedup();
+        assert_eq!(c_sj.len(), uniq.len(), "candidates must not contain duplicates");
+
+        let (_, c_tm) = lookup_pinyin_candidates("tamen");
+        assert_eq!(&c_tm[..3], &["他们", "她们", "它们"]);
+
+        // Polyphonic characters (`行`, `重`, `长`, `乐`) map deterministically without panic
+        let (init, full) = pinyin_keys_for_text("银行重要音乐");
+        assert_eq!(init.len(), 6);
+        assert!(full.len() >= 12);
+    }
+
+    #[test]
+    fn initials_and_mixed_chinese_english_app_matching() {
+        let (init, full) = pinyin_keys_for_text("蓝牙 Bluetooth 5.4");
+        assert_eq!(init, "lybluetooth54");
+        assert_eq!(full, "lanyabluetooth54");
+        assert!(matches_app_query("蓝牙 Bluetooth 5.4", "blueman", "lyblue"));
+        assert!(matches_app_query("蓝牙 Bluetooth 5.4", "blueman", "LANYA"));
+        assert!(matches_app_query("蓝牙 Bluetooth 5.4", "org.tb520fu.Blueman", "tb520fu"));
+        assert!(!matches_app_query("蓝牙 Bluetooth 5.4", "blueman", "wifi"));
+    }
+
+    #[test]
+    fn very_long_input_segmentation_and_lookup_bounded() {
+        let long_py = "nihaoshijie".repeat(200); // 2,200 chars
+        let (pre, segs) = segment_pinyin(&long_py);
+        assert_eq!(segs.len(), 800);
+        assert!(pre.starts_with("ni'hao'shi'jie'"));
+        let (_, cands) = lookup_pinyin_candidates(&long_py);
+        assert!(!cands.is_empty());
+        assert_eq!(cands[0].chars().count(), 800);
+    }
 }

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.16)
 project(fcitx5-tb520fu-osk VERSION 0.1 LANGUAGES CXX)
 

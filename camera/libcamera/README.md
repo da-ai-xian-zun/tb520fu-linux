@@ -1,3 +1,5 @@
+[English](README.en.md)
+
 # 相机：libcamera 补丁
 
 基于上游 libcamera `08c7982`（0.8.0），只编译 `simple` 管线和软件 ISP。

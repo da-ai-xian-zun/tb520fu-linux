@@ -75,6 +75,19 @@ impl Spring1D {
     /// Returns `true` whenever `pos` moved (including the final settle frame onto `target`), and
     /// `false` once completely at rest on `target`.
     pub fn step(&mut self, dt: f32) -> bool {
+        if !dt.is_finite() {
+            return false;
+        }
+        if !self.pos.is_finite() || !self.vel.is_finite() {
+            if self.target.is_finite() {
+                self.pos = self.target;
+            } else {
+                self.pos = 0.0;
+                self.target = 0.0;
+            }
+            self.vel = 0.0;
+            return true;
+        }
         if !self.is_animating() {
             let changed = (self.pos - self.target).abs() > 1e-6 || self.vel.abs() > 1e-6;
             self.pos = self.target;
@@ -151,5 +164,52 @@ mod tests {
         }
         assert!(steps_90 >= 4, "90% -> 100% should glide smoothly over multiple frames");
         assert_eq!(final_pos, 1.0);
+    }
+
+    #[test]
+    fn spring_extreme_dt_zero_negative_huge_and_nan_stability() {
+        let mut s = Spring1D::with_params(0.0, 55.0, 0.75);
+        s.set_target(250.0);
+        // dt <= 0.0 and huge dt = 10.0 must stay finite and bounded via sub-stepping
+        assert!(s.step(0.0));
+        assert!(s.pos.is_finite() && s.pos > 0.0);
+        assert!(s.step(-5.0));
+        assert!(s.pos.is_finite());
+        for _ in 0..20 {
+            let _ = s.step(10.0);
+            assert!(s.pos.is_finite() && s.vel.is_finite() && s.pos.abs() < 1000.0);
+        }
+        assert_eq!(s.pos, 250.0);
+
+        // Non-finite dt must be ignored without poisoning state or snapping to target.
+        let mut s_nan = Spring1D::new(0.0);
+        s_nan.set_target(100.0);
+        assert!(!s_nan.step(f32::NAN));
+        assert!(s_nan.pos.is_finite() && s_nan.vel.is_finite());
+        assert_eq!(s_nan.pos, 0.0);
+    }
+
+    #[test]
+    fn spring_fling_midflight_reversal_and_snap_invariants() {
+        let mut s = Spring1D::new(10.0);
+        s.fling(300.0, 1800.0);
+        assert!(s.is_animating());
+        for _ in 0..5 {
+            assert!(s.step(1.0 / 120.0));
+        }
+        // Reverse target mid-flight while velocity is positive -> converges cleanly to -120.0
+        s.set_target(-120.0);
+        let mut ticks = 0;
+        while s.step(1.0 / 120.0) {
+            ticks += 1;
+            assert!(ticks < 240);
+        }
+        assert_eq!(s.pos, -120.0);
+
+        s.fling(500.0, -900.0);
+        s.snap(42.0);
+        assert_eq!((s.pos, s.target, s.vel), (42.0, 42.0, 0.0));
+        assert!(!s.is_animating());
+        assert!(!s.step(1.0 / 120.0));
     }
 }

@@ -412,7 +412,7 @@ impl StatusBar {
         out_bgra: &mut [u8],
     ) {
         out_bgra.fill(0);
-        if phys_w == 0 || phys_h == 0 || scale <= 0.0 || slot.alpha <= 0.005 {
+        if phys_w == 0 || phys_h == 0 || !scale.is_finite() || scale <= 0.0 || !slot.alpha.is_finite() || slot.alpha <= 0.005 || !slot.sub_x.is_finite() || !slot.base_y.is_finite() {
             return;
         }
         let inv_scale = 1.0 / scale;
@@ -1434,7 +1434,7 @@ impl StatusBar {
 }
 
 pub fn format_battery_power(sys: &SysSnapshot) -> String {
-    let w = sys.bat_watts.max(0.0);
+    let w = if sys.bat_watts.is_finite() { sys.bat_watts.max(0.0) } else { 0.0 };
     if sys.bat_charging && w >= 0.05 {
         format!("+{w:.1}W")
     } else if sys.usb_online && w < 0.05 {
@@ -1456,6 +1456,24 @@ fn tray_fallback_initial(title: &str) -> String {
         .unwrap_or('?')
         .to_uppercase()
         .collect()
+}
+
+#[cfg(test)]
+mod g25_fix_06_bar_tests {
+    use super::*;
+
+    #[test]
+    fn eq_subsurface_and_power_reject_nan_and_infinity() {
+        let bar = StatusBar::new();
+        let slot = MediaEqSlot { x: 0, y: 0, sub_x: f32::NAN, base_y: 12.0, alpha: 1.0 };
+        let mut buf = [0u8; 64];
+        bar.render_eq_subsurface_bgra(slot, 4, 4, f32::NAN, &mut buf);
+        assert_eq!(buf, [0u8; 64]);
+
+        let mut sys = SysSnapshot::default();
+        sys.bat_watts = f32::INFINITY;
+        assert_eq!(format_battery_power(&sys), "0.0W");
+    }
 }
 
 #[cfg(test)]
@@ -1871,4 +1889,134 @@ mod tests {
             Some(30)
         );
     }
+
+    #[test]
+    fn format_net_speed_covers_zero_kb_mb_boundaries() {
+        assert_eq!(format_net_speed(0), "0K/s");
+        assert_eq!(format_net_speed(1023), "0K/s");
+        assert_eq!(format_net_speed(1024), "1K/s");
+        assert_eq!(format_net_speed(1024 * 1024 - 1), "1023K/s");
+        assert_eq!(format_net_speed(1024 * 1024), "1.0M/s");
+        assert_eq!(format_net_speed(15 * 1024 * 1024 / 2), "7.5M/s");
+    }
+
+    #[test]
+    fn osd_modes_brightness_clamps_min_1_pct_and_mic_toast_auto_expire() {
+        let mut bar = StatusBar::new();
+        bar.show_brightness_osd(0);
+        assert_eq!(bar.osd.label, "1%");
+        for _ in 0..40 {
+            bar.step(1.0 / 120.0, false, &NiriSnapshot::default());
+        }
+        let mut canvas = Canvas::new(2944, 72, 2.0);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let pal = Palette::for_skin(Skin::GlassDark);
+        bar.render(&mut canvas, &icons, &mut text, &pal, &SysSnapshot::default(), &NiriSnapshot::default(), &ShellPrefs::default(), 0);
+        assert_eq!(bar.scrub_osd_at(-500.0), BarAction::ScrubOsd { is_brightness: true, pct: 1 });
+
+        bar.show_mic_osd(true);
+        assert!(!bar.osd.has_slider && bar.osd.label == "麦克风已静音");
+        bar.show_toast_osd("check", "已保存");
+        assert!(!bar.osd.has_slider && bar.has_pending_osd_timeout());
+        assert!(bar.step_at(1.0 / 120.0, false, &NiriSnapshot::default(), Instant::now() + Duration::from_secs(3)));
+        assert_eq!(bar.osd_reveal.target, 0.0);
+    }
+
+    #[test]
+    fn tray_collapse_chip_expands_and_dispatches_sni_tap() {
+        let mut bar = StatusBar::new();
+        bar.set_tray_icons(vec![
+            ("org.fcitx.Fcitx5".into(), "Fcitx5".into(), None),
+            ("/org/ayatana/NotificationItem/nm".into(), "Network".into(), None),
+        ]);
+        let prefs = ShellPrefs { tray_collapse: true, ..Default::default() };
+        let mut canvas = Canvas::new(2944, 72, 2.0);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let pal = Palette::for_skin(Skin::GlassLight);
+        let sys = SysSnapshot::default();
+        let niri = NiriSnapshot::default();
+
+        bar.render(&mut canvas, &icons, &mut text, &pal, &sys, &niri, &prefs, 0);
+        let (ex, ey) = bar.tray_hits.iter().find(|(_, id)| id == TRAY_EXPAND_ID).expect("expander").0.center();
+        assert_eq!(bar.on_touch_down(0, ex, ey, 1472.0), BarAction::None);
+        assert_eq!(bar.on_touch_up(0, ex, ey), BarAction::ToggleTrayExpand);
+
+        bar.render(&mut canvas, &icons, &mut text, &pal, &sys, &niri, &prefs, 0);
+        let (sx, sy) = bar.tray_hits.iter().find(|(_, id)| id == "org.fcitx.Fcitx5").expect("sni").0.center();
+        assert_eq!(bar.on_touch_down(1, sx, sy, 1472.0), BarAction::None);
+        assert_eq!(bar.on_touch_motion(1, sx + 40.0, sy), BarAction::None);
+        assert_eq!(bar.on_touch_up(1, sx + 40.0, sy), BarAction::None);
+
+        assert_eq!(bar.on_touch_down(2, sx, sy, 1472.0), BarAction::None);
+        assert!(matches!(bar.on_touch_up(2, sx, sy), BarAction::TrayTap { ref id, .. } if id == "org.fcitx.Fcitx5"));
+    }
+
+    #[test]
+    fn narrow_portrait_bar_gracefully_drops_overflow_readouts_without_crossing_center() {
+        let mut bar = StatusBar::new();
+        bar.set_ime_badge("EN".into());
+        bar.set_recording_label(Some("12:34".into()));
+        bar.set_tray_icons((0..6).map(|i| (format!("item{i}"), format!("App{i}"), None)).collect());
+        let prefs = ShellPrefs {
+            show_seconds: true,
+            show_netspeed: true,
+            show_power_w: true,
+            show_battery_pct: true,
+            dnd: true,
+            keep_awake: true,
+            tray_collapse: false,
+            ..Default::default()
+        };
+        let mut sys = SysSnapshot::default();
+        sys.time_hms = "23:59:59".into();
+        sys.net_speed_bps = 12_500_000;
+        sys.bat_watts = 18.4;
+        sys.bt_on = true;
+        sys.muted = true;
+        sys.mic_muted = true;
+
+        let mut canvas = Canvas::new(1120, 72, 2.0);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let pal = Palette::for_skin(Skin::GlassDark);
+        bar.render(&mut canvas, &icons, &mut text, &pal, &sys, &NiriSnapshot::default(), &prefs, 3);
+        for (r, id) in &bar.tray_hits {
+            if id == REC_CAPSULE_ID {
+                assert!(r.x + r.w <= bar.center_span.0 + 6.0);
+            } else {
+                assert!(r.x >= bar.center_span.1);
+            }
+        }
+    }
+
+    #[test]
+    fn render_eq_subsurface_bgra_handles_degenerate_inputs_and_small_buffers() {
+        let bar = StatusBar::new();
+        let slot = MediaEqSlot { x: 0, y: 0, sub_x: 1.5, base_y: 12.0, alpha: 1.0 };
+        let mut tiny = [0u8; 8];
+        bar.render_eq_subsurface_bgra(slot, 0, 28, 2.0, &mut tiny);
+        bar.render_eq_subsurface_bgra(slot, 28, 28, 0.0, &mut tiny);
+        bar.render_eq_subsurface_bgra(MediaEqSlot { alpha: 0.0, ..slot }, 28, 28, 2.0, &mut tiny);
+        assert_eq!(tiny, [0u8; 8]);
+        bar.render_eq_subsurface_bgra(slot, 28, 28, 2.0, &mut tiny);
+    }
+
+    #[test]
+    fn touch_cancel_finishes_active_pull_and_arms_osd_expiry() {
+        let mut bar = StatusBar::new();
+        assert_eq!(bar.on_touch_down(0, 120.0, 10.0, 1472.0), BarAction::None);
+        let _ = bar.on_touch_motion(0, 120.0, 48.0);
+        assert!(matches!(bar.on_touch_cancel(), BarAction::FinishPull { wing: PullWing::Left, .. }));
+
+        bar.show_volume_osd(50, false);
+        bar.osd_reveal.snap(1.0);
+        bar.osd.capsule_rect = RectF::new(600.0, 5.0, 268.0, 26.0);
+        let _ = bar.on_touch_down(1, 650.0, 18.0, 1472.0);
+        assert!(bar.osd.expires_at.is_none());
+        assert_eq!(bar.on_touch_cancel(), BarAction::None);
+        assert!(bar.osd.expires_at.is_some());
+    }
+
 }

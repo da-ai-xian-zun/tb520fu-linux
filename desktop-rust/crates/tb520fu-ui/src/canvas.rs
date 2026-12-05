@@ -840,3 +840,153 @@ impl Canvas {
         std::io::Write::write_all(&mut file, &bytes).map_err(|e| e.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color::Skin;
+
+    #[test]
+    fn zero_and_huge_canvas_dimensions_clamp_safely() {
+        let mut c = Canvas::new(0, 0, 0.0);
+        assert_eq!((c.width(), c.height()), (1, 1));
+        assert_eq!(c.scale, 0.5);
+        c.resize(0, 0, -4.0);
+        assert_eq!((c.width(), c.height(), c.scale), (1, 1, 0.5));
+
+        let big = Canvas::new(16_384, 8_192, 2.0);
+        assert_eq!((big.logical_width(), big.logical_height()), (8_192.0, 4_096.0));
+        assert_eq!(big.to_phys_rect(RectF::new(-10.0, 5.0, 20.0, 30.0)), [-20.0, 10.0, 40.0, 60.0]);
+    }
+
+    #[test]
+    fn rectf_contains_inset_and_inverted_or_disjoint_intersection() {
+        let r = RectF::new(-20.0, 10.0, 40.0, 30.0);
+        assert!(r.contains(-20.0, 10.0));
+        assert!(!r.contains(20.0, 40.0)); // half-open upper edge
+        assert_eq!(r.center(), (0.0, 25.0));
+
+        let collapsed = r.inset(25.0, 20.0);
+        assert_eq!((collapsed.w, collapsed.h), (0.0, 0.0));
+        assert!(!collapsed.contains(collapsed.x, collapsed.y));
+
+        assert_eq!(r.intersect(RectF::new(20.0, 10.0, 10.0, 10.0)), None); // touching edge only
+        assert_eq!(r.intersect(RectF::new(0.0, 20.0, -5.0, 10.0)), None); // negative width clip
+        assert_eq!(
+            r.intersect(RectF::new(-5.0, 0.0, 15.0, 25.0)),
+            Some(RectF::new(-5.0, 10.0, 15.0, 15.0))
+        );
+    }
+
+    #[test]
+    fn round_rect_path_clamps_oversized_and_negative_radii() {
+        assert!(build_round_rect_path(RectF::new(0.0, 0.0, 0.0, 20.0), [4.0; 4]).is_none());
+        assert!(build_round_rect_path(RectF::new(0.0, 0.0, 20.0, -3.0), [4.0; 4]).is_none());
+
+        let p_oversized = build_round_rect_path(RectF::new(10.0, 20.0, 40.0, 16.0), [999.0; 4])
+            .expect("oversized corner radii must clamp to min(w,h)/2");
+        let b = p_oversized.bounds();
+        assert!((b.left() - 10.0).abs() < 1e-3 && (b.right() - 50.0).abs() < 1e-3);
+        assert!((b.top() - 20.0).abs() < 1e-3 && (b.bottom() - 36.0).abs() < 1e-3);
+
+        let p_neg = build_round_rect_path(RectF::new(-5.0, -5.0, 10.0, 10.0), [-8.0; 4])
+            .expect("negative radii must clamp to sharp rect");
+        assert_eq!(p_neg.bounds().width(), 10.0);
+    }
+
+    #[test]
+    fn clip_stack_and_blur_rect_clipping_strips_cut_corner_radii() {
+        let mut c = Canvas::new(200, 100, 2.0); // logical 100 x 50
+        c.push_blur_rect(RectF::new(-10.0, 5.0, 40.0, 20.0), [12.0; 4]);
+        assert_eq!(c.blur_rects.len(), 1);
+        // Left edge was cut off at x=0 -> TL (0) and BL (3) zeroed, TR (1) and BR (2) preserved
+        assert_eq!(c.blur_rects[0].rect, RectF::new(0.0, 5.0, 30.0, 20.0));
+        assert_eq!(c.blur_rects[0].radii, [0.0, 12.0, 12.0, 0.0]);
+
+        c.set_clip_round_rect(Some((RectF::new(10.0, 10.0, 30.0, 20.0), [6.0; 4])));
+        let saved = c.save_clip();
+        c.push_blur_rect(RectF::new(5.0, 5.0, 50.0, 40.0), [8.0; 4]);
+        assert_eq!(c.blur_rects.last().unwrap().radii, [0.0; 4]); // all 4 sides cut by clip
+        c.push_blur_rect(RectF::new(90.0, 10.0, 10.0, 10.0), [4.0; 4]); // disjoint from clip -> ignored
+        assert_eq!(c.blur_rects.len(), 2);
+
+        c.set_clip_round_rect(None);
+        assert!(c.save_clip().is_none());
+        c.restore_clip(saved);
+        assert!(c.save_clip().is_some());
+    }
+
+    #[test]
+    fn sdf_primitives_alpha_and_degenerate_geometry_guards() {
+        assert_eq!(std::mem::size_of::<SdfInstance>(), 128);
+        let mut c = Canvas::new(300, 200, 1.5);
+        c.own_backdrop = false;
+        let pal = Palette::for_skin(Skin::GlassDark);
+
+        // Zero-alpha, non-positive sizes, and non-positive stroke/glow parameters must emit 0 instances
+        c.fill_rect(RectF::new(0.0, 0.0, 50.0, 50.0), Rgba::TRANSPARENT);
+        c.fill_round_rect(RectF::new(0.0, 0.0, 0.0, 50.0), 8.0, Rgba::WHITE);
+        c.fill_round_rect(RectF::new(0.0, 0.0, 50.0, -1.0), 8.0, Rgba::WHITE);
+        c.stroke_round_rect(RectF::new(0.0, 0.0, 50.0, 50.0), 8.0, 0.0, Rgba::WHITE);
+        c.draw_line(0.0, 0.0, 10.0, 10.0, -2.0, Rgba::WHITE);
+        c.draw_soft_shadow(RectF::new(0.0, 0.0, 40.0, 40.0), 8.0, 10.0, 4.0, 0.0);
+        c.fill_radial_glow(RectF::new(0.0, 0.0, 40.0, 40.0), 8.0, 20.0, 20.0, 0.0, Rgba::WHITE);
+        c.fill_glass_panel(RectF::new(0.0, 0.0, 60.0, 60.0), 12.0, &pal, 0.0);
+        assert!(c.instances.is_empty());
+
+        // Out-of-canvas coordinates, oversized radii, and >1.0 opacity clamp cleanly without panic
+        c.fill_glass_panel(RectF::new(10.0, 10.0, 32.0, 32.0), 99.0, &pal, 2.5); // < MIN_BLUR_SIDE (40)
+        assert_eq!(c.instances.len(), 1);
+        assert_eq!(c.instances[0].params[2], 1.0);
+        assert!(c.blur_rects.is_empty());
+
+        c.fill_glass_panel(RectF::new(-20.0, 10.0, 120.0, 80.0), 20.0, &pal, 0.8);
+        assert_eq!(c.blur_rects.len(), 1);
+        c.draw_glass_shadow(RectF::new(-500.0, -500.0, 4000.0, 4000.0), -5.0, 0.1, 2.0, 4.0);
+        assert_eq!(c.instances.last().unwrap().color0[3], 1.0);
+    }
+
+    #[test]
+    fn atlas_shelf_packer_gutter_and_epoch_reset_on_overflow() {
+        let mut p = ShelfPacker::new();
+        assert_eq!(p.alloc(0, 16), None);
+        assert_eq!(p.alloc(16, 0), None);
+        assert_eq!(p.alloc(ATLAS_DIM - 3, 16), None);
+        assert_eq!(p.alloc(10, 12), Some((2, 2)));
+        assert_eq!(p.alloc(10, 8), Some((14, 2))); // 2px gutter between neighbors
+
+        let mut bank = AtlasBank {
+            epoch: 1,
+            r8_shelf: ShelfPacker::new(),
+            rgba_shelf: ShelfPacker::new(),
+            glyphs: HashMap::new(),
+            icons: HashMap::new(),
+            bitmaps: HashMap::new(),
+            uploads: Vec::new(),
+            photo_slot: None,
+            current_photo_id: 1,
+        };
+        let chunk = ATLAS_DIM - 4;
+        let uv0 = bank.insert_r8(chunk, chunk, vec![255; (chunk * chunk) as usize]);
+        assert!(uv0[0] > 0.0 && uv0[2] < 1.0);
+        // Second full-atlas allocation forces reset_all() + epoch bump
+        let _ = bank.insert_r8(64, 64, vec![128; 64 * 64]);
+        assert_eq!(bank.epoch, 2);
+        let (_, pending, _) = bank.take_pending();
+        assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
+    fn offscreen_argb8888_and_png_straight_alpha_roundtrip_bounds() {
+        let mut c = Canvas::new(16, 16, 1.0);
+        c.clear(Rgba::new(200, 100, 50, 128));
+        // Unaligned undersized buffer (19 bytes -> only 16 bytes written, tail byte untouched)
+        let mut short_dst = vec![0xAAu8; 19];
+        assert!(c.render_to_wayland_argb8888(&mut short_dst));
+        assert_eq!(&short_dst[16..], &[0xAA, 0xAA, 0xAA]);
+        assert!(short_dst[3] >= 127 && short_dst[3] <= 129); // premultiplied BGRA alpha
+
+        let png_bytes = c.encode_png_bytes().expect("offscreen PNG encode");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+}

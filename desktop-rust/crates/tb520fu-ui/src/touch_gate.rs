@@ -357,4 +357,119 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn multi_finger_pinch_and_max_fingers_escalation_suppress_osk() {
+        let tmp = std::env::temp_dir().join(format!("tb520fu-gate-mf-{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let gate = TouchGateShm::open_or_create(Some(tmp.clone())).unwrap();
+
+        gate.record_touch_down(false, 2);
+        gate.record_touch_up(Duration::from_millis(500));
+        let snap2 = gate.snapshot();
+        assert_eq!(snap2.max_fingers, 2);
+        assert!(!snap2.is_tap);
+        assert!(matches!(snap2.allow_auto_show(), GateVerdict::Suppress(_)));
+
+        // Start with 1 finger, escalate to 3-finger gesture mid-sequence
+        gate.record_touch_down(false, 1);
+        gate.record_touch_not_tap(3);
+        gate.record_touch_up(Duration::from_millis(500));
+        let snap3 = gate.snapshot();
+        assert_eq!(snap3.max_fingers, 3);
+        assert!(matches!(snap3.allow_auto_show(), GateVerdict::Suppress(_)));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn long_press_and_layer_surface_tap_suppress_osk() {
+        let tmp = std::env::temp_dir().join(format!("tb520fu-gate-lp-{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let gate = TouchGateShm::open_or_create(Some(tmp.clone())).unwrap();
+
+        gate.record_touch_down(false, 1);
+        std::thread::sleep(Duration::from_millis(3));
+        gate.record_touch_up(Duration::from_millis(1)); // exceeded max_duration -> clears FLAG_IS_TAP
+        assert_eq!(
+            gate.snapshot().allow_auto_show(),
+            GateVerdict::Suppress("touch was a drag/hold/gesture, not a tap")
+        );
+
+        gate.record_touch_down(true, 1);
+        gate.record_touch_up(Duration::from_millis(500));
+        assert_eq!(
+            gate.snapshot().allow_auto_show(),
+            GateVerdict::Suppress("tap was on a shell/layer surface")
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn stuck_finger_timeout_and_timestamp_regression_do_not_wedge_or_underflow() {
+        let base = TouchGateSnapshot {
+            alive: true,
+            down_ns: 10_000_000_000,
+            up_ns: 9_000_000_000,
+            is_tap: true,
+            on_layer: false,
+            max_fingers: 1,
+            last_hw_key_ns: 0,
+            now_ns: 10_100_000_000,
+            ime_caret: None,
+        };
+        assert!(base.finger_down());
+        assert_eq!(base.allow_auto_show(), GateVerdict::WaitFingerUp);
+
+        // Missing touch-up / cancelled touch older than 3s must stop blocking on WaitFingerUp
+        let stuck = TouchGateSnapshot { now_ns: 13_500_000_000, ..base };
+        assert!(!stuck.finger_down());
+        assert_eq!(stuck.allow_auto_show(), GateVerdict::Suppress("no recent touch behind focus-in"));
+
+        // Non-monotonic / regressed timestamps (`now_ns < up_ns` or `< last_hw_key_ns`) never panic
+        let regressed_tap = TouchGateSnapshot {
+            down_ns: 5_000_000_000,
+            up_ns: 5_050_000_000,
+            now_ns: 4_900_000_000,
+            ..base
+        };
+        assert!(matches!(regressed_tap.allow_auto_show(), GateVerdict::Allow(_)));
+    }
+
+    #[test]
+    fn hw_key_interleaving_expires_and_yields_to_subsequent_touch_tap() {
+        let snap_hw_then_tap = TouchGateSnapshot {
+            alive: true,
+            down_ns: 2_010_000_000,
+            up_ns: 2_050_000_000,
+            is_tap: true,
+            on_layer: false,
+            max_fingers: 1,
+            last_hw_key_ns: 2_000_000_000, // key was BEFORE touch tap
+            now_ns: 2_100_000_000,
+            ime_caret: None,
+        };
+        assert!(matches!(snap_hw_then_tap.allow_auto_show(), GateVerdict::Allow(_)));
+
+        let snap_stale_hw = TouchGateSnapshot {
+            last_hw_key_ns: 3_000_000_000,
+            up_ns: 8_100_000_000,
+            down_ns: 8_050_000_000,
+            now_ns: 8_200_000_000,
+            ..snap_hw_then_tap
+        };
+        assert!(matches!(snap_stale_hw.allow_auto_show(), GateVerdict::Allow(_)));
+    }
+
+    #[test]
+    fn ime_caret_clamping_extremes_and_non_destructive_reopen() {
+        let tmp = std::env::temp_dir().join(format!("tb520fu-gate-caret-{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let g1 = TouchGateShm::open_or_create(Some(tmp.clone())).unwrap();
+        g1.record_ime_caret(Some((i32::MIN, i32::MAX, -99, 200_000)));
+
+        let g2 = TouchGateShm::open_or_create(Some(tmp.clone())).unwrap();
+        let c = g2.snapshot().ime_caret.expect("reopen must preserve live SHM caret");
+        assert_eq!((c.x, c.y, c.w, c.h), (i16::MIN as i32, i16::MAX as i32, 0, u16::MAX as i32));
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

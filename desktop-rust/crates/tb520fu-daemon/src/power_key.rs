@@ -113,7 +113,7 @@ fn find_lid_dev() -> Option<PathBuf> {
     None
 }
 
-fn open_lid_readonly(p: &PathBuf) -> i32 {
+fn open_lid_readonly(p: &Path) -> i32 {
     let Ok(cpath) = std::ffi::CString::new(p.to_string_lossy().as_bytes()) else {
         return -1;
     };
@@ -155,20 +155,53 @@ pub fn is_lid_closed(cached_lid_fd: &mut i32) -> bool {
     false
 }
 
-/// Return the UID of `seat0`'s currently active local `systemd-logind` session, if any.
-pub(crate) fn active_seat0_uid() -> Option<u32> {
-    let seat_txt = fs::read_to_string("/run/systemd/seats/seat0").ok()?;
-    let sid = seat_txt
+pub(crate) fn parse_active_seat0_sid(seat_txt: &str) -> Option<&str> {
+    seat_txt
         .lines()
         .find_map(|l| l.strip_prefix("ACTIVE="))
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let sess_txt = fs::read_to_string(format!("/run/systemd/sessions/{sid}")).ok()?;
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        })
+}
+
+/// Return the UID of `seat0`'s currently active local `systemd-logind` session, if any.
+pub(crate) fn active_seat0_uid() -> Option<u32> {
+    let seat_txt = fs::read_to_string("/run/systemd/seats/seat0").ok()?;
+    let sid = parse_active_seat0_sid(&seat_txt)?;
+    let sess_path = format!("/run/systemd/sessions/{sid}");
+    if fs::symlink_metadata(&sess_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let sess_txt = fs::read_to_string(sess_path).ok()?;
     sess_txt
         .lines()
         .find_map(|l| l.strip_prefix("UID="))
         .map(str::trim)
         .and_then(|s| s.parse::<u32>().ok())
+}
+
+#[cfg(test)]
+mod fix03_pwrkey_tests {
+    use super::*;
+
+    #[test]
+    fn seat0_sid_parser_rejects_traversal_and_accepts_logind_ids() {
+        assert_eq!(parse_active_seat0_sid("IS_SEAT0=1
+ACTIVE=2
+"), Some("2"));
+        assert_eq!(parse_active_seat0_sid("ACTIVE=c1_tty-1
+"), Some("c1_tty-1"));
+        assert_eq!(parse_active_seat0_sid("ACTIVE=../../etc/passwd
+"), None);
+        assert_eq!(parse_active_seat0_sid("ACTIVE=1/2
+"), None);
+        assert_eq!(parse_active_seat0_sid("ACTIVE=
+"), None);
+    }
 }
 
 fn find_verified_niri_sock_in_uid_dir(uid: u32) -> Option<PathBuf> {
@@ -196,13 +229,8 @@ fn find_verified_niri_sock_in_uid_dir(uid: u32) -> Option<PathBuf> {
         cands.push((mtime, p));
     }
     // Prefer newest socket and probe liveness so stale crash sockets are skipped.
-    cands.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, p) in cands {
-        if is_live_unix_socket(&p) {
-            return Some(p);
-        }
-    }
-    None
+    cands.sort_by_key(|a| std::cmp::Reverse(a.0));
+    cands.into_iter().map(|(_, p)| p).find(|p| is_live_unix_socket(p))
 }
 
 fn is_live_unix_socket(p: &Path) -> bool {
@@ -265,7 +293,8 @@ pub fn set_screen_blank(blank: bool) {
             &format!(
                 "sid=$(/usr/bin/loginctl show-seat seat0 -p ActiveSession --value 2>/dev/null); \
                  uid=$(/usr/bin/loginctl show-session \"$sid\" -p User --value 2>/dev/null); \
-                 [ -n \"$uid\" ] && /usr/sbin/runuser -u \"$(/usr/bin/id -nu \"$uid\")\" -- /usr/bin/env DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$uid/bus\" \
+                 case \"$uid\" in ''|*[!0-9]*) exit 0 ;; esac; \
+                 /usr/sbin/runuser -u \"$(/usr/bin/id -nu \"$uid\")\" -- /usr/bin/env DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$uid/bus\" \
                  /usr/bin/busctl --user set-property org.gnome.Mutter.DisplayConfig /org/gnome/Mutter/DisplayConfig org.gnome.Mutter.DisplayConfig PowerSaveMode i {mode} >/dev/null 2>&1"
             ),
         ])
@@ -470,7 +499,7 @@ pub fn spawn_power_key_thread_supervised(
                                 long_fired: &mut bool,
                                 lid_fd: &mut i32| {
                 let s = slept_sec();
-                if s - *last_slept > RESUME_GAP_S {
+                if (s - *last_slept).is_finite() && s - *last_slept > RESUME_GAP_S {
                     *ignore_until = boottime() + RESUME_DEBOUNCE_S;
                     *press_t = None;
                     *long_fired = false;
@@ -663,6 +692,10 @@ pub fn spawn_power_key_thread_supervised(
                     }
                     let t = boottime();
                     if t < ignore_until {
+                        if ev.value == 0 {
+                            press_t = None;
+                            long_fired = false;
+                        }
                         continue;
                     }
                     if ev.value == 1 {
@@ -671,12 +704,17 @@ pub fn spawn_power_key_thread_supervised(
                     } else if ev.value == 0 {
                         if let Some(t0) = press_t {
                             if !long_fired {
-                                let blank = is_panel_on();
-                                eprintln!(
-                                    "tb520fu-safetyd[pwrkey]: short press ({:.0}ms) -> blank={blank}",
-                                    (t - t0) * 1000.0
-                                );
-                                set_screen_blank(blank);
+                                let held_ms = (t - t0).max(0.0) * 1000.0;
+                                if held_ms >= LONG_PRESS_MS {
+                                    lock_and_suspend();
+                                    ignore_until = boottime() + RESUME_DEBOUNCE_S;
+                                } else {
+                                    let blank = is_panel_on();
+                                    eprintln!(
+                                        "tb520fu-safetyd[pwrkey]: short press ({held_ms:.0}ms) -> blank={blank}"
+                                    );
+                                    set_screen_blank(blank);
+                                }
                             }
                         }
                         press_t = None;
@@ -721,5 +759,56 @@ mod tests {
         // Genuine dark-boot (`0x12 == 0` AND `0x13 == 0`)
         let dark = "00: 00\n08: 1f\n12: 00\n13: 00\n15: 9d\n";
         assert!(parse_ktz_pwm_zero(dark));
+    }
+
+    #[test]
+    fn g31_parse_ktz_pwm_zero_handles_single_byte_nonzero_and_malformed_lines() {
+        assert!(!parse_ktz_pwm_zero("12: 00\n13: 01\n"));
+        assert!(!parse_ktz_pwm_zero("12: 02\n13: 00\n"));
+        assert!(!parse_ktz_pwm_zero("12: zz\n13: 00\n"));
+        assert!(parse_ktz_pwm_zero("garbage\n0012 : 00 \n 13 : 0000 \n"));
+    }
+
+    #[test]
+    fn g31_read_debugfs_all_reassembles_multi_chunk_reads() {
+        let p = std::env::temp_dir().join(format!("tb520fu-g31-regs-{}", std::process::id()));
+        let body = "00: 01\n".repeat(900) + "12: 00\n13: 00\n";
+        fs::write(&p, &body).unwrap();
+        let got = read_debugfs_all(&p).unwrap();
+        assert_eq!(got.len(), body.len());
+        assert!(parse_ktz_pwm_zero(&got));
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn g31_is_live_unix_socket_distinguishes_bound_from_stale() {
+        let sock = std::env::temp_dir().join(format!("tb520fu-g31-live-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock);
+        assert!(!is_live_unix_socket(&sock));
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(is_live_unix_socket(&sock));
+        drop(listener);
+        let _ = fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn g31_set_niri_monitors_writes_power_off_and_on_ipc_frames() {
+        use std::io::Read;
+        let sock = std::env::temp_dir().join(format!("tb520fu-g31-niri-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+
+        assert!(set_niri_monitors(true, &sock));
+        let (mut s1, _) = listener.accept().unwrap();
+        let mut b1 = String::new();
+        s1.read_to_string(&mut b1).unwrap();
+        assert_eq!(b1, "{\"Action\":{\"PowerOffMonitors\":{}}}\n");
+
+        assert!(set_niri_monitors(false, &sock));
+        let (mut s2, _) = listener.accept().unwrap();
+        let mut b2 = String::new();
+        s2.read_to_string(&mut b2).unwrap();
+        assert_eq!(b2, "{\"Action\":{\"PowerOnMonitors\":{}}}\n");
+        let _ = fs::remove_file(&sock);
     }
 }

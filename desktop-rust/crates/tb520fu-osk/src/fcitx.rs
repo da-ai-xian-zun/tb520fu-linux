@@ -117,6 +117,15 @@ fn now_ms32() -> u32 {
 }
 
 /// Map key name -> `(X11 keysym, X11 keycode = evdev + 8)`.
+/// Return X11 `ShiftMask (1)` only for 7-bit ASCII uppercase `'A'..='Z'` keysyms.
+pub(crate) fn keysym_shift_mask(sym: u32) -> u32 {
+    if sym <= 0x7f && (sym as u8).is_ascii_uppercase() {
+        1
+    } else {
+        0
+    }
+}
+
 pub fn lookup_x11_key(name: &str) -> Option<(u32, u32)> {
     if name.len() == 1 {
         let b = name.as_bytes()[0];
@@ -274,6 +283,9 @@ impl Kimpanel2Iface {
         }
         if labels.len() > texts.len() {
             labels.truncate(texts.len());
+        }
+        while labels.len() < texts.len() {
+            labels.push(format!("{}.", labels.len() + 1));
         }
         self.ui.send(FcitxEvent::Kimpanel(KimpanelEvent::LookupTable {
             labels,
@@ -735,7 +747,7 @@ pub fn spawn_fcitx_bridge(
                         }
                         FcitxCmd::TypeKey(name) => {
                             if let Some((sym, code)) = lookup_x11_key(&name) {
-                                let state = if (b'A'..=b'Z').contains(&(sym as u8)) { 1u32 } else { 0u32 };
+                                let state = keysym_shift_mask(sym);
                                 process_key_with_retry(&conn, sym, code, state, false).await;
                                 process_key_with_retry(&conn, sym, code, state, true).await;
                             }
@@ -1059,5 +1071,193 @@ mod tests {
         assert_eq!(im_to_badge("pinyin"), "拼");
         assert_eq!(im_to_badge("keyboard-us"), "EN");
         assert_eq!(im_to_badge("mozc"), "あ");
+    }
+
+    #[test]
+    fn lookup_x11_key_and_evdev_code_cover_letters_digits_and_navigation() {
+        for ch in b'a'..=b'z' {
+            let lb = [ch];
+            let ub = [ch.to_ascii_uppercase()];
+            let lower = std::str::from_utf8(&lb).unwrap();
+            let upper = std::str::from_utf8(&ub).unwrap();
+            let (lsym, lcode) = lookup_x11_key(lower).expect(lower);
+            let (usym, ucode) = lookup_x11_key(upper).expect(upper);
+            assert_eq!(lsym, ch as u32);
+            assert_eq!(usym, ch.to_ascii_uppercase() as u32);
+            assert_eq!(lcode, ucode, "case shares physical X11 keycode");
+            assert_eq!(lookup_evdev_code(lower), Some(lcode - 8));
+        }
+        assert_eq!(lookup_x11_key("1"), Some((b'1' as u32, 10)));
+        assert_eq!(lookup_x11_key("0"), Some((b'0' as u32, 19)));
+        assert_eq!(lookup_evdev_code("BackSpace"), Some(14));
+        assert_eq!(lookup_evdev_code("Return"), Some(28));
+        assert_eq!(lookup_evdev_code("Escape"), Some(1));
+        assert_eq!(lookup_evdev_code("Left"), Some(105));
+        assert_eq!(lookup_evdev_code("Right"), Some(106));
+        assert_eq!(lookup_x11_key("at"), Some((0x40, 0)));
+        assert_eq!(lookup_evdev_code("at"), None);
+        assert_eq!(lookup_x11_key(""), None);
+        assert_eq!(lookup_x11_key("中"), None);
+        assert_eq!(lookup_x11_key("NoSuchKey"), None);
+    }
+
+    #[test]
+    fn navigation_keysym_low_byte_does_not_set_shift_mask() {
+        for nav in ["Home", "Left", "Up", "Right", "Down", "Page_Up", "Page_Down", "End"] {
+            let (sym, _) = lookup_x11_key(nav).unwrap();
+            assert!(sym > 0xff00);
+            assert_eq!(keysym_shift_mask(sym), 0, "{nav} ({sym:#x}) must not set ShiftMask");
+        }
+        assert_eq!(keysym_shift_mask(b'A' as u32), 1);
+        assert_eq!(keysym_shift_mask(b'Z' as u32), 1);
+        assert_eq!(keysym_shift_mask(b'a' as u32), 0);
+    }
+
+    #[test]
+    fn im_to_lang_and_im_to_badge_cover_cjk_latin_and_regional_keyboards() {
+        assert_eq!(im_to_lang("keyboard-us"), Lang::En);
+        assert_eq!(im_to_lang("keyboard-fr-azerty"), Lang::En);
+        assert_eq!(im_to_lang("mozc"), Lang::Ja);
+        assert_eq!(im_to_lang("anthy"), Lang::Ja);
+        assert_eq!(im_to_lang("pinyin"), Lang::Zh);
+        assert_eq!(im_to_lang("rime"), Lang::Zh);
+
+        assert_eq!(im_to_badge("keyboard-us"), "EN");
+        assert_eq!(im_to_badge("keyboard-gb"), "EN");
+        assert_eq!(im_to_badge("keyboard-"), "EN");
+        assert_eq!(im_to_badge("keyboard-de-nodeadkeys"), "DE");
+        assert_eq!(im_to_badge("shuangpin"), "拼");
+        assert_eq!(im_to_badge("rime"), "中");
+        assert_eq!(im_to_badge("wubi86"), "五");
+        assert_eq!(im_to_badge("anthy"), "あ");
+        assert_eq!(im_to_badge("unknown-im"), "中");
+    }
+
+    #[test]
+    fn parse_kimpanel_im_badge_handles_cjk_boundaries_missing_fields_and_fallbacks() {
+        // Multi-char non-ASCII label takes exactly 1 Unicode scalar without splitting UTF-8 bytes
+        assert_eq!(
+            parse_kimpanel_im_badge("/Fcitx/im:Mozc:fcitx-mozc::menu,label=あいう"),
+            Some(("あ".into(), Some(Lang::Ja)))
+        );
+        assert_eq!(
+            parse_kimpanel_im_badge("/Fcitx/im:Rime:fcitx-rime::menu,label=ㄓ"),
+            Some(("ㄓ".into(), Some(Lang::Zh)))
+        );
+        // Punctuation-only ASCII label falls back cleanly to icon/title heuristics
+        assert_eq!(
+            parse_kimpanel_im_badge("/Fcitx/im:Keyboard - German:input-keyboard::menu,label=---"),
+            Some(("EN".into(), Some(Lang::En)))
+        );
+        // Chinese title fallback when label and icon are empty
+        assert_eq!(
+            parse_kimpanel_im_badge("/Fcitx/im:智能拼音:::"),
+            Some(("拼".into(), Some(Lang::Zh)))
+        );
+        // Bare key with no colons still defaults safely without panic
+        assert_eq!(
+            parse_kimpanel_im_badge("/Fcitx/im"),
+            Some(("中".into(), Some(Lang::Zh)))
+        );
+        assert_eq!(parse_kimpanel_im_badge(""), None);
+        assert_eq!(parse_kimpanel_im_badge("/Fcitx/chttrans:Trad:::"), None);
+    }
+
+    #[test]
+    fn impanel_candidate_area_truncates_at_max_candidates_and_handles_priming() {
+        let (tx, rx) = mpsc::channel();
+        let priming = Arc::new(AtomicBool::new(true));
+        let iface = ImPanelIface {
+            ui: UiNotifier { tx, wakeup_fd: None },
+            priming: priming.clone(),
+        };
+
+        // Priming suppresses show/hide echoes
+        iface.show_virtual_keyboard();
+        iface.hide_virtual_keyboard();
+        assert!(rx.try_recv().is_err());
+
+        priming.store(false, Ordering::Relaxed);
+        iface.show_virtual_keyboard();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(FcitxEvent::ShowRequested { forced: false })
+        ));
+
+        // Empty candidate list + preedit CJK string
+        iface.update_preedit_area("ni'hao 你好".into());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(FcitxEvent::PreeditChanged(ref s)) if s == "ni'hao 你好"
+        ));
+        iface.update_candidate_area(Vec::new(), false, false, 0, -1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(FcitxEvent::CandidatesChanged { ref list, has_prev: false, has_next: false, cursor: -1 })
+                if list.is_empty()
+        ));
+
+        // 300 CJK candidates truncate to MAX_CANDIDATES (240)
+        let huge: Vec<String> = (0..300).map(|i| format!("候选词{i}")).collect();
+        iface.update_candidate_area(huge, true, true, 2, 5);
+        match rx.try_recv().expect("CandidatesChanged") {
+            FcitxEvent::CandidatesChanged {
+                list,
+                has_prev,
+                has_next,
+                cursor,
+            } => {
+                assert_eq!(list.len(), MAX_CANDIDATES);
+                assert_eq!(list[0], "候选词0");
+                assert_eq!(list[MAX_CANDIDATES - 1], "候选词239");
+                assert!(has_prev && has_next && cursor == 5);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kimpanel2_lookup_table_truncates_candidates_and_suspect_short_labels() {
+        let (tx, rx) = mpsc::channel();
+        let iface = Kimpanel2Iface {
+            ui: UiNotifier { tx, wakeup_fd: None },
+        };
+
+        let labels: Vec<String> = (0..310).map(|i| format!("{}.", i + 1)).collect();
+        let texts: Vec<String> = (0..300).map(|i| format!("词条{i}")).collect();
+        iface.set_lookup_table(labels, texts, Vec::new(), false, true, 0, 1);
+        match rx.try_recv().expect("LookupTable") {
+            FcitxEvent::Kimpanel(KimpanelEvent::LookupTable {
+                labels,
+                candidates,
+                has_prev,
+                has_next,
+                cursor,
+                layout,
+            }) => {
+                assert_eq!(candidates.len(), MAX_CANDIDATES);
+                assert_eq!(labels.len(), MAX_CANDIDATES);
+                assert!(!has_prev && has_next && cursor == 0 && layout == 1);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Short `labels` vector is padded with default numeric indices up to `candidates.len()`.
+        iface.set_lookup_table(
+            vec!["1.".into()],
+            vec!["甲".into(), "乙".into(), "丙".into()],
+            Vec::new(),
+            false,
+            false,
+            0,
+            0,
+        );
+        match rx.try_recv().expect("LookupTable short labels") {
+            FcitxEvent::Kimpanel(KimpanelEvent::LookupTable { labels, candidates, .. }) => {
+                assert_eq!(labels, vec!["1.", "2.", "3."]);
+                assert_eq!(candidates.len(), 3);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

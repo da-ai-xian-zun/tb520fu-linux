@@ -6,7 +6,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use libloading::Library;
-use zbus::zvariant::OwnedValue;
+use serde::{Deserialize, Serialize};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 #[derive(Debug, Clone)]
 pub struct SystemSummary {
@@ -530,5 +531,334 @@ pub fn change_user_password(current_pw: &str, new_pw: &str) -> Result<(), String
         } else {
             Err(format!("密码更新未成功: {detail}"))
         }
+    }
+}
+
+
+// ---------------- Zero-fork Uptime, Memory & Link/Container Status ----------------
+
+pub fn parse_proc_uptime_secs(raw: &str) -> Option<u64> {
+    let secs_f: f64 = raw.split_whitespace().next()?.parse().ok()?;
+    if !secs_f.is_finite() || secs_f < 0.0 {
+        return None;
+    }
+    Some(secs_f.floor() as u64)
+}
+
+pub fn read_uptime_secs() -> Option<u64> {
+    fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| parse_proc_uptime_secs(&s))
+}
+
+pub fn format_uptime_human(secs: u64) -> String {
+    let (days, hours, mins) = (secs / 86_400, (secs % 86_400) / 3_600, (secs % 3_600) / 60);
+    if days > 0 {
+        format!("{days} 天 {hours} 小时 {mins:02} 分")
+    } else if hours > 0 {
+        format!("{hours} 小时 {mins:02} 分")
+    } else if mins > 0 {
+        format!("{mins} 分钟")
+    } else {
+        format!("{secs} 秒")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySnapshot {
+    pub total_kib: u64,
+    pub available_kib: u64,
+    pub swap_total_kib: u64,
+    pub swap_free_kib: u64,
+}
+
+impl MemorySnapshot {
+    pub fn total_mib(&self) -> u64 {
+        self.total_kib / 1024
+    }
+    pub fn available_mib(&self) -> u64 {
+        self.available_kib / 1024
+    }
+}
+
+pub fn parse_proc_meminfo(raw: &str) -> Option<MemorySnapshot> {
+    let mut total_kib = None;
+    let mut avail_kib = None;
+    let mut mem_free_kib = 0u64;
+    let mut swap_total_kib = 0u64;
+    let mut swap_free_kib = 0u64;
+    for line in raw.lines() {
+        let Some((k, rest)) = line.split_once(':') else { continue };
+        let Some(val) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        match k.trim() {
+            "MemTotal" => total_kib = Some(val),
+            "MemAvailable" => avail_kib = Some(val),
+            "MemFree" => mem_free_kib = val,
+            "SwapTotal" => swap_total_kib = val,
+            "SwapFree" => swap_free_kib = val,
+            _ => {}
+        }
+    }
+    let total = total_kib.filter(|&t| t > 0)?;
+    Some(MemorySnapshot {
+        total_kib: total,
+        available_kib: avail_kib.unwrap_or(mem_free_kib).min(total),
+        swap_total_kib,
+        swap_free_kib: swap_free_kib.min(swap_total_kib),
+    })
+}
+
+pub fn read_memory_snapshot() -> Option<MemorySnapshot> {
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| parse_proc_meminfo(&s))
+}
+
+/// Zero-fork Link (`usb0`, `lan-mouse`, `tb520fu-clipd`) and Waydroid ZUI container status.
+/// Strictly omits private IP addresses, MACs, and authentication tokens.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkAndContainerStatus {
+    pub usb_link_present: bool,
+    pub usb_link_carrier: bool,
+    pub usb_operstate: String,
+    pub lan_mouse_active: Option<bool>,
+    pub lan_mouse_enabled: Option<bool>,
+    pub clipd_active: Option<bool>,
+    pub clipd_enabled: Option<bool>,
+    pub output_filter: String,
+    pub peer_outputs: Vec<String>,
+    pub waydroid_zui_unit_active: Option<bool>,
+    pub waydroid_container_active: Option<bool>,
+    pub waydroid_lxc_running: bool,
+    pub zui_kmod_loaded: bool,
+}
+
+pub fn parse_output_filter_raw(raw: &str) -> String {
+    let t = raw.lines().next().unwrap_or("").trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("all") {
+        return "all".into();
+    }
+    if t.len() <= 64
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        t.to_string()
+    } else {
+        "all".into()
+    }
+}
+
+pub fn parse_lan_mouse_outputs_raw(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let name = line
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() || name.starts_with('#') || name.len() > 64 {
+            continue;
+        }
+        if name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            && !out.iter().any(|x| x == name)
+        {
+            out.push(name.to_string());
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_cgroup_procs_active(raw: &str) -> bool {
+    raw.lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .any(|pid| pid > 0)
+}
+
+pub fn parse_proc_modules_has(raw: &str, module_name: &str) -> bool {
+    raw.lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .any(|m| m == module_name)
+}
+
+pub fn read_usb_net_link_from_dir(net_if_dir: &Path) -> (bool, bool, String) {
+    if !net_if_dir.exists() {
+        return (false, false, "absent".into());
+    }
+    let carrier = fs::read_to_string(net_if_dir.join("carrier"))
+        .ok()
+        .is_some_and(|s| s.trim() == "1");
+    let oper = fs::read_to_string(net_if_dir.join("operstate"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into());
+    (true, carrier, oper)
+}
+
+async fn query_systemd_unit_state(
+    conn: &zbus::Connection,
+    unit: &str,
+) -> (Option<bool>, Option<bool>) {
+    let active = match conn
+        .call_method(
+            Some("org.freedesktop.systemd1"),
+            "/org/freedesktop/systemd1",
+            Some("org.freedesktop.systemd1.Manager"),
+            "GetUnit",
+            &(unit,),
+        )
+        .await
+    {
+        Ok(reply) => {
+            if let Ok(unit_path) = reply.body().deserialize::<OwnedObjectPath>() {
+                conn.call_method(
+                    Some("org.freedesktop.systemd1"),
+                    unit_path.as_str(),
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &("org.freedesktop.systemd1.Unit", "ActiveState"),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.body().deserialize::<OwnedValue>().ok())
+                .and_then(|v| String::try_from(v).ok())
+                .map(|s| s == "active")
+            } else {
+                None
+            }
+        }
+        Err(e) if e.to_string().contains("NoSuchUnit") => Some(false),
+        Err(_) => None,
+    };
+
+    let enabled = conn
+        .call_method(
+            Some("org.freedesktop.systemd1"),
+            "/org/freedesktop/systemd1",
+            Some("org.freedesktop.systemd1.Manager"),
+            "GetUnitFileState",
+            &(unit,),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.body().deserialize::<String>().ok())
+        .map(|s| matches!(s.as_str(), "enabled" | "enabled-runtime" | "static"));
+
+    (active, enabled)
+}
+
+pub async fn get_link_and_container_status(
+    ses_bus: Option<&zbus::Connection>,
+    sys_bus: Option<&zbus::Connection>,
+) -> LinkAndContainerStatus {
+    let (usb_link_present, usb_link_carrier, usb_operstate) =
+        read_usb_net_link_from_dir(Path::new("/sys/class/net/usb0"));
+
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/home/debian"));
+    let output_filter = fs::read_to_string(home.join(".config/lan-mouse/output-filter"))
+        .map(|s| parse_output_filter_raw(&s))
+        .unwrap_or_else(|_| "all".into());
+
+    let xdg_run = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("/run/user/{}", unsafe { libc::getuid() }));
+    let peer_outputs = fs::read_to_string(Path::new(&xdg_run).join("lan-mouse-outputs.txt"))
+        .map(|s| parse_lan_mouse_outputs_raw(&s))
+        .unwrap_or_default();
+
+    let (lan_mouse_active, lan_mouse_enabled, clipd_active, clipd_enabled, waydroid_zui_unit_active) =
+        if let Some(sb) = ses_bus {
+            let (la, le) = query_systemd_unit_state(sb, "lan-mouse.service").await;
+            let (ca, ce) = query_systemd_unit_state(sb, "tb520fu-clipd.service").await;
+            let (za, _) = query_systemd_unit_state(sb, "waydroid-zui.service").await;
+            (la, le, ca, ce, za)
+        } else {
+            (None, None, None, None, None)
+        };
+
+    let waydroid_container_active = if let Some(syb) = sys_bus {
+        query_systemd_unit_state(syb, "waydroid-container.service")
+            .await
+            .0
+    } else {
+        None
+    };
+
+    let waydroid_lxc_running = [
+        "/sys/fs/cgroup/lxc.payload.waydroid/cgroup.procs",
+        "/sys/fs/cgroup/lxc.payload.waydroid-0/cgroup.procs",
+        "/sys/fs/cgroup/waydroid/cgroup.procs",
+    ]
+    .iter()
+    .any(|cg| fs::read_to_string(cg).is_ok_and(|s| parse_cgroup_procs_active(&s)));
+
+    let zui_kmod_loaded = Path::new("/sys/module/tb520fu_zui").exists()
+        || fs::read_to_string("/proc/modules")
+            .is_ok_and(|s| parse_proc_modules_has(&s, "tb520fu_zui"));
+
+    LinkAndContainerStatus {
+        usb_link_present,
+        usb_link_carrier,
+        usb_operstate,
+        lan_mouse_active,
+        lan_mouse_enabled,
+        clipd_active,
+        clipd_enabled,
+        output_filter,
+        peer_outputs,
+        waydroid_zui_unit_active,
+        waydroid_container_active,
+        waydroid_lxc_running,
+        zui_kmod_loaded,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uptime_meminfo_and_link_container_parsers_work_offline() {
+        // 构造样例：/proc/uptime 与 /proc/meminfo 解析
+        assert_eq!(parse_proc_uptime_secs("93784.92 512000.11\n"), Some(93_784));
+        assert_eq!(format_uptime_human(93_784), "1 天 2 小时 03 分");
+        assert!(parse_proc_uptime_secs("-1.0 0.0").is_none());
+
+        let mem = parse_proc_meminfo(
+            "MemTotal: 15843328 kB\nMemFree: 2148352 kB\nMemAvailable: 11264000 kB\nSwapTotal: 8388604 kB\nSwapFree: 8126464 kB\n",
+        )
+        .unwrap();
+        assert_eq!((mem.total_mib(), mem.available_mib()), (15_472, 11_000));
+
+        // 构造样例：并肩输出筛选、对端输出列表去重防注入、cgroup/kmod/usb0 检测
+        assert_eq!(parse_output_filter_raw("  DP-1 \n"), "DP-1");
+        assert_eq!(parse_output_filter_raw("DP-1; inject"), "all");
+        assert_eq!(
+            parse_lan_mouse_outputs_raw("# hdr\neDP-1 2560x1600\nDP-1 3840x2160\neDP-1 dup\nbad;x\n"),
+            vec!["eDP-1".to_string(), "DP-1".to_string()]
+        );
+        assert!(parse_cgroup_procs_active("\n1482\n"));
+        assert!(!parse_cgroup_procs_active("\n0\n"));
+        assert!(parse_proc_modules_has("tb520fu_zui 49152 0 - Live 0x0\n", "tb520fu_zui"));
+        assert!(!parse_proc_modules_has("tb520fu_zui_extra 16384 0\n", "tb520fu_zui"));
+
+        let tmp = std::env::temp_dir().join(format!("tb520fu_usb0_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(read_usb_net_link_from_dir(&tmp), (false, false, "absent".into()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("carrier"), "1\n").unwrap();
+        fs::write(tmp.join("operstate"), "up\n").unwrap();
+        assert_eq!(read_usb_net_link_from_dir(&tmp), (true, true, "up".into()));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

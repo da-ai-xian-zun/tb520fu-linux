@@ -1,3 +1,5 @@
+[English](gestures.en.md)
+
 # 触控与触控板手势
 
 本项目的桌面针对触摸屏和键盘保护套的触控板加了一组手势。窗口和工作区相关的手势来自 Niri 补丁（[`niri/patches/`](../niri/patches/)），顶栏、控制中心、锁屏和屏幕键盘的手势来自 [`desktop-rust/`](../desktop-rust/)。没有打补丁的原版 Niri 只有下文标注为 Niri 自带的那部分。

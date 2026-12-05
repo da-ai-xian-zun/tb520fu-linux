@@ -1,3 +1,5 @@
+[English](building.en.md)
+
 # 从源码构建
 
 仓库里的构建脚本是维护者自己用的，路径和变量写在各脚本开头，使用前请先改成自己的环境。本文说明每个部分怎么构建、要注意什么。
@@ -119,3 +121,5 @@ cargo build --release --target aarch64-unknown-linux-gnu
 ```
 
 交叉编译使用 `scripts/aarch64-linker.sh` 链接；如果需要 arm64 的系统库，把 sysroot 放在仓库根目录的 `.arm64-sysroot`（或用环境变量 `TB520FU_ARM64_SYSROOT_LIB` 指定）。安装见 [桌面](desktop.md)。
+
+`tb520fu-asr` 采用运行时 `dlopen` 加载 `libsherpa-onnx-c-api.so`，编译整个 workspace 与运行离线单测时无需预先安装语音识别 C 库；在平板上启用本地语音输入前，请运行 [`desktop-rust/crates/tb520fu-asr/scripts/fetch-model.sh`](../desktop-rust/crates/tb520fu-asr/scripts/fetch-model.sh) 下载模型权重（仓库本身不含任何模型二进制）。

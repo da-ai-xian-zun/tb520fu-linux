@@ -16,7 +16,9 @@
 echo 'deploy-daily.sh is DEPRECATED (Quickshell era). Restore from a btrfs backup instead.' >&2
 exit 1
 set -eu
+[ $# -ge 2 ] && [ -n "${1:-}" ] && [ -n "${2:-}" ] || { echo "Usage: $0 <target-root> <src-dir>" >&2; exit 1; }
 T=$(realpath "$1"); SRC=$(realpath "$2")
+[ "$T" != "/" ] || { echo "refusing target-root /" >&2; exit 1; }
 DESKDIR=$(realpath "$(dirname "$0")/../../desktop")   # shell, niri config, user units (in the repo)
 OVERLAY=$(realpath "$(dirname "$0")/../../daily-overlay")   # daily-system config: MACs, speaker protection
 [ -x "$T/usr/bin/apt-get" ] || { echo "no Debian root at $T" >&2; exit 1; }
@@ -95,12 +97,13 @@ ch depmod 7.3.3
 
 # daily-system config kept in the repo (factory Wi-Fi MAC .link + NM preserve, speaker high-pass and
 # 0 dB cap); the Bluetooth address goes into the device tree at kernel build (tools/kernel/set-bdaddr.sh)
-( cd "$OVERLAY" && find . -type d -exec install -d -m 755 "$T/{}" \; && find . -type f ! -name '*.in' -exec install -m 644 {} "$T/{}" \; )
+( cd "$OVERLAY" && find . -type d -exec install -d -m 755 "$T/{}" \; && find . -type f ! -name '*.in' ! -path './usr/local/sbin/*' ! -path './usr/local/bin/*' -exec install -m 644 {} "$T/{}" \; && find . -type f \( -path './usr/local/sbin/*' -o -path './usr/local/bin/*' \) -exec install -m 755 {} "$T/{}" \; )
 # Per-device values (device.conf.example): *.in templates get @WIFI_MAC@ filled in; without
 # a Wi-Fi MAC the .link is skipped and the driver picks a random address each boot.
 WIFI_MAC=${TB520FU_WIFI_MAC:-$(sed -n 's/^WIFI_MAC=//p' "$(dirname "$(realpath "$0")")/../../device.local.conf" 2>/dev/null | tr -d ' \r')}
 ( cd "$OVERLAY" && find . -type f -name '*.in' ) | while read -r f; do
 	if [ -n "$WIFI_MAC" ]; then
+		printf '%s' "$WIFI_MAC" | grep -Eq '^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$' || { echo "invalid WIFI_MAC: $WIFI_MAC" >&2; exit 1; }
 		sed "s/@WIFI_MAC@/$WIFI_MAC/g" "$OVERLAY/$f" > "$T/${f%.in}" && chmod 644 "$T/${f%.in}"
 	else
 		echo "   no WIFI_MAC in device.local.conf: skipping ${f%.in}" >&2

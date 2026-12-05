@@ -72,14 +72,21 @@ struct SwapchainSurface {
     framebuffers: Vec<vk::Framebuffer>,
     render_pass: vk::RenderPass,
     pipeline: vk::Pipeline,
-    image_avail: vk::Semaphore,
-    render_done: vk::Semaphore,
+    /// Per-swapchain-image render-finished semaphores: per Vulkan WSI spec, a present wait
+    /// semaphore is only guaranteed reusable once `vkAcquireNextImageKHR` returns that same image.
+    render_done: Vec<vk::Semaphore>,
+    /// Last `(wsi_ring_idx, submit_seq)` that rendered to each swapchain image.
+    image_in_flight: Vec<Option<(usize, u64)>>,
 }
 
 #[allow(dead_code)]
 struct WsiFrameSlot {
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
+    /// Acquire semaphore owned by this ring slot; safe to reuse once `fence` has signaled.
+    image_avail: vk::Semaphore,
+    /// Monotonic submission id associated with the latest `fence` submit (0 = never submitted).
+    submit_seq: u64,
     globals_buf: GpuBuffer,
     instance_buf: GpuBuffer,
     desc_set: vk::DescriptorSet,
@@ -112,6 +119,7 @@ pub struct VkRenderer {
     fence: vk::Fence,
     wsi_ring: Vec<WsiFrameSlot>,
     wsi_ring_cursor: usize,
+    wsi_submit_seq: u64,
 
     sampler_linear: vk::Sampler,
     uber_vs: vk::ShaderModule,
@@ -566,6 +574,9 @@ impl VkRenderer {
                         None,
                     )
                     .map_err(|e| e.to_string())?;
+                let rimage_avail = device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                    .map_err(|e| e.to_string())?;
                 let rglobals = Self::alloc_host_buffer(
                     &device,
                     &mem_props,
@@ -581,6 +592,8 @@ impl VkRenderer {
                 wsi_ring.push(WsiFrameSlot {
                     cmd_buf: ring_cmd_bufs[i],
                     fence: rfence,
+                    image_avail: rimage_avail,
+                    submit_seq: 0,
                     globals_buf: rglobals,
                     instance_buf: rinstances,
                     desc_set: ring_desc_sets[i],
@@ -676,6 +689,7 @@ impl VkRenderer {
                 fence,
                 wsi_ring,
                 wsi_ring_cursor: 0,
+                wsi_submit_seq: 0,
                 sampler_linear,
                 uber_vs,
                 uber_fs,
@@ -770,20 +784,31 @@ impl VkRenderer {
         })
         .ok_or("no host-visible memory type")?;
 
-        let memory = device
-            .allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(mem_idx),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        device
-            .bind_buffer_memory(buffer, memory, 0)
-            .map_err(|e| e.to_string())?;
-        let mapped = device
-            .map_memory(memory, 0, size as u64, vk::MemoryMapFlags::empty())
-            .map_err(|e| e.to_string())? as *mut u8;
+        let memory = match device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_idx),
+            None,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                device.destroy_buffer(buffer, None);
+                return Err(e.to_string());
+            }
+        };
+        if let Err(e) = device.bind_buffer_memory(buffer, memory, 0) {
+            device.free_memory(memory, None);
+            device.destroy_buffer(buffer, None);
+            return Err(e.to_string());
+        }
+        let mapped = match device.map_memory(memory, 0, size as u64, vk::MemoryMapFlags::empty()) {
+            Ok(p) => p as *mut u8,
+            Err(e) => {
+                device.free_memory(memory, None);
+                device.destroy_buffer(buffer, None);
+                return Err(e.to_string());
+            }
+        };
         Ok(GpuBuffer {
             buffer,
             memory,
@@ -827,33 +852,44 @@ impl VkRenderer {
         )
         .or_else(|| Self::find_memory_type(mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::empty()))
         .ok_or("no image memory type")?;
-        let memory = device
-            .allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(mem_idx),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        device
-            .bind_image_memory(image, memory, 0)
-            .map_err(|e| e.to_string())?;
-        let view = device
-            .create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(format)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    }),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
+        let memory = match device.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_idx),
+            None,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                device.destroy_image(image, None);
+                return Err(e.to_string());
+            }
+        };
+        if let Err(e) = device.bind_image_memory(image, memory, 0) {
+            device.free_memory(memory, None);
+            device.destroy_image(image, None);
+            return Err(e.to_string());
+        }
+        let view = match device.create_image_view(
+            &vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                }),
+            None,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                device.free_memory(memory, None);
+                device.destroy_image(image, None);
+                return Err(e.to_string());
+            }
+        };
         Ok(GpuImage {
             image,
             memory,
@@ -1703,9 +1739,13 @@ impl VkRenderer {
 
         // 1. Optional full-res photo/wallpaper slot update (id == 1 means draw raw wallpaper!)
         if let Some((pid, pw, ph, pixels)) = photo_req {
-            if pid != self.photo_uploaded_id && pw > 0 && ph > 0 && pixels.len() == (pw * ph * 4) as usize {
+            let expected_bytes = (pw as usize)
+                .checked_mul(ph as usize)
+                .and_then(|px| px.checked_mul(4));
+            if pid != self.photo_uploaded_id && pw > 0 && ph > 0 && expected_bytes == Some(pixels.len()) {
                 let mem_props = self.instance.get_physical_device_memory_properties(self.phys_dev);
                 if self.tex_photo.width != pw || self.tex_photo.height != ph {
+                    self.wait_all_wsi_fences();
                     let new_img = Self::alloc_image(
                         &self.device,
                         &mem_props,
@@ -1928,18 +1968,21 @@ impl VkRenderer {
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
         )?;
-        let fb = self
-            .device
-            .create_framebuffer(
-                &vk::FramebufferCreateInfo::default()
-                    .render_pass(self.offscreen_rp)
-                    .attachments(std::slice::from_ref(&img.view))
-                    .width(w)
-                    .height(h)
-                    .layers(1),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
+        let fb = match self.device.create_framebuffer(
+            &vk::FramebufferCreateInfo::default()
+                .render_pass(self.offscreen_rp)
+                .attachments(std::slice::from_ref(&img.view))
+                .width(w)
+                .height(h)
+                .layers(1),
+            None,
+        ) {
+            Ok(fb) => fb,
+            Err(e) => {
+                self.destroy_image(&img);
+                return Err(e.to_string());
+            }
+        };
         self.offscreen_target = Some((img, fb));
         Ok(())
     }
@@ -1973,18 +2016,21 @@ impl VkRenderer {
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
         )?;
-        let new_fb = self
-            .device
-            .create_framebuffer(
-                &vk::FramebufferCreateInfo::default()
-                    .render_pass(self.cache_rp)
-                    .attachments(std::slice::from_ref(&new_img.view))
-                    .width(w)
-                    .height(h)
-                    .layers(1),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
+        let new_fb = match self.device.create_framebuffer(
+            &vk::FramebufferCreateInfo::default()
+                .render_pass(self.cache_rp)
+                .attachments(std::slice::from_ref(&new_img.view))
+                .width(w)
+                .height(h)
+                .layers(1),
+            None,
+        ) {
+            Ok(fb) => fb,
+            Err(e) => {
+                self.destroy_image(&new_img);
+                return Err(e.to_string());
+            }
+        };
         self.device.destroy_framebuffer(self.cache_fb, None);
         self.destroy_image(&self.tex_cache);
         self.tex_cache = new_img;
@@ -2081,7 +2127,7 @@ impl VkRenderer {
 
     /// Pre-allocate a Wayland WSI swapchain before the surface is mapped so the first interactive
     /// gesture incurs `0.0 ms` swapchain/DMA-BUF creation cost.
-    pub fn prewarm_wsi_swapchain(
+    pub(crate) fn prewarm_wsi_swapchain(
         &mut self,
         surf_id: SurfaceId,
         wl_display_ptr: *mut c_void,
@@ -2145,8 +2191,14 @@ impl VkRenderer {
         wallpaper_phys: [f32; 2],
         instances: &[SdfInstance],
     ) -> Result<&[u8], String> {
+        if phys_w == 0 || phys_h == 0 {
+            return Err("zero offscreen extent".into());
+        }
         unsafe {
-            let needed = (phys_w as usize) * (phys_h as usize) * 4;
+            let needed = (phys_w as usize)
+                .checked_mul(phys_h as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or("offscreen dimensions overflow")?;
             if needed > self.staging_buf.size {
                 return Err("frame exceeds staging buffer capacity".into());
             }
@@ -2267,7 +2319,7 @@ impl VkRenderer {
     /// Uses a 4-slot frame ring (`wsi_ring`) so multiple layer surfaces presenting in the same vblank
     /// never wait on each other's GPU fences, and fuses any queued `tex_cache` bake into a single GPU submit!
     #[allow(clippy::too_many_arguments)]
-    pub fn present_wayland_wsi(
+    pub(crate) fn present_wayland_wsi(
         &mut self,
         surf_id: SurfaceId,
         wl_display_ptr: *mut c_void,
@@ -2309,6 +2361,7 @@ impl VkRenderer {
             self.wsi_ring_cursor = self.wsi_ring_cursor.wrapping_add(1);
             let slot_cmd = self.wsi_ring[ring_idx].cmd_buf;
             let slot_fence = self.wsi_ring[ring_idx].fence;
+            let slot_image_avail = self.wsi_ring[ring_idx].image_avail;
             let slot_desc = self.wsi_ring[ring_idx].desc_set;
             let slot_globals_ptr = self.wsi_ring[ring_idx].globals_buf.mapped;
             let slot_inst_ptr = self.wsi_ring[ring_idx].instance_buf.mapped;
@@ -2353,23 +2406,52 @@ impl VkRenderer {
                 );
             }
 
-            let sc_ext = self.swapchain_ext.as_ref().ok_or("no swapchain ext")?;
-            let ws = self.wsi_surfaces.get(&surf_id).ok_or("missing wsi surface")?;
-
             let t_acq = crate::perf::start();
-            let (img_idx, _) = match sc_ext.acquire_next_image(
-                ws.swapchain,
-                100_000_000, // 100ms
-                ws.image_avail,
-                vk::Fence::null(),
-            ) {
+            let acquire_res = {
+                let sc_ext = self.swapchain_ext.as_ref().ok_or("no swapchain ext")?;
+                let ws = self.wsi_surfaces.get(&surf_id).ok_or("missing wsi surface")?;
+                sc_ext.acquire_next_image(
+                    ws.swapchain,
+                    100_000_000, // 100ms
+                    slot_image_avail,
+                    vk::Fence::null(),
+                )
+            };
+            let (img_idx, _) = match acquire_res {
                 Ok(pair) => pair,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    if let Some(pc) = inline_cache {
-                        let _ = self.execute_cache_pass_sync(&pc);
-                    }
+                    // Rebuild out-of-date swapchain once inline so transient mode/scale changes
+                    // never permanently kick this surface off Vulkan WSI onto CPU SHM.
                     self.destroy_wsi_surface(surf_id);
-                    return Err("swapchain out of date".into());
+                    if let Err(e) = self.ensure_wsi_swapchain(
+                        surf_id,
+                        wl_display_ptr,
+                        wl_surface_ptr,
+                        phys_w,
+                        phys_h,
+                    ) {
+                        if let Some(pc) = inline_cache {
+                            let _ = self.execute_cache_pass_sync(&pc);
+                        }
+                        return Err(e);
+                    }
+                    let sc_ext = self.swapchain_ext.as_ref().ok_or("no swapchain ext")?;
+                    let ws = self.wsi_surfaces.get(&surf_id).ok_or("missing wsi surface")?;
+                    match sc_ext.acquire_next_image(
+                        ws.swapchain,
+                        100_000_000,
+                        slot_image_avail,
+                        vk::Fence::null(),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            if let Some(pc) = inline_cache {
+                                let _ = self.execute_cache_pass_sync(&pc);
+                            }
+                            self.destroy_wsi_surface(surf_id);
+                            return Err(format!("acquire_next_image (after rebuild): {e}"));
+                        }
+                    }
                 }
                 Err(e) => {
                     if let Some(pc) = inline_cache {
@@ -2379,6 +2461,20 @@ impl VkRenderer {
                 }
             };
             crate::perf::end("  vk.acquire", t_acq);
+
+            let prev_in_flight = self
+                .wsi_surfaces
+                .get(&surf_id)
+                .and_then(|ws| ws.image_in_flight.get(img_idx as usize).copied().flatten());
+            if let Some((prev_ring, prev_seq)) = prev_in_flight {
+                if prev_ring != ring_idx
+                    && prev_ring < self.wsi_ring.len()
+                    && self.wsi_ring[prev_ring].submit_seq == prev_seq
+                {
+                    let prev_fence = self.wsi_ring[prev_ring].fence;
+                    let _ = self.device.wait_for_fences(&[prev_fence], true, u64::MAX);
+                }
+            }
 
             let ca = (clear.a as f32) / 255.0;
             let clear_val = [vk::ClearValue {
@@ -2392,27 +2488,38 @@ impl VkRenderer {
                 },
             }];
 
-            let fb = ws.framebuffers[img_idx as usize];
-            let rp = ws.render_pass;
-            let pipe = ws.pipeline;
-            let extent = ws.extent;
-            let wait_sem = ws.image_avail;
-            let sig_sem = ws.render_done;
-            let swapchain = ws.swapchain;
-
-            self.device
-                .reset_fences(&[slot_fence])
-                .map_err(|e| e.to_string())?;
-            self.device
-                .reset_command_buffer(slot_cmd, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| e.to_string())?;
-            self.device
-                .begin_command_buffer(
-                    slot_cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            let (fb, rp, pipe, extent, sig_sem, swapchain) = {
+                let ws = self.wsi_surfaces.get(&surf_id).ok_or("missing wsi surface")?;
+                (
+                    ws.framebuffers[img_idx as usize],
+                    ws.render_pass,
+                    ws.pipeline,
+                    ws.extent,
+                    ws.render_done[img_idx as usize],
+                    ws.swapchain,
                 )
-                .map_err(|e| e.to_string())?;
+            };
+            let wait_sem = slot_image_avail;
+
+            if let Err(e) = self
+                .device
+                .reset_command_buffer(slot_cmd, vk::CommandBufferResetFlags::empty())
+                .and_then(|_| {
+                    self.device.begin_command_buffer(
+                        slot_cmd,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )
+                })
+            {
+                if let Some(pc) = inline_cache {
+                    if self.execute_cache_pass_sync(&pc).is_err() {
+                        self.cache_valid_key = 0;
+                    }
+                }
+                self.recover_aborted_wsi_acquire(surf_id, ring_idx);
+                return Err(e.to_string());
+            }
 
             // Optional fused `tex_cache` pass right before swapchain pass (`0` extra submit, `0` CPU wait!)
             if let Some(ref pc) = inline_cache {
@@ -2549,9 +2656,25 @@ impl VkRenderer {
                     .cmd_draw(slot_cmd, 6, count as u32, 0, cache_count as u32);
             }
             self.device.cmd_end_render_pass(slot_cmd);
-            self.device
-                .end_command_buffer(slot_cmd)
-                .map_err(|e| e.to_string())?;
+            if let Err(e) = self.device.end_command_buffer(slot_cmd) {
+                if let Some(pc) = inline_cache {
+                    if self.execute_cache_pass_sync(&pc).is_err() {
+                        self.cache_valid_key = 0;
+                    }
+                }
+                self.recover_aborted_wsi_acquire(surf_id, ring_idx);
+                return Err(e.to_string());
+            }
+
+            if let Err(e) = self.device.reset_fences(&[slot_fence]) {
+                if let Some(pc) = inline_cache {
+                    if self.execute_cache_pass_sync(&pc).is_err() {
+                        self.cache_valid_key = 0;
+                    }
+                }
+                self.recover_aborted_wsi_acquire(surf_id, ring_idx);
+                return Err(e.to_string());
+            }
 
             let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
             let submits = [vk::SubmitInfo::default()
@@ -2559,9 +2682,30 @@ impl VkRenderer {
                 .wait_dst_stage_mask(&wait_stages)
                 .command_buffers(std::slice::from_ref(&slot_cmd))
                 .signal_semaphores(std::slice::from_ref(&sig_sem))];
-            self.device
-                .queue_submit(self.queue, &submits, slot_fence)
-                .map_err(|e| e.to_string())?;
+            let next_seq = self.wsi_submit_seq.wrapping_add(1).max(1);
+            if let Err(e) = self.device.queue_submit(self.queue, &submits, slot_fence) {
+                if let Some(pc) = inline_cache {
+                    if self.execute_cache_pass_sync(&pc).is_err() {
+                        self.cache_valid_key = 0;
+                    }
+                }
+                self.recover_aborted_wsi_acquire(surf_id, ring_idx);
+                if let Ok(fresh_fence) = self.device.create_fence(
+                    &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                    None,
+                ) {
+                    self.device.destroy_fence(slot_fence, None);
+                    self.wsi_ring[ring_idx].fence = fresh_fence;
+                }
+                return Err(e.to_string());
+            }
+            self.wsi_submit_seq = next_seq;
+            self.wsi_ring[ring_idx].submit_seq = next_seq;
+            if let Some(ws) = self.wsi_surfaces.get_mut(&surf_id) {
+                if let Some(slot_ref) = ws.image_in_flight.get_mut(img_idx as usize) {
+                    *slot_ref = Some((ring_idx, next_seq));
+                }
+            }
 
             let indices = [img_idx];
             let swaps = [swapchain];
@@ -2570,8 +2714,15 @@ impl VkRenderer {
                 .swapchains(&swaps)
                 .image_indices(&indices);
             let t_pres = crate::perf::start();
-            let _ = sc_ext.queue_present(self.queue, &pres_info);
+            let pres_res = self
+                .swapchain_ext
+                .as_ref()
+                .ok_or("no swapchain ext")?
+                .queue_present(self.queue, &pres_info);
             crate::perf::end("  vk.queue_present", t_pres);
+            if matches!(pres_res, Err(vk::Result::ERROR_OUT_OF_DATE_KHR)) {
+                self.destroy_wsi_surface(surf_id);
+            }
             if crate::perf::enabled() {
                 crate::perf::gauge(&format!("instances[{surf_id}]"), count as u64);
                 let target_px = (phys_w as f64) * (phys_h as f64);
@@ -2625,8 +2776,9 @@ impl VkRenderer {
             for v in old.views {
                 self.device.destroy_image_view(v, None);
             }
-            self.device.destroy_semaphore(old.image_avail, None);
-            self.device.destroy_semaphore(old.render_done, None);
+            for sem in old.render_done {
+                self.device.destroy_semaphore(sem, None);
+            }
             sc_ext.destroy_swapchain(old.swapchain, None);
             old.surface_khr
         });
@@ -2650,13 +2802,21 @@ impl VkRenderer {
             }
         };
 
-        let caps = surf_ext
-            .get_physical_device_surface_capabilities(self.phys_dev, surface_khr)
-            .map_err(|e| e.to_string())?;
-        let formats = surf_ext
-            .get_physical_device_surface_formats(self.phys_dev, surface_khr)
-            .map_err(|e| e.to_string())?;
-        let chosen_fmt = formats
+        let caps = match surf_ext.get_physical_device_surface_capabilities(self.phys_dev, surface_khr) {
+            Ok(c) => c,
+            Err(e) => {
+                surf_ext.destroy_surface(surface_khr, None);
+                return Err(e.to_string());
+            }
+        };
+        let formats = match surf_ext.get_physical_device_surface_formats(self.phys_dev, surface_khr) {
+            Ok(f) => f,
+            Err(e) => {
+                surf_ext.destroy_surface(surface_khr, None);
+                return Err(e.to_string());
+            }
+        };
+        let Some(chosen_fmt) = formats
             .iter()
             .find(|f| {
                 f.format == vk::Format::B8G8R8A8_UNORM
@@ -2664,7 +2824,26 @@ impl VkRenderer {
             })
             .or_else(|| formats.iter().find(|f| f.format == vk::Format::R8G8B8A8_UNORM))
             .copied()
-            .ok_or("no UNORM swapchain format")?;
+        else {
+            surf_ext.destroy_surface(surface_khr, None);
+            return Err("no UNORM swapchain format".into());
+        };
+
+        let swap_ext = if caps.current_extent.width != u32::MAX {
+            vk::Extent2D {
+                width: caps.current_extent.width.max(1),
+                height: caps.current_extent.height.max(1),
+            }
+        } else {
+            let min_w = caps.min_image_extent.width.max(1);
+            let max_w = caps.max_image_extent.width.max(min_w);
+            let min_h = caps.min_image_extent.height.max(1);
+            let max_h = caps.max_image_extent.height.max(min_h);
+            vk::Extent2D {
+                width: target_ext.width.clamp(min_w, max_w),
+                height: target_ext.height.clamp(min_h, max_h),
+            }
+        };
 
         let comp_alpha = if caps
             .supported_composite_alpha
@@ -2702,7 +2881,7 @@ impl VkRenderer {
             .min_image_count(img_count)
             .image_format(chosen_fmt.format)
             .image_color_space(chosen_fmt.color_space)
-            .image_extent(target_ext)
+            .image_extent(swap_ext)
             .image_array_layers(1)
             .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
@@ -2711,79 +2890,140 @@ impl VkRenderer {
             .present_mode(present_mode)
             .clipped(true);
 
-        let swapchain = sc_ext
-            .create_swapchain(&sc_ci, None)
-            .map_err(|e| format!("create_swapchain: {e}"))?;
-        let images = sc_ext
-            .get_swapchain_images(swapchain)
-            .map_err(|e| e.to_string())?;
+        let swapchain = match sc_ext.create_swapchain(&sc_ci, None) {
+            Ok(sc) => sc,
+            Err(e) => {
+                surf_ext.destroy_surface(surface_khr, None);
+                return Err(format!("create_swapchain: {e}"));
+            }
+        };
+        let images = match sc_ext.get_swapchain_images(swapchain) {
+            Ok(imgs) => imgs,
+            Err(e) => {
+                sc_ext.destroy_swapchain(swapchain, None);
+                surf_ext.destroy_surface(surface_khr, None);
+                return Err(e.to_string());
+            }
+        };
 
         let (render_pass, pipeline) = match self.wsi_pipes.get(&chosen_fmt.format) {
             Some(&pair) => pair,
             None => {
-                let render_pass = Self::create_render_pass(
+                let render_pass = match Self::create_render_pass(
                     &self.device,
                     chosen_fmt.format,
                     vk::ImageLayout::PRESENT_SRC_KHR,
                     true,
-                )?;
-                let pipeline = Self::create_uber_pipeline(
+                ) {
+                    Ok(rp) => rp,
+                    Err(e) => {
+                        sc_ext.destroy_swapchain(swapchain, None);
+                        surf_ext.destroy_surface(surface_khr, None);
+                        return Err(e);
+                    }
+                };
+                let pipeline = match Self::create_uber_pipeline(
                     &self.device,
                     self.uber_pipe_layout,
                     render_pass,
                     self.uber_vs,
                     self.uber_fs,
                     true,
-                )?;
+                ) {
+                    Ok(pipe) => pipe,
+                    Err(e) => {
+                        self.device.destroy_render_pass(render_pass, None);
+                        sc_ext.destroy_swapchain(swapchain, None);
+                        surf_ext.destroy_surface(surface_khr, None);
+                        return Err(e);
+                    }
+                };
                 self.wsi_pipes.insert(chosen_fmt.format, (render_pass, pipeline));
                 (render_pass, pipeline)
             }
         };
 
-        let mut views = Vec::with_capacity(images.len());
-        let mut framebuffers = Vec::with_capacity(images.len());
+        let mut views: Vec<vk::ImageView> = Vec::with_capacity(images.len());
+        let mut framebuffers: Vec<vk::Framebuffer> = Vec::with_capacity(images.len());
         for &img in &images {
-            let v = self
-                .device
-                .create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(img)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(chosen_fmt.format)
-                        .subresource_range(vk::ImageSubresourceRange {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            base_mip_level: 0,
-                            level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        }),
-                    None,
-                )
-                .map_err(|e| e.to_string())?;
-            let fb = self
-                .device
-                .create_framebuffer(
-                    &vk::FramebufferCreateInfo::default()
-                        .render_pass(render_pass)
-                        .attachments(std::slice::from_ref(&v))
-                        .width(target_ext.width)
-                        .height(target_ext.height)
-                        .layers(1),
-                    None,
-                )
-                .map_err(|e| e.to_string())?;
+            let v = match self.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(img)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(chosen_fmt.format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                None,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    for fb in framebuffers {
+                        self.device.destroy_framebuffer(fb, None);
+                    }
+                    for ov in views {
+                        self.device.destroy_image_view(ov, None);
+                    }
+                    sc_ext.destroy_swapchain(swapchain, None);
+                    surf_ext.destroy_surface(surface_khr, None);
+                    return Err(e.to_string());
+                }
+            };
+            let fb = match self.device.create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(render_pass)
+                    .attachments(std::slice::from_ref(&v))
+                    .width(swap_ext.width)
+                    .height(swap_ext.height)
+                    .layers(1),
+                None,
+            ) {
+                Ok(fb) => fb,
+                Err(e) => {
+                    self.device.destroy_image_view(v, None);
+                    for fb in framebuffers {
+                        self.device.destroy_framebuffer(fb, None);
+                    }
+                    for ov in views {
+                        self.device.destroy_image_view(ov, None);
+                    }
+                    sc_ext.destroy_swapchain(swapchain, None);
+                    surf_ext.destroy_surface(surface_khr, None);
+                    return Err(e.to_string());
+                }
+            };
             views.push(v);
             framebuffers.push(fb);
         }
 
-        let image_avail = self
-            .device
-            .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-            .map_err(|e| e.to_string())?;
-        let render_done = self
-            .device
-            .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-            .map_err(|e| e.to_string())?;
+        let mut render_done = Vec::with_capacity(images.len());
+        for _ in 0..images.len() {
+            match self
+                .device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+            {
+                Ok(sem) => render_done.push(sem),
+                Err(e) => {
+                    for sem in render_done {
+                        self.device.destroy_semaphore(sem, None);
+                    }
+                    for fb in framebuffers {
+                        self.device.destroy_framebuffer(fb, None);
+                    }
+                    for ov in views {
+                        self.device.destroy_image_view(ov, None);
+                    }
+                    sc_ext.destroy_swapchain(swapchain, None);
+                    surf_ext.destroy_surface(surface_khr, None);
+                    return Err(e.to_string());
+                }
+            }
+        }
+        let image_in_flight = vec![None; images.len()];
 
         self.wsi_surfaces.insert(
             surf_id,
@@ -2791,17 +3031,29 @@ impl VkRenderer {
                 surface_khr,
                 swapchain,
                 format: chosen_fmt.format,
-                extent: target_ext,
+                extent: swap_ext,
                 images,
                 views,
                 framebuffers,
                 render_pass,
                 pipeline,
-                image_avail,
                 render_done,
+                image_in_flight,
             },
         );
         Ok(())
+    }
+
+    unsafe fn recover_aborted_wsi_acquire(&mut self, surf_id: SurfaceId, ring_idx: usize) {
+        self.destroy_wsi_surface(surf_id);
+        let _ = self.device.device_wait_idle();
+        if let Ok(fresh_sem) = self
+            .device
+            .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+        {
+            let old_sem = std::mem::replace(&mut self.wsi_ring[ring_idx].image_avail, fresh_sem);
+            self.device.destroy_semaphore(old_sem, None);
+        }
     }
 
     pub fn destroy_wsi_surface(&mut self, surf_id: SurfaceId) {
@@ -2814,8 +3066,9 @@ impl VkRenderer {
                 for v in old.views {
                     self.device.destroy_image_view(v, None);
                 }
-                self.device.destroy_semaphore(old.image_avail, None);
-                self.device.destroy_semaphore(old.render_done, None);
+                for sem in old.render_done {
+                    self.device.destroy_semaphore(sem, None);
+                }
                 if let Some(sc_ext) = &self.swapchain_ext {
                     sc_ext.destroy_swapchain(old.swapchain, None);
                 }

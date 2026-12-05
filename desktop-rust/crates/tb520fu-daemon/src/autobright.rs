@@ -73,31 +73,37 @@ impl Default for AutoBrightConf {
 
 impl AutoBrightConf {
     pub fn load() -> Self {
-        fs::read_to_string(CONF_PATH)
+        let mut conf: Self = fs::read_to_string(CONF_PATH)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        conf.factor = clamp_factor(conf.factor);
+        conf
     }
 
     pub fn save(&self) {
         static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let p = Path::new(CONF_PATH);
+        if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return;
+        }
         if let Some(parent) = p.parent() {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(s) = serde_json::to_string_pretty(self) {
             let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tmp = PathBuf::from(format!("{CONF_PATH}.tmp.{}.{seq}", std::process::id()));
-            if fs::write(&tmp, s).is_ok() {
-                if fs::rename(&tmp, p).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                }
+            if fs::write(&tmp, s).is_ok() && fs::rename(&tmp, p).is_err() {
+                let _ = fs::remove_file(&tmp);
             }
         }
     }
 }
 
 pub fn curve(lux: f64) -> f64 {
+    if !lux.is_finite() {
+        return CURVE[0].1;
+    }
     let x = (lux.max(0.0) + 1.0).log10();
     let pts = CURVE.map(|(l, f)| ((l + 1.0).log10(), f));
     if x <= pts[0].0 {
@@ -114,7 +120,11 @@ pub fn curve(lux: f64) -> f64 {
 
 #[inline]
 fn clamp_factor(f: f64) -> f64 {
-    f.clamp(0.25, 8.0)
+    if f.is_finite() {
+        f.clamp(0.25, 8.0)
+    } else {
+        1.0
+    }
 }
 
 pub fn read_max_brightness() -> i64 {
@@ -333,6 +343,9 @@ fn load_hbm_policy(now_s: f64) -> HbmPolicy {
 fn save_hbm_policy(pol: &HbmPolicy, now_s: f64) {
     static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let p = Path::new(HBM_BUDGET_PATH);
+    if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -344,10 +357,8 @@ fn save_hbm_policy(pol: &HbmPolicy, now_s: f64) {
     if let Ok(s) = serde_json::to_string(&payload) {
         let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = PathBuf::from(format!("{HBM_BUDGET_PATH}.tmp.{}.{seq}", std::process::id()));
-        if fs::write(&tmp, s).is_ok() {
-            if fs::rename(&tmp, p).is_err() {
-                let _ = fs::remove_file(&tmp);
-            }
+        if fs::write(&tmp, s).is_ok() && fs::rename(&tmp, p).is_err() {
+            let _ = fs::remove_file(&tmp);
         }
     }
 }
@@ -399,9 +410,23 @@ impl HbmPolicy {
     }
 
     fn prune_and_account(&mut self, now_s: f64) {
-        let dt = (now_s - self.last_tick_s).clamp(0.0, 10.0);
+        if !now_s.is_finite() {
+            return;
+        }
+        let dt = if self.last_tick_s.is_finite() {
+            (now_s - self.last_tick_s).clamp(0.0, 10.0)
+        } else {
+            0.0
+        };
         self.last_tick_s = now_s;
         if self.applied_level > 0 && dt > 0.0 {
+            if self.history.len() >= 1024 {
+                if let (Some((_, d0)), Some((e1, d1))) =
+                    (self.history.pop_front(), self.history.pop_front())
+                {
+                    self.history.push_front((e1, d0 + d1));
+                }
+            }
             self.history.push_back((now_s, dt));
         }
         let cutoff = now_s - HBM_WINDOW_S;
@@ -461,11 +486,13 @@ impl HbmPolicy {
                 if now_s - since >= 2.5 {
                     self.als_level = if lux >= 22_000.0 { 2 } else { 1 };
                 }
+            } else if self.als_level == 0 {
+                self.als_hi_since = None;
             }
         }
 
-        // Thermal hysteresis
-        if bat_temp_c >= 43.5 {
+        // Thermal hysteresis (fail-closed to 0 if sensor value is non-finite)
+        if !bat_temp_c.is_finite() || !now_s.is_finite() || bat_temp_c >= 43.5 {
             self.thermal_cap = 0;
         } else if bat_temp_c >= 41.5 {
             self.thermal_cap = self.thermal_cap.min(1);
@@ -510,6 +537,34 @@ impl HbmPolicy {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod fix01_autobright_tests {
+    use super::*;
+
+    #[test]
+    fn hbm_policy_fails_closed_on_nan_temp_and_nonfinite_clock() {
+        let mut pol = HbmPolicy::new(10.0);
+        pol.set_edr(2);
+        assert_eq!(pol.eval(true, 2, 35.0, 10.0), Some(2));
+        assert_eq!(pol.eval(true, 2, f64::NAN, 11.0), Some(0));
+        assert_eq!(pol.thermal_cap, 0);
+        assert_eq!(pol.eval(true, 2, 35.0, f64::NAN), None);
+        assert_eq!(pol.applied_level, 0);
+    }
+
+    #[test]
+    fn curve_and_owner_choice_clamp_nonfinite_and_zero_raw() {
+        assert!((curve(f64::NAN) - 0.015).abs() < 1e-9);
+        assert!((curve(f64::INFINITY) - 0.015).abs() < 1e-9);
+        let mut core = AutoBrightCore::new(&AutoBrightConf::default(), 2047, true, 0.0);
+        core.on_reading(200.0, Some(300), 1.0);
+        let _ = core.learn_owner_choice(0);
+        assert_eq!(core.last_set_raw, Some(1));
+        let _ = core.learn_owner_choice(99_999);
+        assert_eq!(core.last_set_raw, Some(2047));
     }
 }
 
@@ -744,6 +799,9 @@ impl AutoBrightCore {
     }
 
     pub fn on_reading(&mut self, lux: f64, cur_raw: Option<i64>, now: f64) {
+        if !lux.is_finite() || lux < 0.0 {
+            return;
+        }
         let dt = (now - self.last_t).max(0.0);
         self.last_t = now;
         self.ema = Some(match self.ema {
@@ -766,6 +824,9 @@ impl AutoBrightCore {
         now: f64,
         claim_age_s: f64,
     ) -> bool {
+        if !lux.is_finite() || lux < 0.0 {
+            return false;
+        }
         if self.ema.is_none() && lux <= 0.01 && claim_age_s < ALS_CLAIM_ZERO_SETTLE_S {
             return false;
         }
@@ -791,10 +852,12 @@ impl AutoBrightCore {
     /// Called when the user drags the brightness slider (via IPC or external sysfs write).
     /// Returns `Some(new_factor)` if `factor` changed enough to persist!
     pub fn learn_owner_choice(&mut self, new_raw: i64) -> Option<f64> {
+        let max = self.max.max(1);
+        let clamped_raw = new_raw.clamp(1, max);
         self.ramp.clear();
-        self.last_set_raw = Some(new_raw);
+        self.last_set_raw = Some(clamped_raw);
         let ema = self.ema?.max(0.0);
-        let f = clamp_factor((new_raw as f64 / self.max as f64) / curve(ema).max(1e-3));
+        let f = clamp_factor((clamped_raw as f64 / max as f64) / curve(ema).max(1e-3));
         self.ref_lux = Some(ema);
         self.out_since = None;
         if (f - self.factor).abs() > 0.02 {
@@ -1255,5 +1318,145 @@ mod tests {
         for other in ["cpuss0-thermal", "qcom-battmgr-bat", "gpu-thermal", ""] {
             assert!(!is_skin_thermal_zone_type(other), "should ignore {other:?}");
         }
+    }
+
+    #[test]
+    fn g7_als_nan_sample_ignored_and_clamp_factor_finite() {
+        let conf = AutoBrightConf {
+            enabled: true,
+            factor: 1.0,
+        };
+        let mut core = AutoBrightCore::new(&conf, 2047, true, 0.0);
+        core.on_reading(300.0, Some(500), 1.0);
+        let ema_before = core.ema.unwrap();
+        assert!(ema_before.is_finite());
+
+        // Malformed D-Bus NaN / Inf / negative lux must be dropped without poisoning EMA.
+        core.on_reading(f64::NAN, Some(500), 2.0);
+        core.on_reading(f64::INFINITY, Some(500), 3.0);
+        core.on_reading(-5.0, Some(500), 4.0);
+        assert_eq!(core.ema, Some(ema_before));
+        assert!(!core.on_claimed_reading(f64::NAN, Some(500), 5.0, 10.0));
+
+        // Subsequent valid daylight reading adapts normally.
+        core.on_reading(5000.0, Some(500), 10.0);
+        assert!(core.ema.unwrap().is_finite() && core.ema.unwrap() > ema_before);
+
+        let bad_conf = AutoBrightConf {
+            enabled: true,
+            factor: f64::NAN,
+        };
+        let bad_core = AutoBrightCore::new(&bad_conf, 2047, true, 0.0);
+        assert_eq!(bad_core.factor, 1.0);
+        assert!(bad_core.target_frac(300.0).is_finite());
+    }
+
+    #[test]
+    fn g31_curve_monotonic_and_clamps_negative_lux() {
+        assert!((curve(-100.0) - 0.015).abs() < 1e-6);
+        assert!((curve(0.0) - 0.015).abs() < 1e-6);
+        assert!((curve(5000.0) - 1.0).abs() < 1e-6);
+        assert!((curve(25_000.0) - 1.0).abs() < 1e-6);
+        let mut prev = curve(0.0);
+        for lux in [1.0, 5.0, 15.0, 40.0, 100.0, 180.0, 400.0, 1000.0, 2000.0, 5000.0] {
+            let cur = curve(lux);
+            assert!(cur >= prev, "curve non-monotonic at {lux}");
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn g31_hbm_gains_match_ktz8866_current_table() {
+        assert!((hbm_gain_for_level(0) - 1.0).abs() < 1e-9);
+        assert!((hbm_gain_for_level(1) - (25.2 / 20.4)).abs() < 1e-9);
+        assert!((hbm_gain_for_level(2) - (28.4 / 20.4)).abs() < 1e-9);
+        assert!((hbm_gain_for_level(99) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn g31_hbm_als_sunlight_debounce_and_hysteresis_band() {
+        let mut pol = HbmPolicy::new(10.0);
+        pol.update_als(true, Some(12_000.0));
+        assert_eq!(pol.eval(true, 2, 34.0, 10.0), None);
+        // Under 2.5s hold: stays at 0
+        assert_eq!(pol.eval(true, 2, 34.0, 12.0), None);
+        assert_eq!(pol.als_level, 0);
+        // At >= 2.5s hold: enters level 1
+        assert_eq!(pol.eval(true, 2, 34.0, 12.6), Some(1));
+        // Escalates to level 2 at >= 22k lux
+        pol.update_als(true, Some(24_000.0));
+        assert_eq!(pol.eval(true, 2, 34.0, 13.0), Some(2));
+        // Holds in 7.5k..11k hysteresis band without dropping
+        pol.update_als(true, Some(8_500.0));
+        assert_eq!(pol.eval(true, 2, 34.0, 14.0), None);
+        assert_eq!(pol.applied_level, 2);
+        // Drops cleanly below 7.5k lux
+        pol.update_als(true, Some(7_400.0));
+        assert_eq!(pol.eval(true, 2, 34.0, 15.0), Some(0));
+    }
+
+    #[test]
+    fn g31_hbm_thermal_hysteresis_transitions_smoothly() {
+        let mut pol = HbmPolicy::new(0.0);
+        pol.set_edr(2);
+        assert_eq!(pol.eval(true, 2, 36.0, 0.0), Some(2));
+        assert_eq!(pol.eval(true, 2, 41.6, 1.0), Some(1));
+        assert!(pol.throttled);
+        assert_eq!(pol.eval(true, 2, 43.6, 2.0), Some(0));
+        // 42.0°C still above 41.2°C recovery threshold -> remains capped at 0
+        assert_eq!(pol.eval(true, 2, 42.0, 3.0), None);
+        assert_eq!(pol.applied_level, 0);
+        // 40.5°C <= 41.2°C -> recovers to level 1
+        assert_eq!(pol.eval(true, 2, 40.5, 4.0), Some(1));
+        // 39.5°C <= 39.8°C -> recovers to full level 2
+        assert_eq!(pol.eval(true, 2, 39.5, 5.0), Some(2));
+    }
+
+    #[test]
+    fn g31_hbm_manual_timeout_and_panel_off_blanking() {
+        let mut pol = HbmPolicy::new(100.0);
+        pol.set_manual(5, 100.0); // clamped to 2
+        assert_eq!(pol.manual_level, 2);
+        assert_eq!(pol.eval(true, 2, 33.0, 100.0), Some(2));
+        // Panel off suppresses output immediately
+        assert_eq!(pol.eval(false, 2, 33.0, 101.0), Some(0));
+        // Panel back on before 300s expiry restores manual level (capped by max_hbm=1)
+        assert_eq!(pol.eval(true, 1, 33.0, 102.0), Some(1));
+        // Expires at 100 + 300 = 400s
+        assert_eq!(pol.eval(true, 2, 33.0, 400.1), Some(0));
+        assert_eq!(pol.manual_level, 0);
+    }
+
+    #[test]
+    fn g31_autobright_screen_toggle_clears_ema_and_ramp() {
+        let conf = AutoBrightConf::default();
+        let mut core = AutoBrightCore::new(&conf, 2047, true, 0.0);
+        core.on_reading(800.0, Some(100), 1.0);
+        assert!(core.ema.is_some());
+        assert!(!core.ramp.is_empty());
+        assert!(core.on_screen(false, Some(100), 2.0));
+        assert!(core.ema.is_none());
+        assert!(core.ramp.is_empty());
+        assert!(!core.on_screen(false, Some(100), 2.5));
+    }
+
+    #[test]
+    fn g31_autobright_dark_room_settles_after_claim_window() {
+        let conf = AutoBrightConf::default();
+        let mut core = AutoBrightCore::new(&conf, 2047, true, 0.0);
+        assert!(!core.on_claimed_reading(0.0, Some(400), 1.0, 1.5));
+        assert!(core.ema.is_none());
+        assert!(core.on_claimed_reading(0.0, Some(400), 4.5, 4.1));
+        assert_eq!(core.ema, Some(0.0));
+    }
+
+    #[test]
+    fn g31_autobright_target_frac_respects_min_floor_and_ceiling() {
+        let low_conf = AutoBrightConf { enabled: true, factor: 0.25 };
+        let hi_conf = AutoBrightConf { enabled: true, factor: 8.0 };
+        let low_core = AutoBrightCore::new(&low_conf, 2047, true, 0.0);
+        let hi_core = AutoBrightCore::new(&hi_conf, 2047, true, 0.0);
+        assert!(low_core.target_frac(0.0) >= MIN_FRAC);
+        assert!((hi_core.target_frac(3000.0) - 1.0).abs() < 1e-9);
     }
 }
