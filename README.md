@@ -81,7 +81,7 @@ At boot, a U-Boot menu selects between Linux and Android. The Linux side runs De
 Kernel builds and repository releases are versioned separately so mainline rebases stay clean:
 
 - **Kernel (`uname -r`)**: `<upstream>-tb<N>`, e.g. `7.3.6-tb8`; resets to `7.4.0-tb1` when moving to the next upstream kernel release (`7.4.0`).
-- **Repository and desktop releases**: Semantic `v0.x.y` during testing (e.g. `v0.4.0`, matching the `desktop-rust` workspace version `0.4.0`); date-based versioning may be considered once things stabilize. Release notes list component versions and state whether `boot_a` needs to be reflashed.
+- **Repository and desktop releases**: Semantic `v0.x.y` during testing (e.g. `v0.4.1`, matching the `desktop-rust` workspace version `0.4.0`); date-based versioning may be considered once things stabilize. Release notes list component versions and state whether `boot_a` needs to be reflashed.
 
 ## Acknowledgements
 
