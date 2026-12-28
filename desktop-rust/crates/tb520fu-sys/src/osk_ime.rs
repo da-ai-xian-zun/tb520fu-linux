@@ -5,9 +5,6 @@ use std::process::Command;
 
 use crate::config;
 
-pub const OSK_MODE_IDS: [&str; 3] = ["dock", "split", "float"];
-pub const OSK_MODE_LABELS: [&str; 3] = ["整块停靠", "三段分裂", "自由悬浮"];
-
 pub const OSK_SOUND_IDS: [&str; 3] = ["std", "soft", "mech"];
 pub const OSK_SOUND_LABELS: [&str; 3] = ["清脆标准", "轻柔水滴", "机械微动"];
 
@@ -16,27 +13,6 @@ pub const IME_TRIGGER_LABELS: [&str; 3] = [
     "左 Shift",
     "Super + Space",
 ];
-
-#[derive(Debug, Clone)]
-pub struct OskImeState {
-    pub auto_popup: bool,
-    pub mode_idx: usize,
-    pub sound_on: bool,
-    pub sound_idx: usize,
-    pub ime_trigger_idx: usize,
-}
-
-impl Default for OskImeState {
-    fn default() -> Self {
-        Self {
-            auto_popup: true,
-            mode_idx: 0,
-            sound_on: true,
-            sound_idx: 0,
-            ime_trigger_idx: 0,
-        }
-    }
-}
 
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -48,62 +24,17 @@ fn fcitx_cfg_path() -> PathBuf {
     home_dir().join(".config/fcitx5/config")
 }
 
-pub fn load_osk_ime_state() -> OskImeState {
-    let cfg = config::load_or_migrate();
-    let mode_idx = match cfg.osk.mode.to_ascii_lowercase().as_str() {
-        "split" => 1,
-        "float" => 2,
-        _ => 0,
-    };
-    let sound_idx = OSK_SOUND_IDS
-        .iter()
-        .position(|&s| s == cfg.osk.sound)
-        .unwrap_or(0);
-    OskImeState {
-        auto_popup: cfg.osk.auto_popup,
-        mode_idx,
-        sound_on: cfg.osk.sound_on,
-        sound_idx,
-        ime_trigger_idx: cfg.ime_trigger_idx(),
-    }
-}
-
-pub fn merge_osk_json_field(existing_raw: &str, key: &str, val: serde_json::Value) -> String {
-    let mut map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(existing_raw)
-        .unwrap_or_default();
-    map.insert(key.to_string(), val);
-    serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".into())
-}
-
 pub async fn set_osk_field_and_reload(
     session_bus: Option<&zbus::Connection>,
     key: &str,
     val: serde_json::Value,
 ) -> bool {
-    let ok = config::mutate(|c| match key {
-        "auto_popup" => {
-            if let Some(b) = val.as_bool() {
-                c.osk.auto_popup = b;
-            }
-        }
-        "mode" => {
-            if let Some(s) = val.as_str() {
-                c.osk.mode = s.to_ascii_lowercase();
-            }
-        }
-        "sound_on" => {
-            if let Some(b) = val.as_bool() {
-                c.osk.sound_on = b;
-            }
-        }
-        "sound" => {
-            if let Some(s) = val.as_str() {
-                c.osk.sound = s.to_string();
-            }
-        }
-        _ => {}
+    let mut applied = false;
+    let ok = config::mutate(|c| {
+        applied = c.set_schema_field_json("osk", key, &val);
     })
-    .is_ok();
+    .is_ok()
+        && applied;
     if !ok {
         return false;
     }
@@ -119,14 +50,6 @@ pub async fn set_osk_field_and_reload(
             .await;
     }
     true
-}
-
-pub fn osk_mode_json_value(mode_idx: usize) -> serde_json::Value {
-    match mode_idx {
-        1 => serde_json::Value::String("split".into()),
-        2 => serde_json::Value::String("float".into()),
-        _ => serde_json::Value::String("dock".into()),
-    }
 }
 
 pub fn parse_fcitx_trigger_idx(raw: &str) -> usize {
@@ -243,13 +166,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn osk_json_merge_preserves_pinned_and_fcitx_ini_roundtrips() {
-        let initial = r#"{"skin":"glass-dark","mode":"Dock","pinned":["ssh debian@local"],"sound_on":true}"#;
-        let merged = merge_osk_json_field(initial, "auto_popup", serde_json::Value::Bool(false));
-        let v: serde_json::Value = serde_json::from_str(&merged).unwrap();
-        assert_eq!(v["auto_popup"], serde_json::Value::Bool(false));
-        assert_eq!(v["pinned"][0], "ssh debian@local");
-
+    fn fcitx_ini_roundtrips_without_clobbering_other_keys() {
         let fcitx_ini = "[Hotkey]\nEnumerateWithTriggerKeys=True\n\n[Hotkey/TriggerKeys]\n0=Control+space\n";
         let next_ini = update_fcitx_trigger_ini(fcitx_ini, 2);
         assert_eq!(parse_fcitx_trigger_idx(&next_ini), 2);
@@ -258,14 +175,12 @@ mod tests {
 
     #[test]
     fn parse_fcitx_trigger_idx_covers_valid_empty_unknown_and_suspects() {
-        // 构造样例：三种标准触发键、大小写及空白容错
         assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n0=Control+space\n"), 0);
         assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n0=Shift_L\n"), 1);
         assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n0 = shift \n"), 1);
         assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n0=Super+space\n"), 2);
         assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n0=SUPER+SPACE\n"), 2);
 
-        // 构造样例：空输出、无对应 section、离开目标 section 后的同名键、未知热键值
         assert_eq!(parse_fcitx_trigger_idx(""), 0);
         assert_eq!(parse_fcitx_trigger_idx("   \n\t\n"), 0);
         assert_eq!(parse_fcitx_trigger_idx("[Hotkey]\n0=Super+space\n"), 0);
@@ -273,7 +188,6 @@ mod tests {
         assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n0=Zenkaku_Hankaku\n"), 0);
         assert_eq!(parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\nno_equals_line\n"), 0);
 
-        // 构造样例：跳过 '#' 注释行、仅检查主槽位 0= 并精确匹配单修饰键组合
         assert_eq!(
             parse_fcitx_trigger_idx("[Hotkey/TriggerKeys]\n# 0=Super+space\n0=Control+space\n"),
             0

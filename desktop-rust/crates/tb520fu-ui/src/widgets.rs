@@ -1,4 +1,22 @@
 // SPDX-License-Identifier: MIT
+mod cards;
+mod controls;
+mod input;
+mod labels;
+mod layout;
+mod scope;
+mod scroll;
+#[cfg(test)]
+mod widget_tests;
+pub use cards::{
+    clamp_popover_rect, ExpandableHeroCard, ListRowItem, PopoverCard, RowLeading, RowTrailing,
+};
+pub use controls::{QuickTileOrb, SegmentedTabs, TileState, ToggleSwitch};
+pub use input::InlineTextField;
+pub use labels::WidgetTextCache;
+pub use scope::{HitTable, UiScope};
+pub use scroll::KineticScroll;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cosmic_text::Align;
@@ -529,7 +547,13 @@ mod tests {
         assert_eq!(canvas.instances.last().unwrap().rect, [0.0, 25.0, 100.0, 50.0]); // letterboxed contain
 
         let large = BitmapIcon::from_pixmap(Pixmap::new(600, 300).unwrap());
-        large.draw_cover(&mut canvas, RectF::new(10.0, 20.0, 100.0, 100.0), 1.0);
+        {
+            // Keep the transparent fixture out of concurrent wallpaper readbacks.
+            // Use the renderer's usual lock order while staging and clearing the photo.
+            let _renderer = crate::vk_renderer::VkRenderer::global().map(|vk| vk.lock().unwrap());
+            large.draw_cover(&mut canvas, RectF::new(10.0, 20.0, 100.0, 100.0), 1.0);
+            AtlasBank::global().lock().unwrap().request_wallpaper_in_photo_slot();
+        }
         let inst = canvas.instances.last().unwrap();
         assert_eq!(inst.params[0], MODE_PHOTO_BLIT);
         assert!((inst.uv_rect[0] - 0.25).abs() < 1e-4 && (inst.uv_rect[2] - 0.75).abs() < 1e-4);

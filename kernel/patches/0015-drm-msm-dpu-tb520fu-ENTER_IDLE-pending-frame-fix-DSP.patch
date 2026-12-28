@@ -1,0 +1,236 @@
+From ba5a099c9ceeb9f03bc8b5a1a7cb7e11665f9f2f Mon Sep 17 00:00:00 2001
+From: TB520FU Builder <builder@tb520fu.local>
+Date: Tue, 22 Dec 2026 12:01:34 -0500
+Subject: [PATCH 15/16] drm/msm/dpu & tb520fu: ENTER_IDLE pending-frame fix,
+ DSPP fallback, gamma LUT check and ZUI statx mask
+
+1. Backport 656e6073024e ('drm/msm/dpu: count the pending frame before kicking it off') preserving 0002 seamless_vfp_changed so video-mode encoders reach ENTER_IDLE and release MDP bandwidth on idle.
+
+2. Backport MR!251 ('cope with fewer DSPPs than CRTCs that want color management') and 85ed774d54ab ('reject undersized gamma LUT blobs').
+
+3. Add static_key cold-path statx mask/result hooks so tb520fu_zui.ko strips post-6.1 STATX_MNT_ID_UNIQUE/SUBVOL/WRITE_ATOMIC bits inside the bound ZUI 18.5 container.
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c | 43 ++++++++++++++++++------
+ drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c   |  4 +--
+ fs/stat.c                                | 11 +++++-
+ include/linux/tb520fu_zui.h              |  8 +++++
+ kernel/tb520fu_zui_hook.c                | 26 ++++++++++++++
+ 5 files changed, 78 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+index 56069f66c..180322188 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -1037,6 +1037,21 @@ static int _dpu_crtc_wait_for_frame_done(struct drm_crtc *crtc)
+ 	return rc;
+ }
+ 
++static void dpu_crtc_count_pending_frame(struct drm_crtc *crtc)
++{
++	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
++
++	if (atomic_inc_return(&dpu_crtc->frame_pending) == 1) {
++		/* acquire bandwidth and other resources */
++		DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
++	} else
++		DRM_DEBUG_ATOMIC("crtc%d commit\n", crtc->base.id);
++
++	dpu_crtc->play_count++;
++
++	reinit_completion(&dpu_crtc->frame_done_comp);
++}
++
+ static int dpu_crtc_kickoff_clone_mode(struct drm_crtc *crtc)
+ {
+ 	struct drm_encoder *encoder;
+@@ -1062,6 +1077,8 @@ static int dpu_crtc_kickoff_clone_mode(struct drm_crtc *crtc)
+ 
+ 	dpu_vbif_clear_errors(dpu_kms);
+ 
++	dpu_crtc_count_pending_frame(crtc);
++
+ 	/*
+ 	 * Kickoff real time encoder last as it's the encoder that
+ 	 * will do the flush
+@@ -1083,7 +1100,6 @@ static int dpu_crtc_kickoff_clone_mode(struct drm_crtc *crtc)
+ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
+ {
+ 	struct drm_encoder *encoder;
+-	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
+ 	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
+ 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+ 
+@@ -1126,6 +1142,8 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
+ 
+ 		dpu_vbif_clear_errors(dpu_kms);
+ 
++		dpu_crtc_count_pending_frame(crtc);
++
+ 		drm_for_each_encoder_mask(encoder, crtc->dev,
+ 				crtc->state->encoder_mask) {
+ 			dpu_encoder_kickoff(encoder);
+@@ -1133,16 +1151,6 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
+ 		}
+ 	}
+ 
+-	if (atomic_inc_return(&dpu_crtc->frame_pending) == 1) {
+-		/* acquire bandwidth and other resources */
+-		DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
+-	} else
+-		DRM_DEBUG_ATOMIC("crtc%d commit\n", crtc->base.id);
+-
+-	dpu_crtc->play_count++;
+-
+-	reinit_completion(&dpu_crtc->frame_done_comp);
+-
+ end:
+ 	DPU_ATRACE_END("crtc_commit");
+ }
+@@ -1517,6 +1525,12 @@ static int dpu_crtc_assign_resources(struct drm_crtc *crtc,
+ 	topology = dpu_crtc_get_topology(crtc, dpu_kms, crtc_state);
+ 	ret = dpu_rm_reserve(&dpu_kms->rm, global_state,
+ 			     crtc_state->crtc, &topology);
++	if (ret && topology.num_dspp) {
++		dpu_rm_release(global_state, crtc);
++		topology.num_dspp = 0;
++		ret = dpu_rm_reserve(&dpu_kms->rm, global_state,
++				     crtc_state->crtc, &topology);
++	}
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1667,6 +1681,13 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
+ 
+ 	bool needs_dirtyfb;
+ 
++	if (crtc_state->gamma_lut &&
++	    crtc_state->gamma_lut->length != DPU_GAMMA_LUT_SIZE * sizeof(struct drm_color_lut)) {
++		DRM_DEBUG_ATOMIC("crtc%d invalid gamma_lut length %zu\n",
++				 crtc->base.id, crtc_state->gamma_lut->length);
++		return -EINVAL;
++	}
++
+ 	cstate->seamless_vfp_changed = false;
+ 	if (dpu_crtc_can_seamless_vfp(crtc, state, old_crtc_state, crtc_state)) {
+ 		crtc_state->mode_changed = false;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
+index 7e77d88f8..4d46c454e 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
+@@ -418,8 +418,8 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
+ 	for (i = 0; i < lm_count; i++) {
+ 		global_state->mixer_to_crtc_id[lm_idx[i]] = crtc_id;
+ 		global_state->pingpong_to_crtc_id[pp_idx[i]] = crtc_id;
+-		global_state->dspp_to_crtc_id[dspp_idx[i]] =
+-			topology->num_dspp ? crtc_id : 0;
++		if (topology->num_dspp)
++			global_state->dspp_to_crtc_id[dspp_idx[i]] = crtc_id;
+ 
+ 		trace_dpu_rm_reserve_lms(lm_idx[i] + LM_0, crtc_id,
+ 					 pp_idx[i] + PINGPONG_0);
+diff --git a/fs/stat.c b/fs/stat.c
+index 8662eac83..5d086811c 100644
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -19,6 +19,7 @@
+ #include <linux/pagemap.h>
+ #include <linux/compat.h>
+ #include <linux/iversion.h>
++#include <linux/tb520fu_zui.h>
+ 
+ #include <linux/uaccess.h>
+ #include <asm/unistd.h>
+@@ -300,7 +301,12 @@ static int statx_lookup_flags(int flags)
+ static int vfs_statx_path(const struct path *path, int flags, struct kstat *stat,
+ 			  u32 request_mask)
+ {
+-	int error = vfs_getattr(path, stat, request_mask, flags);
++	int error;
++
++	if (static_branch_unlikely(&tb520fu_zui_active))
++		request_mask = tb520fu_zui_filter_statx_mask(request_mask);
++
++	error = vfs_getattr(path, stat, request_mask, flags);
+ 	if (error)
+ 		return error;
+ 
+@@ -315,6 +321,9 @@ static int vfs_statx_path(const struct path *path, int flags, struct kstat *stat
+ 	if (path_mounted(path))
+ 		stat->attributes |= STATX_ATTR_MOUNT_ROOT;
+ 	stat->attributes_mask |= STATX_ATTR_MOUNT_ROOT;
++
++	if (static_branch_unlikely(&tb520fu_zui_active))
++		tb520fu_zui_filter_statx(path, stat);
+ 	return 0;
+ }
+ 
+diff --git a/include/linux/tb520fu_zui.h b/include/linux/tb520fu_zui.h
+index 190f6ea60..dfaae9886 100644
+--- a/include/linux/tb520fu_zui.h
++++ b/include/linux/tb520fu_zui.h
+@@ -6,6 +6,9 @@
+ #include <linux/jump_label.h>
+ #include <linux/types.h>
+ 
++#define TB520FU_ZUI_HAS_STATX_HOOK 1
++
++struct kstat;
+ struct kstatfs;
+ struct module;
+ struct net;
+@@ -80,6 +83,9 @@ struct tb520fu_zui_ops {
+ 	int (*selinux_shadow_status)(bool real_enforcing, u32 *out_policyload);
+ 	/* Return true to keep container PID 1 on host session (sid=0 inside container). */
+ 	bool (*skip_init_setsid)(void);
++	/* Strip post-6.1 statx mask/fields (STATX_MNT_ID_UNIQUE/SUBVOL/WRITE_ATOMIC) in ZUI container. */
++	u32 (*filter_statx_mask)(u32 request_mask);
++	void (*filter_statx)(const struct path *path, struct kstat *stat);
+ };
+ 
+ DECLARE_STATIC_KEY_FALSE(tb520fu_zui_active);
+@@ -109,6 +115,8 @@ void tb520fu_zui_filter_selinux_access(const char *scon, const char *tcon,
+ 				       u16 tclass, struct tb520fu_selinux_av *av);
+ bool tb520fu_zui_selinux_shadow_status(bool real_enforcing, u32 *out_policyload);
+ bool tb520fu_zui_skip_init_setsid(void);
++u32 tb520fu_zui_filter_statx_mask(u32 request_mask);
++void tb520fu_zui_filter_statx(const struct path *path, struct kstat *stat);
+ 
+ #ifdef CONFIG_SECURITY_SELINUX
+ void selinux_force_permissive_for_zui(void);
+diff --git a/kernel/tb520fu_zui_hook.c b/kernel/tb520fu_zui_hook.c
+index 44465b864..9c2201c28 100644
+--- a/kernel/tb520fu_zui_hook.c
++++ b/kernel/tb520fu_zui_hook.c
+@@ -510,3 +510,29 @@ bool tb520fu_zui_skip_init_setsid(void)
+ 	srcu_read_unlock(&tb520fu_zui_srcu, idx);
+ 	return skip;
+ }
++
++u32 tb520fu_zui_filter_statx_mask(u32 request_mask)
++{
++	const struct tb520fu_zui_ops *ops;
++	u32 out = request_mask;
++	int idx;
++
++	idx = srcu_read_lock(&tb520fu_zui_srcu);
++	ops = srcu_dereference(zui_ops, &tb520fu_zui_srcu);
++	if (ops && ops->filter_statx_mask)
++		out = ops->filter_statx_mask(request_mask);
++	srcu_read_unlock(&tb520fu_zui_srcu, idx);
++	return out;
++}
++
++void tb520fu_zui_filter_statx(const struct path *path, struct kstat *stat)
++{
++	const struct tb520fu_zui_ops *ops;
++	int idx;
++
++	idx = srcu_read_lock(&tb520fu_zui_srcu);
++	ops = srcu_dereference(zui_ops, &tb520fu_zui_srcu);
++	if (ops && ops->filter_statx)
++		ops->filter_statx(path, stat);
++	srcu_read_unlock(&tb520fu_zui_srcu, idx);
++}
+-- 
+2.98.0
+

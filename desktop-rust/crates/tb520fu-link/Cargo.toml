@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: MIT
+[package]
+autobins = false
+name = "tb520fu-link"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+authors.workspace = true
+
+[lib]
+name = "tb520fu_link"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tb520fu-link-panel"
+path = "src/bin/panel.rs"
+
+[dependencies]
+cosmic-text.workspace = true
+getrandom = "0.3"
+libc.workspace = true
+libloading.workspace = true
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-webpki = "0.103"
+serde.workspace = true
+serde_json.workspace = true
+socket2 = "0.6"
+tb520fu-sys = { path = "../tb520fu-sys" }
+tb520fu-ui = { path = "../tb520fu-ui" }
+tiny-skia.workspace = true
+tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-misc.workspace = true
+wayland-protocols-wlr.workspace = true
+yasna = { version = "0.5", features = ["std", "time"] }
+zbus.workspace = true
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }

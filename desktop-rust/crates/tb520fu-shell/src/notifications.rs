@@ -42,7 +42,6 @@ pub enum ShellBusEvent {
     HardwareKeyOsd(HwOsdCmd),
     LockRequested,
     UnlockRequested,
-    StartStandby,
     ToggleControlCenter,
     ToggleNotifications,
     DismissOverlays,
@@ -50,6 +49,7 @@ pub enum ShellBusEvent {
     ToggleQuickNote,
     ToggleClipboard,
     ToggleScreenRecord,
+    ToggleLiveCaptions,
     OpenWindowMenu {
         win_id: u64,
         cx: f32,
@@ -66,6 +66,8 @@ pub enum ShellBusEvent {
         finished: bool,
     },
     TouchpadLockWake,
+    /// Stylus lifted stably out of the magnetic slot (`hall-keys` `SW_PEN_INSERTED` 1 -> 0).
+    PenSlotRemoved,
     SetPref {
         key: String,
         value_json: String,
@@ -250,12 +252,6 @@ impl ShellCtrlIface {
     // must only occur via PAM authentication or privileged system-bus
     // `org.freedesktop.login1.Session.Unlock` (`decode_logind_signal`).
 
-    #[zbus(name = "StartStandby")]
-    fn start_standby(&self) {
-        let _ = self.tx.send(ShellBusEvent::StartStandby);
-        self.wake();
-    }
-
     #[zbus(name = "ToggleControlCenter")]
     fn toggle_control_center(&self) {
         let _ = self.tx.send(ShellBusEvent::ToggleControlCenter);
@@ -277,6 +273,12 @@ impl ShellCtrlIface {
     #[zbus(name = "ToggleQuickNote")]
     fn toggle_quick_note(&self) {
         let _ = self.tx.send(ShellBusEvent::ToggleQuickNote);
+        self.wake();
+    }
+
+    #[zbus(name = "ToggleLiveCaptions")]
+    fn toggle_live_captions(&self) {
+        let _ = self.tx.send(ShellBusEvent::ToggleLiveCaptions);
         self.wake();
     }
 

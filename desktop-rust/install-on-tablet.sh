@@ -5,7 +5,8 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CORE_BINS=(tb520fu-safetyd tb520fu-tuned tb520fu-daemon tb520fu-osk tb520fu-shell tb520fu-lock tb520fu-settings)
+DESKTOP_APPS=(tb520fu-settings tb520fu-link-panel)
+CORE_BINS=(tb520fu-safetyd tb520fu-tuned tb520fu-daemon tb520fu-osk tb520fu-shell tb520fu-lock "${DESKTOP_APPS[@]}")
 OPT_BINS=(tb520fu-asr tb520fu-clipd tb520fu-mcp tb520fu-kdeconnect tb520fu-assistant)
 TMP_BUILD=""
 cleanup_tmp() {
@@ -88,7 +89,10 @@ if [[ "$ROLLBACK" -eq 1 ]]; then
     rm -f /etc/udev/rules.d/99-tb520fu-haptics.rules /etc/udev/rules.d/70-tb520fu-uaccess.rules
     systemctl unmask power-profiles-daemon.service 2>/dev/null || true
     rm -f /etc/polkit-1/rules.d/49-tb520fu-settings.rules
-    rm -f /usr/local/bin/tb520fu-settings /usr/share/applications/fyi.tb520fu.Settings.desktop
+    rm -f /usr/share/applications/fyi.tb520fu.Settings.desktop
+    for app in "${DESKTOP_APPS[@]}"; do
+        rm -f "/usr/local/bin/${app}" "/usr/share/applications/${app}.desktop"
+    done
     for opt_bin in "${OPT_BINS[@]}"; do
         rm -f "/usr/local/bin/${opt_bin}"
     done
@@ -152,6 +156,14 @@ for bin in "${CORE_BINS[@]}"; do
     fi
 done
 
+for asset in assets/tb520fu-settings.desktop assets/tb520fu-link-panel.desktop \
+             assets/fyi.tb520fu.Settings.svg polkit/49-tb520fu-settings.rules; do
+    if [[ ! -s "${HERE}/${asset}" ]]; then
+        echo "ERROR: Missing desktop resource ${asset}" >&2
+        exit 1
+    fi
+done
+
 echo "==> [1/7] Ensuring runtime helper packages (Turnip Vulkan ICD, fcitx5, pinyin, brightnessctl, playerctl)..."
 if [[ "$WITH_DEPS" -eq 1 ]]; then
     DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
@@ -189,15 +201,13 @@ for opt_bin in "${OPT_BINS[@]}"; do
         mv -f "/usr/local/bin/${opt_bin}.new" "/usr/local/bin/${opt_bin}"
     fi
 done
-if [[ -f "${HERE}/assets/fyi.tb520fu.Settings.desktop" ]]; then
-    install -Dm644 "${HERE}/assets/fyi.tb520fu.Settings.desktop" /usr/share/applications/fyi.tb520fu.Settings.desktop
-fi
-if [[ -f "${HERE}/assets/fyi.tb520fu.Settings.svg" ]]; then
-    install -Dm644 "${HERE}/assets/fyi.tb520fu.Settings.svg" /usr/share/icons/hicolor/scalable/apps/fyi.tb520fu.Settings.svg
-fi
-if [[ -f "${HERE}/polkit/49-tb520fu-settings.rules" ]]; then
-    install -Dm644 "${HERE}/polkit/49-tb520fu-settings.rules" /etc/polkit-1/rules.d/49-tb520fu-settings.rules
-fi
+for app in "${DESKTOP_APPS[@]}"; do
+    install -Dm644 "${HERE}/assets/${app}.desktop" "/usr/share/applications/${app}.desktop"
+done
+install -Dm644 "${HERE}/assets/fyi.tb520fu.Settings.svg" /usr/share/icons/hicolor/scalable/apps/fyi.tb520fu.Settings.svg
+install -Dm644 "${HERE}/polkit/49-tb520fu-settings.rules" /etc/polkit-1/rules.d/49-tb520fu-settings.rules
+# Retire the previous launcher only after the replacement is installed.
+rm -f /usr/share/applications/fyi.tb520fu.Settings.desktop
 if [[ -f "${HERE}/assets/wallpaper.jpg" ]]; then
     install -Dm644 "${HERE}/assets/wallpaper.jpg" /usr/share/tb520fu/wallpaper.jpg
 fi

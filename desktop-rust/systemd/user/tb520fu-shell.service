@@ -10,6 +10,7 @@ Conflicts=tb520fu-mute-led.service
 [Service]
 Type=simple
 Slice=session.slice
+CPUWeight=300
 ExecStart=/usr/local/bin/tb520fu-shell
 # Must remain KillMode=process so restarting tb520fu-shell never kills an active
 # tb520fu-lock child holding ext-session-lock-v1; and do NOT set NoNewPrivileges=yes

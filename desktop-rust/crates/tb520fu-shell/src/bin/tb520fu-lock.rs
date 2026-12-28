@@ -1,40 +1,38 @@
 // SPDX-License-Identifier: MIT
-//! Standalone isolated session lockscreen & `greetd` graphical PAM greeter for TB520FU.
+//! Standalone isolated Wayland `ext-session-lock-v1` lockscreen & `greetd` greeter (`tb520fu-lock`).
 //!
-//! Intentionally omits SNI tray / DBusMenu parsing, Polkit agent, app-menu `inotify` watcher,
-//! notification daemon, and `tb520fu-shell.sock` so a crash in the desktop shell can never
-//! tear down the active `ext-session-lock-v1` lockscreen or deadlock the screen black.
+//! Security invariants:
+//! - Fail-Closed `ext-session-lock-v1`: refuses to exit unlocked if `lock_session()`
+//!   fails or returns 0 lock surfaces.
+//! - Multi-output safe: only `surfaces[0]` (`DSI-1`) updates `osk` dimensions, routes
+//!   interactive touch hitboxes, and renders Auth + OSK; secondary external DP outputs render
+//!   `render_output(..., false)` without clobbering `hits` or `osk`.
+//! - Zeroizes `pw_buf` on `SessionLockFinished`, `UnlockRequested`, and all exit paths.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Instant;
 
 use tb520fu_osk::render::OskRenderer;
 use tb520fu_osk::state::OskState;
 use tb520fu_shell::lan_mouse_bridge::{
     signal_lan_mouse_release, LanMouseEdges, LockEdgeReleaseState,
 };
-use tb520fu_shell::lockscreen::{LockPhase, Lockscreen};
+use tb520fu_shell::lockscreen::Lockscreen;
 use tb520fu_shell::niri_ipc::send_niri_request;
 use tb520fu_shell::notifications::ShellBusEvent;
 use tb520fu_shell::pam_greetd::discover_default_login_user;
 use tb520fu_shell::sys_state::{
-    set_logind_locked_hint_sync, spawn_shell_async_runtime, ShellPrefs, SysSnapshot,
+    set_logind_locked_hint_sync, spawn_shell_async_runtime, BackendStore, ShellPrefs, SysSnapshot,
 };
 use tb520fu_ui::canvas::Canvas;
 use tb520fu_ui::color::{Palette, Skin};
 use tb520fu_ui::svg_icons::IconSet;
 use tb520fu_ui::text::TextEngine;
 use tb520fu_ui::wayland::{KbFocus, LayerConfig, LayerKind, SurfaceId, UiEvent, WaylandApp};
-
-static SIGUSR2_STANDBY: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn on_sigusr2(_sig: libc::c_int) {
-    SIGUSR2_STANDBY.store(true, Ordering::Relaxed);
-}
 
 fn acquire_lock_singleton() -> Option<std::fs::File> {
     let dir = std::env::var("XDG_RUNTIME_DIR")
@@ -55,14 +53,12 @@ fn acquire_lock_singleton() -> Option<std::fs::File> {
 }
 
 fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
-    let mut standby_start = false;
     let mut username_arg: Option<String> = None;
     let mut session_cmd = vec!["/usr/local/bin/tb520fu-user-session".to_string()];
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--standby" => standby_start = true,
             "--user" if i + 1 < args.len() => {
                 let u = args[i + 1].trim();
                 if !u.is_empty() && u != "auto" {
@@ -91,10 +87,6 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
         None
     };
 
-    unsafe {
-        libc::signal(libc::SIGUSR2, on_sigusr2 as *const () as libc::sighandler_t);
-    }
-
     let prefs = if greeter_mode {
         ShellPrefs::default()
     } else {
@@ -109,12 +101,9 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
     let wakeup_opt = if wakeup_fd >= 0 { Some(wakeup_fd) } else { None };
 
     let auto_rotate_flag = Arc::new(AtomicBool::new(prefs.auto_rotate));
-    let sys_shared = Arc::new(Mutex::new(SysSnapshot::default()));
-    // `session_daemon = false`: zero session D-Bus, zero tray/DBusMenu, zero Polkit, zero socket.
-    let bus_rx = spawn_shell_async_runtime(sys_shared.clone(), auto_rotate_flag, wakeup_opt, false);
+    let backend_store = BackendStore::global().clone();
+    let bus_rx = spawn_shell_async_runtime(backend_store.clone(), auto_rotate_flag, wakeup_opt, false);
 
-    // Acquire `ext-session-lock-v1` across ALL connected outputs (both session lock and greeter).
-    // For greeter mode only, fall back to overlay layer surfaces on every output if session-lock fails.
     let mut using_session_lock = false;
     let mut surfaces: Vec<SurfaceId> = match wl.lock_session() {
         Ok(ids) if !ids.is_empty() => {
@@ -177,7 +166,7 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
     } else {
         Lockscreen::new_session_lock(wakeup_opt)
     };
-    lockscreen.enter_lock(&mut osk, standby_start);
+    lockscreen.enter_lock(&mut osk);
 
     let mut canvas = Canvas::new(64, 64, 2.0);
     canvas.own_backdrop = true;
@@ -187,38 +176,28 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
     } else {
         LockEdgeReleaseState::from_config()
     };
-    let mut sys_local = sys_shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut sys_local: Arc<SysSnapshot> = backend_store.snapshot();
     let mut dirty = true;
     let mut was_portrait: Option<bool> = None;
     let mut last_tick = Instant::now();
 
     let result: Result<(), String> = loop {
-        if SIGUSR2_STANDBY.swap(false, Ordering::Relaxed) && !greeter_mode {
-            lockscreen.switch_to_standby(&mut osk);
-            dirty = true;
-        }
-
         while let Ok(bev) = bus_rx.try_recv() {
             match bev {
                 ShellBusEvent::UnlockRequested if !greeter_mode => {
+                    lockscreen.exit_lock_zeroized(&mut osk);
                     if using_session_lock {
                         wl.unlock_session(&surfaces);
                     }
                     set_logind_locked_hint_sync(false);
                     return Ok(());
                 }
-                ShellBusEvent::StartStandby if !greeter_mode => {
-                    lockscreen.switch_to_standby(&mut osk);
-                    dirty = true;
-                }
                 ShellBusEvent::SystemResumed => {
                     lockscreen.on_system_resumed();
                     dirty = true;
                 }
                 ShellBusEvent::TouchpadLockWake => {
-                    if lockscreen.phase == LockPhase::StandbyCompanion
-                        || lockscreen.auth_reveal.target < 0.5
-                    {
+                    if lockscreen.auth_reveal.target < 0.5 {
                         lockscreen.open_auth_stage(&mut osk, false);
                         dirty = true;
                     }
@@ -228,8 +207,8 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
         }
 
         {
-            let latest = sys_shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if latest != sys_local {
+            let latest = backend_store.snapshot();
+            if !Arc::ptr_eq(&latest, &sys_local) && *latest != *sys_local {
                 sys_local = latest;
                 dirty = true;
             }
@@ -239,6 +218,7 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
             Ok(ev) => ev,
             Err(e) => break Err(e),
         };
+        let primary_sid = surfaces.first().copied();
         for ev in events {
             match ev {
                 UiEvent::Configured {
@@ -247,7 +227,8 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
                     height,
                     ..
                 } if surfaces.contains(&surface) => {
-                    if width > 0 && height > 0 {
+                    // Only primary surface (`DSI-1`) controls OSK screen geometry
+                    if Some(surface) == primary_sid && width > 0 && height > 0 {
                         osk.set_screen_size(width, height);
                         let now_portrait = width < height;
                         if was_portrait != Some(now_portrait) {
@@ -268,7 +249,7 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
                     x,
                     y,
                     ..
-                } if surfaces.contains(&surface) => {
+                } if Some(surface) == primary_sid => {
                     touch_coords.insert(slot, (x, y));
                     if lockscreen.on_touch_down(&mut osk, slot, x, y) {
                         dirty = true;
@@ -281,7 +262,6 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
                     y,
                     ..
                 } if surfaces.contains(&surface) => {
-                    touch_coords.insert(slot, (x, y));
                     if !greeter_mode && slot == -1 {
                         if let Some((lw, lh, _)) = wl.surface_geometry(surface) {
                             if lock_edge_release.on_pointer_motion(
@@ -295,11 +275,14 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
                             }
                         }
                     }
-                    if lockscreen.on_touch_motion(&mut osk, slot, x, y) {
-                        dirty = true;
+                    if Some(surface) == primary_sid {
+                        touch_coords.insert(slot, (x, y));
+                        if lockscreen.on_touch_motion(&mut osk, slot, x, y) {
+                            dirty = true;
+                        }
                     }
                 }
-                UiEvent::TouchUp { surface, slot, .. } if surfaces.contains(&surface) => {
+                UiEvent::TouchUp { surface, slot, .. } if Some(surface) == primary_sid => {
                     let (x, y) = touch_coords.remove(&slot).unwrap_or((0.0, 0.0));
                     if lockscreen.on_touch_up(&mut osk, slot, x, y) {
                         dirty = true;
@@ -312,12 +295,12 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
                 }
                 UiEvent::Scroll {
                     surface, dx, dy, ..
-                } if surfaces.contains(&surface) => {
+                } if Some(surface) == primary_sid => {
                     if lockscreen.on_scroll(dx, dy) {
                         dirty = true;
                     }
                 }
-                UiEvent::ScrollStop { surface } if surfaces.contains(&surface) => {
+                UiEvent::ScrollStop { surface } if Some(surface) == primary_sid => {
                     if lockscreen.on_scroll_stop(&mut osk) {
                         dirty = true;
                     }
@@ -359,6 +342,7 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
                     }
                 }
                 UiEvent::SessionLockFinished => {
+                    lockscreen.exit_lock_zeroized(&mut osk);
                     if using_session_lock {
                         wl.abort_session_lock(&surfaces);
                     }
@@ -385,10 +369,10 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
         let dt = now.duration_since(last_tick).as_secs_f32().min(0.05);
         if dt >= 0.001 {
             last_tick = now;
-            let standby_allowed = greeter_mode || prefs.standby_companion;
-            let (rd, unlocked) = lockscreen.tick(&mut osk, dt, &sys_local, standby_allowed);
+            let (rd, unlocked) = lockscreen.tick(&mut osk, dt, &sys_local);
             dirty |= rd;
             if unlocked {
+                lockscreen.exit_lock_zeroized(&mut osk);
                 if using_session_lock {
                     wl.unlock_session(&surfaces);
                 }
@@ -404,7 +388,7 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
 
         if dirty {
             let mut all_presented = true;
-            for &sid in &surfaces {
+            for (idx, &sid) in surfaces.iter().enumerate() {
                 if !wl.frame_ready(sid) {
                     all_presented = false;
                     continue;
@@ -416,7 +400,7 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
                         sc,
                     );
                     canvas.set_screen_context(0.0, 0.0, lw as f32, lh as f32);
-                    lockscreen.render(
+                    lockscreen.render_output(
                         &mut canvas,
                         &icons,
                         &mut text,
@@ -426,6 +410,7 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
                         &mut osk,
                         &mut osk_ren,
                         &mut osk_sub_canvas,
+                        idx == 0,
                     );
                     if !wl.present(sid, &canvas, lockscreen.is_animating(&osk)) {
                         all_presented = false;
@@ -458,20 +443,21 @@ fn run_lock_loop(greeter_mode: bool, args: &[String]) -> Result<(), String> {
             },
         ];
         let nfds = if wakeup_fd >= 0 { 2 } else { 1 };
-        unsafe {
-            let poll_ms = if wl.has_queued_events() { 0 } else { timeout_ms };
-            let _ = libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, poll_ms);
-            if wakeup_fd >= 0 && (pfds[1].revents & libc::POLLIN) != 0 {
-                let mut sink = 0u64;
-                let _ = libc::read(wakeup_fd, &mut sink as *mut u64 as *mut libc::c_void, 8);
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+        if rc > 0 && wakeup_fd >= 0 && (pfds[1].revents & libc::POLLIN) != 0 {
+            let mut tmp: u64 = 0;
+            unsafe {
+                let _ = libc::read(wakeup_fd, &mut tmp as *mut u64 as *mut libc::c_void, 8);
             }
         }
     };
 
-    if greeter_mode && result.is_err() {
-        let _ = send_niri_request("{\"Action\":{\"Quit\":{\"skip_confirmation\":true}}}");
+    lockscreen.clear_password_zeroize();
+    if wakeup_fd >= 0 {
+        unsafe {
+            libc::close(wakeup_fd);
+        }
     }
-    let _ = Duration::from_millis(0);
     result
 }
 
@@ -479,7 +465,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let greeter_mode = args.iter().any(|a| a == "--greeter");
     if let Err(e) = run_lock_loop(greeter_mode, &args) {
-        eprintln!("tb520fu-lock: {e}");
+        tb520fu_sys::journal::error(
+            "tb520fu-lock",
+            "lock_loop_exited_with_error",
+            serde_json::json!({ "greeter": greeter_mode, "error": e }),
+        );
         std::process::exit(1);
     }
 }

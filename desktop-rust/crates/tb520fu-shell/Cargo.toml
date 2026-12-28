@@ -20,6 +20,7 @@ path = "src/bin/tb520fu-lock.rs"
 tb520fu-ui = { path = "../tb520fu-ui" }
 tb520fu-sys = { path = "../tb520fu-sys" }
 tb520fu-osk = { path = "../tb520fu-osk" }
+tb520fu-link = { path = "../tb520fu-link" }
 libc.workspace = true
 png.workspace = true
 tiny-skia.workspace = true

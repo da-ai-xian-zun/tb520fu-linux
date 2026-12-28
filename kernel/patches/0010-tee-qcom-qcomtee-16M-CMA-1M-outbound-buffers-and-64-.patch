@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From bfa361bd753e5c293ed11b4989fa5cd5387bfecf Mon Sep 17 00:00:00 2001
 From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 12:00:00 +0000
-Subject: [PATCH] tee/qcom: qcomtee 16M CMA + 1M outbound buffers and 64-bit
- MDT TA loader
+Subject: [PATCH 10/16] tee/qcom: qcomtee 16M CMA + 1M outbound buffers and
+ 64-bit MDT TA loader
 
 Raise qcomtee CMA and outbound buffer limits, add 64-bit MDT TA loader
 support and QSEECOM TEE infrastructure.
@@ -338,10 +338,10 @@ index 000000000..639c74e6b
 +whatever LSM policy the system uses. Widening it turns a trustlet bug into
 +local privilege escalation.
 diff --git a/MAINTAINERS b/MAINTAINERS
-index 782389bd5..6a2d1ef17 100644
+index 108f16c46..f7796936f 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
-@@ -22602,6 +22602,13 @@ L:	linux-arm-msm@vger.kernel.org
+@@ -23245,6 +23245,13 @@ L:	linux-arm-msm@vger.kernel.org
  S:	Maintained
  F:	drivers/firmware/qcom/qcom_qseecom.c
  
@@ -356,7 +356,7 @@ index 782389bd5..6a2d1ef17 100644
  M:	Maximilian Luz <luzmaximilian@gmail.com>
  L:	linux-arm-msm@vger.kernel.org
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
-index db23e8815..a24579f82 100644
+index b1a821d3b..4b57541eb 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
 @@ -1,6 +1,7 @@
@@ -403,7 +403,7 @@ index db23e8815..a24579f82 100644
  #define RSCTABLE_BUFFER_NOT_SUFFICIENT		20
  
  #define QSEECOM_MAX_APP_NAME_SIZE		64
-@@ -1147,7 +1165,6 @@ int qcom_scm_io_readl(phys_addr_t addr, unsigned int *val)
+@@ -1062,7 +1080,6 @@ int qcom_scm_io_readl(phys_addr_t addr, unsigned int *val)
  	struct qcom_scm_res res;
  	int ret;
  
@@ -411,7 +411,7 @@ index db23e8815..a24579f82 100644
  	ret = qcom_scm_call_atomic(__scm->dev, &desc, &res);
  	if (ret >= 0)
  		*val = res.result[0];
-@@ -1888,7 +1905,6 @@ int qcom_scm_qsmmu500_wait_safe_toggle(bool en)
+@@ -1803,7 +1820,6 @@ int qcom_scm_qsmmu500_wait_safe_toggle(bool en)
  		.owner = ARM_SMCCC_OWNER_SIP,
  	};
  
@@ -419,7 +419,7 @@ index db23e8815..a24579f82 100644
  	return qcom_scm_call_atomic(__scm->dev, &desc, NULL);
  }
  EXPORT_SYMBOL_GPL(qcom_scm_qsmmu500_wait_safe_toggle);
-@@ -2118,13 +2134,171 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+@@ -2033,13 +2049,171 @@ static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
  	return 0;
  }
  
@@ -592,7 +592,7 @@ index db23e8815..a24579f82 100644
   *
   * Return: Zero on success, nonzero on failure.
   */
-@@ -2135,12 +2309,16 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+@@ -2050,12 +2224,16 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
  
  	/*
  	 * Note: Multiple QSEECOM SCM calls should not be executed same time,
@@ -611,7 +611,7 @@ index db23e8815..a24579f82 100644
  	mutex_unlock(&qcom_scm_qseecom_call_lock);
  
  	dev_dbg(__scm->dev, "%s: owner=%x, svc=%x, cmd=%x, result=%lld, type=%llx, data=%llx\n",
-@@ -2152,19 +2330,115 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
+@@ -2067,19 +2245,115 @@ static int qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
  		return status;
  	}
  
@@ -736,7 +736,7 @@ index db23e8815..a24579f82 100644
  
  /**
   * qcom_scm_qseecom_get_version() - Query the QSEECOM version.
-@@ -2235,7 +2509,6 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2150,7 +2424,6 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	desc.args[1] = app_name_len;
  
  	status = qcom_scm_qseecom_call(&desc, &res);
@@ -744,7 +744,7 @@ index db23e8815..a24579f82 100644
  	if (status)
  		return status;
  
-@@ -2253,6 +2526,118 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -2168,6 +2441,118 @@ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  }
  EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_get_id);
  
@@ -863,7 +863,7 @@ index db23e8815..a24579f82 100644
  /**
   * qcom_scm_qseecom_app_send() - Send to and receive data from a given QSEE app.
   * @app_id:   The ID of the target app.
-@@ -2294,7 +2679,6 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+@@ -2209,7 +2594,6 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  	desc.args[4] = rsp_size;
  
  	status = qcom_scm_qseecom_call(&desc, &res);
@@ -871,7 +871,7 @@ index db23e8815..a24579f82 100644
  	if (status)
  		return status;
  
-@@ -2356,6 +2740,33 @@ static void qcom_scm_qseecom_free(void *data)
+@@ -2277,6 +2661,33 @@ static void qcom_scm_qseecom_free(void *data)
  	platform_device_put(qseecom_dev);
  }
  
@@ -905,7 +905,7 @@ index db23e8815..a24579f82 100644
  static int qcom_scm_qseecom_init(struct qcom_scm *scm)
  {
  	struct platform_device *qseecom_dev;
-@@ -2379,6 +2790,31 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
+@@ -2300,6 +2711,31 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
  
  	dev_info(scm->dev, "qseecom: found qseecom with version 0x%x\n", version);
  
@@ -3428,7 +3428,7 @@ index 000000000..2611b1187
 +MODULE_DESCRIPTION("Qualcomm QSEECOM TEE driver");
 +MODULE_LICENSE("GPL");
 diff --git a/include/linux/firmware/qcom/qcom_scm.h b/include/linux/firmware/qcom/qcom_scm.h
-index 5747bd191..ca588ade5 100644
+index a0a6bc022..57328cc79 100644
 --- a/include/linux/firmware/qcom/qcom_scm.h
 +++ b/include/linux/firmware/qcom/qcom_scm.h
 @@ -6,6 +6,7 @@
@@ -3439,7 +3439,7 @@ index 5747bd191..ca588ade5 100644
  #include <linux/types.h>
  #include <linux/cpumask.h>
  
-@@ -167,9 +168,62 @@ int qcom_scm_shm_bridge_create(u64 pfn_and_ns_perm_flags,
+@@ -138,9 +139,62 @@ int qcom_scm_shm_bridge_create(u64 pfn_and_ns_perm_flags,
  			       u64 ns_vmids, u64 *handle);
  int qcom_scm_shm_bridge_delete(u64 handle);
  
@@ -3502,7 +3502,7 @@ index 5747bd191..ca588ade5 100644
  int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
  			      void *rsp, size_t rsp_size);
  
-@@ -180,6 +234,17 @@ static inline int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
+@@ -151,6 +205,17 @@ static inline int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id)
  	return -EINVAL;
  }
  
@@ -3520,7 +3520,7 @@ index 5747bd191..ca588ade5 100644
  static inline int qcom_scm_qseecom_app_send(u32 app_id,
  					    void *req, size_t req_size,
  					    void *rsp, size_t rsp_size)
-@@ -187,6 +252,18 @@ static inline int qcom_scm_qseecom_app_send(u32 app_id,
+@@ -158,6 +223,18 @@ static inline int qcom_scm_qseecom_app_send(u32 app_id,
  	return -EINVAL;
  }
  
@@ -3574,7 +3574,7 @@ index 74886f772..705f663c4 100644
  				const char *fw_name, int pas_id,
  				void *mem_region, phys_addr_t mem_phys,
 diff --git a/include/uapi/linux/tee.h b/include/uapi/linux/tee.h
-index 5203977ed..74af76800 100644
+index 76815b0f4..4ff92d58c 100644
 --- a/include/uapi/linux/tee.h
 +++ b/include/uapi/linux/tee.h
 @@ -60,6 +60,7 @@
@@ -3585,3 +3585,6 @@ index 5203977ed..74af76800 100644
  
  /*
   * OP-TEE specific capabilities
+-- 
+2.98.0
+

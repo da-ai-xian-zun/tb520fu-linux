@@ -263,7 +263,11 @@ fn find_stylus_evdev_nodes() -> Vec<PathBuf> {
         if !s.starts_with("event") {
             continue;
         }
-        let name = fs::read_to_string(e.path().join("device/name"))
+        let dev_dir = e.path().join("device");
+        if crate::hardware::is_waydroid_uinput_clone(&dev_dir) {
+            continue;
+        }
+        let name = fs::read_to_string(dev_dir.join("name"))
             .unwrap_or_default()
             .to_ascii_lowercase();
         if name.contains("pen")

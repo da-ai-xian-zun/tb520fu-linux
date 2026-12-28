@@ -1652,7 +1652,7 @@
 	bluetooth {
 		compatible = "qcom,wcn7850-bt";
 		firmware-name = "hmtnv20_Lapis.bin", "hmtbtfw20.tlv";
-		local-bd-address = [33 3f 12 7f 03 00];
+		local-bd-address = [00 00 00 00 00 00];
 
 		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
 		vddaon-supply = <&vreg_pmu_aon_0p59>;

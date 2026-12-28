@@ -62,6 +62,17 @@ pub fn is_relevant_pactl_event(line: &str) -> bool {
     line.contains("on sink ") || line.contains("on source ") || line.contains("on server ")
 }
 
+/// Map a Pogo LED class name to the LED state implied by PipeWire mute flags.
+pub fn pogo_led_target(name: &str, sink_muted: bool, source_muted: bool) -> Option<bool> {
+    if name.ends_with("::mute") {
+        Some(sink_muted)
+    } else if name.ends_with("::misc") || name.ends_with("::micmute") {
+        Some(source_muted)
+    } else {
+        None
+    }
+}
+
 /// Synchronize the Lenovo Yoga Tab Pogo Keyboard mute (`::mute`) and mic-mute (`::misc`/`::micmute`) LEDs.
 pub fn sync_pogo_keyboard_leds(sink_muted: bool, source_muted: bool) {
     let Ok(entries) = fs::read_dir("/sys/class/leds") else {
@@ -70,13 +81,7 @@ pub fn sync_pogo_keyboard_leds(sink_muted: bool, source_muted: bool) {
     for e in entries.flatten() {
         let dir_name = e.file_name();
         let name = dir_name.to_string_lossy();
-        let target = if name.ends_with("::mute") {
-            Some(sink_muted)
-        } else if name.ends_with("::misc") || name.ends_with("::micmute") {
-            Some(source_muted)
-        } else {
-            None
-        };
+        let target = pogo_led_target(&name, sink_muted, source_muted);
         let Some(on) = target else { continue };
         let dev_name = fs::read_to_string(e.path().join("device/name")).unwrap_or_default();
         if dev_name.trim() != "Lenovo Keyboard Pack For Yoga Tab" {
@@ -171,7 +176,10 @@ pub fn parse_wpctl_status_nodes(raw: &str) -> (Vec<AudioNode>, Vec<AudioNode>) {
             None => after_dot,
         };
         let name = name_part.trim().to_string();
-        if name.is_empty() || name.contains("speaker-protect") {
+        if name.is_empty()
+            || name.contains("speaker-protect")
+            || name.contains("dolby-frontend")
+        {
             continue;
         }
         let node = AudioNode {
@@ -189,7 +197,52 @@ pub fn parse_wpctl_status_nodes(raw: &str) -> (Vec<AudioNode>, Vec<AudioNode>) {
     (sinks, sources)
 }
 
+/// Check whether WirePlumber's persisted `default-nodes` state text pins a smart-filter virtual
+/// sink (`tb520fu.speaker-protect` or `tb520fu.dolby-frontend`) as `default.configured.audio.sink`,
+/// which would decouple `@DEFAULT_AUDIO_SINK@` volume from `alsa_output.platform-sound.HiFi__Speaker__sink`.
+pub fn wireplumber_default_nodes_pins_smart_filter(state_text: &str) -> bool {
+    state_text.lines().any(|line| {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("default.configured.audio.sink=") {
+            let v = val.trim();
+            v == "tb520fu.speaker-protect" || v == "tb520fu.dolby-frontend"
+        } else {
+            false
+        }
+    })
+}
+
+/// Zero-subprocess fast check on `~/.local/state/wireplumber/default-nodes`: if a smart-filter
+/// node was accidentally persisted as `default.configured.audio.sink`, restore it to unity/unmuted
+/// and clear the override (`wpctl clear-default 0`) so `@DEFAULT_AUDIO_SINK@` snaps back to the
+/// physical speaker (or active BT/USB-C) sink while smart filters remain in series at unity.
+pub fn heal_smart_filter_default_sink_if_needed() {
+    let state_base = std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
+        });
+    let Some(base) = state_base else { return };
+    let path = base.join("wireplumber/default-nodes");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    if !wireplumber_default_nodes_pins_smart_filter(&raw) {
+        return;
+    }
+    let _ = Command::new("wpctl")
+        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+        .status();
+    let _ = Command::new("wpctl")
+        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", "100%"])
+        .status();
+    let _ = Command::new("wpctl").args(["clear-default", "0"]).status();
+}
+
 fn read_wpctl_vol(target: &str) -> Option<(u8, bool)> {
+    if target == "@DEFAULT_AUDIO_SINK@" {
+        heal_smart_filter_default_sink_if_needed();
+    }
     let out = Command::new("wpctl")
         .args(["get-volume", target])
         .output()
@@ -201,6 +254,9 @@ fn read_wpctl_vol(target: &str) -> Option<(u8, bool)> {
 }
 
 async fn read_wpctl_vol_async(target: &str) -> Option<(u8, bool)> {
+    if target == "@DEFAULT_AUDIO_SINK@" {
+        heal_smart_filter_default_sink_if_needed();
+    }
     let out = tokio::process::Command::new("wpctl")
         .args(["get-volume", target])
         .output()
@@ -259,6 +315,7 @@ pub fn get_audio_state() -> AudioState {
 }
 
 pub fn set_output_volume(pct: u8) {
+    heal_smart_filter_default_sink_if_needed();
     let p = pct.min(100);
     let _ = Command::new("wpctl")
         .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{p}%")])
@@ -271,6 +328,7 @@ pub fn set_output_volume(pct: u8) {
 }
 
 pub fn set_output_volume_raw(pct: u8) {
+    heal_smart_filter_default_sink_if_needed();
     let p = pct.min(100);
     let _ = Command::new("wpctl")
         .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{p}%")])
@@ -278,6 +336,7 @@ pub fn set_output_volume_raw(pct: u8) {
 }
 
 pub async fn set_output_volume_raw_async(pct: u8) {
+    heal_smart_filter_default_sink_if_needed();
     let p = pct.min(100);
     let _ = tokio::process::Command::new("wpctl")
         .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{p}%")])
@@ -303,6 +362,12 @@ pub fn toggle_output_mute() {
     let _ = Command::new("wpctl")
         .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
         .status();
+    let mic_muted = read_wpctl_vol("@DEFAULT_AUDIO_SOURCE@")
+        .map(|(_, m)| m)
+        .unwrap_or(false);
+    if let Some((_, sink_muted)) = read_wpctl_vol("@DEFAULT_AUDIO_SINK@") {
+        sync_pogo_keyboard_leds(sink_muted, mic_muted);
+    }
 }
 
 pub async fn toggle_output_mute_async() {
@@ -310,6 +375,10 @@ pub async fn toggle_output_mute_async() {
         .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
         .status()
         .await;
+    let levels = read_default_levels_async().await;
+    if let (Some(sink), Some(src)) = (levels.out_muted, levels.mic_muted) {
+        sync_pogo_keyboard_leds(sink, src);
+    }
 }
 
 pub fn set_mic_volume(pct: u8) {
@@ -337,6 +406,12 @@ pub fn toggle_mic_mute() {
     let _ = Command::new("wpctl")
         .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
         .status();
+    let out_muted = read_wpctl_vol("@DEFAULT_AUDIO_SINK@")
+        .map(|(_, m)| m)
+        .unwrap_or(false);
+    if let Some((_, mic_muted)) = read_wpctl_vol("@DEFAULT_AUDIO_SOURCE@") {
+        sync_pogo_keyboard_leds(out_muted, mic_muted);
+    }
 }
 
 pub async fn toggle_mic_mute_async() {
@@ -344,6 +419,10 @@ pub async fn toggle_mic_mute_async() {
         .args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"])
         .status()
         .await;
+    let levels = read_default_levels_async().await;
+    if let (Some(sink), Some(src)) = (levels.out_muted, levels.mic_muted) {
+        sync_pogo_keyboard_leds(sink, src);
+    }
 }
 
 pub fn set_default_node(id: u32) {
@@ -355,6 +434,15 @@ pub fn set_default_node(id: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pogo_keyboard_led_names_map_to_pipewire_mute_states() {
+        assert_eq!(pogo_led_target("input3::misc", false, true), Some(true));
+        assert_eq!(pogo_led_target("input3::micmute", false, false), Some(false));
+        assert_eq!(pogo_led_target("input3::mute", true, false), Some(true));
+        assert_eq!(pogo_led_target("input3::capslock", true, true), None);
+        assert_eq!(pogo_led_target("input3::misc", true, false), Some(false));
+    }
 
     #[test]
     fn parses_wpctl_sinks_and_sources_while_ignoring_speaker_protect_filter() {
@@ -408,6 +496,15 @@ Video
         assert!(!is_relevant_pactl_event("Event 'change' on sink-input #91"));
         assert!(!is_relevant_pactl_event("Event 'new' on source-output #12"));
         assert!(!is_relevant_pactl_event("Event 'change' on client #44"));
+        assert!(wireplumber_default_nodes_pins_smart_filter(
+            "[default-nodes]\ndefault.configured.audio.sink=tb520fu.speaker-protect\n"
+        ));
+        assert!(wireplumber_default_nodes_pins_smart_filter(
+            "[default-nodes]\ndefault.configured.audio.sink=tb520fu.dolby-frontend\n"
+        ));
+        assert!(!wireplumber_default_nodes_pins_smart_filter(
+            "[default-nodes]\ndefault.configured.audio.sink=alsa_output.platform-sound.HiFi__Speaker__sink\n"
+        ));
     }
 
     const REAL_WPCTL_VOL: &str = include_str!("testdata/wpctl-get-volume.txt");

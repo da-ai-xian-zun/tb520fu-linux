@@ -218,6 +218,18 @@ pub struct AtlasEntry {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AtlasStats {
+    pub epoch: u64,
+    pub r8_cur_y: u32,
+    pub rgba_cur_y: u32,
+    pub glyphs_len: usize,
+    pub icons_len: usize,
+    pub bitmaps_len: usize,
+    pub r8_resets: u64,
+    pub rgba_resets: u64,
+}
+
 pub struct AtlasBank {
     pub epoch: u64,
     r8_shelf: ShelfPacker,
@@ -228,6 +240,8 @@ pub struct AtlasBank {
     uploads: Vec<AtlasUpload>,
     photo_slot: Option<(u64, u32, u32, Vec<u8>)>,
     current_photo_id: u64,
+    r8_resets: u64,
+    rgba_resets: u64,
 }
 
 static GLOBAL_ATLAS: OnceLock<Mutex<AtlasBank>> = OnceLock::new();
@@ -245,25 +259,51 @@ impl AtlasBank {
                 uploads: Vec::with_capacity(128),
                 photo_slot: None,
                 current_photo_id: 1, // 1 = wallpaper
+                r8_resets: 0,
+                rgba_resets: 0,
             })
         })
     }
 
-    fn reset_all(&mut self) {
+    pub fn stats(&self) -> AtlasStats {
+        AtlasStats {
+            epoch: self.epoch,
+            r8_cur_y: self.r8_shelf.cur_y + self.r8_shelf.row_h,
+            rgba_cur_y: self.rgba_shelf.cur_y + self.rgba_shelf.row_h,
+            glyphs_len: self.glyphs.len(),
+            icons_len: self.icons.len(),
+            bitmaps_len: self.bitmaps.len(),
+            r8_resets: self.r8_resets,
+            rgba_resets: self.rgba_resets,
+        }
+    }
+
+    /// Reset ONLY the monochrome `R8` shelf (`glyphs` + `IconSet` vector masks) when `2048x2048` fills
+    /// after long uptime (10–20h+), keeping `rgba_shelf` (`bitmaps` + color emoji) warm in VRAM!
+    fn reset_r8(&mut self) {
         self.epoch += 1;
+        self.r8_resets += 1;
         self.r8_shelf.reset();
-        self.rgba_shelf.reset();
-        self.glyphs.clear();
+        self.glyphs.retain(|_, e| e.is_rgba);
         self.icons.clear();
+        self.uploads.retain(|u| u.target != AtlasTarget::R8);
+    }
+
+    /// Reset ONLY the color `RGBA` bitmap/emoji shelf when full, leaving monochrome `R8` glyphs & vector icons untouched.
+    fn reset_rgba(&mut self) {
+        self.epoch += 1;
+        self.rgba_resets += 1;
+        self.rgba_shelf.reset();
+        self.glyphs.retain(|_, e| !e.is_rgba);
         self.bitmaps.clear();
-        self.uploads.clear();
+        self.uploads.retain(|u| u.target != AtlasTarget::Rgba);
     }
 
     pub fn insert_r8(&mut self, w: u32, h: u32, data: Vec<u8>) -> [f32; 4] {
         let pos = match self.r8_shelf.alloc(w, h) {
             Some(p) => p,
             None => {
-                self.reset_all();
+                self.reset_r8();
                 self.r8_shelf.alloc(w, h).unwrap_or((0, 0))
             }
         };
@@ -289,7 +329,7 @@ impl AtlasBank {
         let pos = match self.rgba_shelf.alloc(w, h) {
             Some(p) => p,
             None => {
-                self.reset_all();
+                self.reset_rgba();
                 self.rgba_shelf.alloc(w, h).unwrap_or((0, 0))
             }
         };
@@ -432,6 +472,13 @@ impl Canvas {
                 rad.map(|v| (v * self.scale).max(0.0)),
             )
         });
+    }
+
+    /// Active clip bounds in logical pixels. An empty clip differs from no clip.
+    pub fn current_clip_rect(&self) -> Option<RectF> {
+        self.clip_phys.map(|([x, y, w, h], _)| {
+            RectF::new(x / self.scale, y / self.scale, w / self.scale, h / self.scale)
+        })
     }
 
     pub fn save_clip(&self) -> Option<([f32; 4], [f32; 4])> {
@@ -965,15 +1012,25 @@ mod tests {
             uploads: Vec::new(),
             photo_slot: None,
             current_photo_id: 1,
+            r8_resets: 0,
+            rgba_resets: 0,
         };
+        let _ = bank.insert_rgba(16, 16, vec![255; 16 * 16 * 4]);
+        bank.bitmaps.insert(42, [0.0; 4]);
+        bank.icons.insert(("globe", 16, 16, 20), [0.0; 4]);
         let chunk = ATLAS_DIM - 4;
         let uv0 = bank.insert_r8(chunk, chunk, vec![255; (chunk * chunk) as usize]);
         assert!(uv0[0] > 0.0 && uv0[2] < 1.0);
-        // Second full-atlas allocation forces reset_all() + epoch bump
+        // Second full-atlas R8 allocation forces reset_r8() + epoch bump:
+        // R8 vector `icons` must clear so stale R8 UVs never alias new glyphs, while RGBA `bitmaps` survive!
         let _ = bank.insert_r8(64, 64, vec![128; 64 * 64]);
         assert_eq!(bank.epoch, 2);
+        assert_eq!(bank.stats().r8_resets, 1);
+        assert_eq!(bank.stats().rgba_resets, 0);
+        assert_eq!(bank.icons.len(), 0);
+        assert_eq!(bank.bitmaps.len(), 1);
         let (_, pending, _) = bank.take_pending();
-        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.len(), 2); // 1 surviving RGBA + 1 fresh R8
     }
 
     #[test]

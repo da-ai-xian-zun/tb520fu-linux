@@ -8,8 +8,13 @@ use tb520fu_ui::svg_icons::IconSet;
 use tb520fu_ui::text::{FontWeight, TextEngine};
 use tb520fu_ui::widgets::draw_origin_pill_slider;
 
-use crate::layouts::{hint_for, KbLayout, KbMode, KeyDef, KeyKind, Lang, EMOJI_CATS, NUM_LIST, SYM_CATS};
-use crate::state::{OskState, PanelKind};
+use crate::layouts::{
+    hint_for, layout_picker_rects, toolbox_cell_geom, ClipboardPanelGeom, DockCandidatesGeom,
+    DockEmojiGeom, DockSymbolsGeom, FeedbackPanelGeom, KbLayout, KbMode, KeyDef, KeyKind, Lang,
+    SideCandidatesGeom, SideEmojiGeom, SideSymbolsGeom, TextEditPanelGeom, EMOJI_CATS, NUM_LIST,
+    SYM_CATS,
+};
+use crate::state::{OskState, PanelKind, SideDigitRole};
 
 pub struct OskRenderer {
     pub icons: IconSet,
@@ -42,9 +47,14 @@ impl OskRenderer {
 
         let m = state.metrics;
         let u = m.u;
-        let ox = m.fpad;
-        let oy = m.fpad + state.current_slide_offset();
-        if oy >= canvas.logical_height() + 4.0 {
+        let slide = state.current_slide_offset();
+        let (ox, oy) = if state.is_side_active() {
+            let sx = slide * (m.kb_w / m.kb_h.max(1.0));
+            (m.fpad + sx, m.fpad)
+        } else {
+            (m.fpad, m.fpad + slide)
+        };
+        if oy >= canvas.logical_height() + 4.0 || ox >= canvas.logical_width() + 4.0 {
             return;
         }
 
@@ -215,8 +225,9 @@ impl OskRenderer {
             return;
         }
 
-        // Composing mode: preedit + horizontal candidate strip
-        if state.composing() {
+        // Composing mode: preedit + horizontal candidate strip (suppressed in `KbMode::Side`,
+        // which delegates the candidate strip to the input-box `tb520fu-ime-popup`).
+        if state.uses_top_band_candidates() {
             state.cand_rects.clear();
             if !state.preedit.is_empty() {
                 self.text.draw_in_rect(
@@ -305,7 +316,7 @@ impl OskRenderer {
             }
             let pill_left = voice_btn_r.map_or(16.0 * u, |vr| vr.x + vr.w + 8.0 * u);
             let pill_right = collapse_btn_r.map_or(m.kb_w - 16.0 * u, |cr| cr.x - 8.0 * u);
-            if pill_right > pill_left + 48.0 * u {
+            if pill_right > pill_left + 44.0 * u {
                 let pr = RectF::new(
                     ox + pill_left,
                     oy + 7.0 * u,
@@ -313,10 +324,14 @@ impl OskRenderer {
                     m.band_h - 14.0 * u,
                 );
                 canvas.fill_round_rect(pr, 12.0 * u, pal.acc_soft);
-                let dot_r = RectF::new(pr.x + 12.0 * u, oy + (m.band_h - 8.0 * u) * 0.5, 8.0 * u, 8.0 * u);
+                let dot_r = RectF::new(pr.x + 10.0 * u, oy + (m.band_h - 8.0 * u) * 0.5, 8.0 * u, 8.0 * u);
                 canvas.fill_round_rect(dot_r, 4.0 * u, pal.danger);
                 let preview = if state.voice_partial.is_empty() {
-                    "正在聆听语音…（再次轻触麦克风结束）"
+                    if pr.w < 150.0 * u {
+                        "聆听中…"
+                    } else {
+                        "正在聆听语音…（再次轻触麦克风结束）"
+                    }
                 } else {
                     state.voice_partial.as_str()
                 };
@@ -377,7 +392,27 @@ impl OskRenderer {
             let sink = if down && pal.press_sinks { 1.0 * u } else { 0.0 };
             let r = RectF::new(ox + kd.rect.x, oy + kd.rect.y + sink, kd.rect.w, kd.rect.h);
 
-            let (bg, lip_col) = if kd.kind == KeyKind::Enter && kd.send {
+            let side_role = state.side_digit_slot_role(kd.id);
+            let (bg, lip_col) = if let Some(role) = side_role {
+                match role {
+                    SideDigitRole::Candidate { primary: true, .. } => (
+                        if down { pal.acc.with_alpha(0.32) } else { pal.acc_soft },
+                        pal.lip,
+                    ),
+                    SideDigitRole::Candidate { primary: false, .. }
+                    | SideDigitRole::PagePrev { enabled: true }
+                    | SideDigitRole::PageNext { enabled: true } => (
+                        if down { pal.key_p } else { pal.key },
+                        if down { pal.lip_p } else { pal.lip },
+                    ),
+                    SideDigitRole::InactiveSlot(_)
+                    | SideDigitRole::PagePrev { enabled: false }
+                    | SideDigitRole::PageNext { enabled: false } => (
+                        pal.fn_key.with_alpha(0.55),
+                        Rgba::TRANSPARENT,
+                    ),
+                }
+            } else if kd.kind == KeyKind::Enter && kd.send {
                 (if down { pal.acc_p } else { pal.acc }, pal.acc_lip)
             } else if kd.kind == KeyKind::Shift && state.shift > 0 {
                 (if down { pal.key_p } else { pal.key }, pal.lip)
@@ -446,15 +481,50 @@ impl OskRenderer {
                     );
                 }
                 KeyKind::Digit => {
-                    self.text.draw_in_rect(
-                        canvas,
-                        kd.ch,
-                        r,
-                        23.5 * u * fs,
-                        FontWeight::Medium,
-                        pal.ink,
-                        Align::Center,
-                    );
+                    if let Some(role) = side_role {
+                        let (glyph, fsz, wt, col) = match role {
+                            SideDigitRole::Candidate { primary, .. } => (
+                                kd.ch,
+                                20.5 * u * fs,
+                                if primary { FontWeight::SemiBold } else { FontWeight::Medium },
+                                if primary { pal.acc_ink } else { pal.ink },
+                            ),
+                            SideDigitRole::PagePrev { enabled } => (
+                                "▲",
+                                15.0 * u * fs,
+                                FontWeight::SemiBold,
+                                if enabled { pal.acc_ink } else { pal.ink3.with_alpha(0.35) },
+                            ),
+                            SideDigitRole::PageNext { enabled } => (
+                                "▼",
+                                15.0 * u * fs,
+                                FontWeight::SemiBold,
+                                if enabled { pal.acc_ink } else { pal.ink3.with_alpha(0.35) },
+                            ),
+                            SideDigitRole::InactiveSlot(_) => (
+                                kd.ch,
+                                17.5 * u * fs,
+                                FontWeight::Normal,
+                                pal.ink3.with_alpha(0.32),
+                            ),
+                        };
+                        self.text.draw_in_rect(canvas, glyph, r, fsz, wt, col, Align::Center);
+                    } else {
+                        let fsz = if kd.id.starts_with("sd") {
+                            19.5 * u * fs
+                        } else {
+                            23.5 * u * fs
+                        };
+                        self.text.draw_in_rect(
+                            canvas,
+                            kd.ch,
+                            r,
+                            fsz,
+                            FontWeight::Medium,
+                            pal.ink,
+                            Align::Center,
+                        );
+                    }
                 }
                 KeyKind::Punct => {
                     self.text.draw_in_rect(
@@ -468,15 +538,26 @@ impl OskRenderer {
                     );
                 }
                 KeyKind::Sep => {
-                    self.text.draw_in_rect(
-                        canvas,
-                        "分词",
-                        r,
-                        15.0 * u * fs,
-                        FontWeight::Medium,
-                        pal.ink,
-                        Align::Center,
-                    );
+                    if state.composing() {
+                        self.text.draw_in_rect(
+                            canvas,
+                            "分词",
+                            r,
+                            15.0 * u * fs,
+                            FontWeight::Medium,
+                            pal.ink,
+                            Align::Center,
+                        );
+                    } else {
+                        let sz = 22.0 * u * fs;
+                        let ir = RectF::new(r.x + (r.w - sz) * 0.5, r.y + (r.h - sz) * 0.5, sz, sz);
+                        let (ic, fg) = match state.shift {
+                            2 => ("shift_lock", pal.acc_ink),
+                            1 => ("shift_once", pal.acc_ink),
+                            _ => ("shift", pal.icon),
+                        };
+                        self.icons.draw(canvas, ic, ir, fg, 2.0);
+                    }
                 }
                 KeyKind::Sym => {
                     self.text.draw_in_rect(
@@ -663,17 +744,13 @@ impl OskRenderer {
         let m = state.metrics;
         let u = m.u;
         let pal = &state.pal;
-        let fl = state.prefs.mode == KbMode::Float;
-        let inset = 12.5 * u;
-        let gap = 12.0 * u;
-        let top_y = m.band_h + 6.0 * u;
-        let cols = if fl { 4 } else { 6 };
-        let grid_w = m.kb_w - 2.0 * inset;
-        let grid_h = m.kb_h - top_y - m.bot_h;
-        let cw = (grid_w - ((cols - 1) as f32) * gap) / (cols as f32);
         let tiles = OskState::toolbox_tiles();
-        let rows = (tiles.len() + cols - 1) / cols;
-        let ch = (grid_h - ((rows - 1) as f32) * gap) / (rows as f32);
+        let (inset, gap, top_y, cols, cw, ch) = toolbox_cell_geom(
+            &m,
+            state.prefs.mode == KbMode::Float,
+            state.is_side_active(),
+            tiles.len(),
+        );
 
         for (i, &(id, icon, label, is_toggle)) in tiles.iter().enumerate() {
             let c = i % cols;
@@ -715,9 +792,10 @@ impl OskRenderer {
         let m = state.metrics;
         let u = m.u;
         let pal = &state.pal;
-        let inset = 16.0 * u;
-        let gap = 12.0 * u;
+        let is_side = state.is_side_active();
+        let inset = if is_side { 10.0 * u } else { 16.0 * u };
         let w = m.kb_w - 2.0 * inset;
+        let (lang_rects, mode_title_y, mode_rects) = layout_picker_rects(&m, is_side);
 
         self.text.draw_in_rect(
             canvas,
@@ -729,7 +807,6 @@ impl OskRenderer {
             Align::Left,
         );
 
-        let row1_y = oy + m.band_h + 36.0 * u;
         let row1 = [
             ("zh", "中文全键", state.layout == KbLayout::Main && state.lang == Lang::Zh),
             ("en", "English", state.layout == KbLayout::Main && state.lang == Lang::En),
@@ -737,9 +814,9 @@ impl OskRenderer {
             ("num", "数字九键", state.layout == KbLayout::Num),
             ("sym", "符号面板", false),
         ];
-        let cw1 = (w - 4.0 * gap) / 5.0;
         for (i, &(_, lbl, sel)) in row1.iter().enumerate() {
-            let r = RectF::new(ox + inset + (i as f32) * (cw1 + gap), row1_y, cw1, 74.0 * u);
+            let lr = lang_rects[i];
+            let r = RectF::new(ox + lr.x, oy + lr.y, lr.w, lr.h);
             canvas.fill_round_rect(r, 14.0 * u, if sel { pal.acc_soft } else { pal.card });
             if sel {
                 canvas.stroke_round_rect(r, 14.0 * u, 1.5, pal.acc);
@@ -748,50 +825,64 @@ impl OskRenderer {
                 canvas,
                 lbl,
                 r,
-                15.0 * u,
+                if r.w < 78.0 * u { 12.2 * u } else { 14.5 * u },
                 if sel { FontWeight::SemiBold } else { FontWeight::Medium },
                 if sel { pal.acc_ink } else { pal.ink },
                 Align::Center,
             );
         }
 
-        let row2_title_y = row1_y + 78.0 * u + 8.0 * u;
         self.text.draw_in_rect(
             canvas,
             "键盘形态",
-            RectF::new(ox + inset, row2_title_y, w, 24.0 * u),
+            RectF::new(ox + inset, oy + mode_title_y, w, 24.0 * u),
             13.0 * u,
             FontWeight::Medium,
             pal.ink3,
             Align::Left,
         );
 
-        let row2_y = row1_y + 78.0 * u + 36.0 * u;
         let row2 = [
             ("dock", "标准停靠", KbMode::Dock),
             ("split", "拇指分离", KbMode::Split),
             ("float", "自由悬浮", KbMode::Float),
+            ("split", "右侧竖列", KbMode::Side),
         ];
-        let cw2 = (w - 2.0 * gap) / 3.0;
         for (i, &(ic, lbl, mode)) in row2.iter().enumerate() {
             let sel = state.prefs.mode == mode;
-            let r = RectF::new(ox + inset + (i as f32) * (cw2 + gap), row2_y, cw2, 74.0 * u);
+            let mr = mode_rects[i];
+            let r = RectF::new(ox + mr.x, oy + mr.y, mr.w, mr.h);
             canvas.fill_round_rect(r, 14.0 * u, if sel { pal.acc_soft } else { pal.card });
             if sel {
                 canvas.stroke_round_rect(r, 14.0 * u, 1.5, pal.acc);
             }
             let fg = if sel { pal.acc_ink } else { pal.ink };
-            let ic_r = RectF::new(r.x + 20.0 * u, r.y + (r.h - 24.0 * u) * 0.5, 24.0 * u, 24.0 * u);
-            self.icons.draw(canvas, ic, ic_r, fg, 2.0);
-            self.text.draw_in_rect(
-                canvas,
-                lbl,
-                RectF::new(r.x + 52.0 * u, r.y, r.w - 60.0 * u, r.h),
-                15.0 * u,
-                if sel { FontWeight::SemiBold } else { FontWeight::Medium },
-                fg,
-                Align::Left,
-            );
+            if r.w < 120.0 * u {
+                let ic_sz = 20.0 * u;
+                let ic_r = RectF::new(r.x + (r.w - ic_sz) * 0.5, r.y + 11.0 * u, ic_sz, ic_sz);
+                self.icons.draw(canvas, ic, ic_r, fg, 1.9);
+                self.text.draw_in_rect(
+                    canvas,
+                    lbl,
+                    RectF::new(r.x + 2.0 * u, r.y + 36.0 * u, r.w - 4.0 * u, r.h - 40.0 * u),
+                    11.8 * u,
+                    if sel { FontWeight::SemiBold } else { FontWeight::Medium },
+                    fg,
+                    Align::Center,
+                );
+            } else {
+                let ic_r = RectF::new(r.x + 20.0 * u, r.y + (r.h - 24.0 * u) * 0.5, 24.0 * u, 24.0 * u);
+                self.icons.draw(canvas, ic, ic_r, fg, 2.0);
+                self.text.draw_in_rect(
+                    canvas,
+                    lbl,
+                    RectF::new(r.x + 52.0 * u, r.y, r.w - 60.0 * u, r.h),
+                    15.0 * u,
+                    if sel { FontWeight::SemiBold } else { FontWeight::Medium },
+                    fg,
+                    Align::Left,
+                );
+            }
         }
     }
 
@@ -799,20 +890,24 @@ impl OskRenderer {
         let m = state.metrics;
         let u = m.u;
         let pal = &state.pal;
-        let inset = 16.0 * u;
+        let fg = FeedbackPanelGeom::compute(&m);
 
-        let local_vol = state.feedback_vol_rect();
         self.text.draw_in_rect(
             canvas,
             "按键音量",
-            RectF::new(ox + local_vol.x, oy + m.band_h + 12.0 * u, local_vol.w, 26.0 * u),
+            RectF::new(
+                ox + fg.vol_title_rect.x,
+                oy + fg.vol_title_rect.y,
+                fg.vol_title_rect.w,
+                fg.vol_title_rect.h,
+            ),
             13.5 * u,
             FontWeight::Medium,
             pal.ink3,
             Align::Left,
         );
 
-        let vol_r = RectF::new(ox + local_vol.x, oy + local_vol.y, local_vol.w, local_vol.h);
+        let vol_r = RectF::new(ox + fg.vol_rect.x, oy + fg.vol_rect.y, fg.vol_rect.w, fg.vol_rect.h);
         let frac = (state.prefs.vol as f32) / 10.0;
         let right_txt = if state.prefs.vol == 0 {
             "静音".to_string()
@@ -836,26 +931,30 @@ impl OskRenderer {
         self.text.draw_in_rect(
             canvas,
             "音效风格",
-            RectF::new(ox + inset, oy + m.band_h + 104.0 * u, local_vol.w, 24.0 * u),
+            RectF::new(
+                ox + fg.style_title_rect.x,
+                oy + fg.style_title_rect.y,
+                fg.style_title_rect.w,
+                fg.style_title_rect.h,
+            ),
             13.5 * u,
             FontWeight::Medium,
             pal.ink3,
             Align::Left,
         );
 
-        let style_y = oy + m.band_h + 132.0 * u;
-        let track_r = RectF::new(ox + inset, style_y, local_vol.w, 54.0 * u);
+        let track_r = RectF::new(
+            ox + fg.style_track_rect.x,
+            oy + fg.style_track_rect.y,
+            fg.style_track_rect.w,
+            fg.style_track_rect.h,
+        );
         canvas.fill_round_rect(track_r, 14.0 * u, pal.card);
 
-        let sw = (local_vol.w - 16.0 * u) / 3.0;
         for (i, &(code, lbl)) in [("std", "标准"), ("soft", "柔和"), ("mech", "机械")].iter().enumerate() {
             let sel = state.prefs.sound == code;
-            let sr = RectF::new(
-                ox + inset + 4.0 * u + (i as f32) * (sw + 4.0 * u),
-                style_y + 4.0 * u,
-                sw,
-                46.0 * u,
-            );
+            let sl = fg.style_rects[i];
+            let sr = RectF::new(ox + sl.x, oy + sl.y, sl.w, sl.h);
             if sel {
                 canvas.fill_round_rect(sr, 11.0 * u, pal.acc_soft);
                 canvas.stroke_round_rect(sr, 11.0 * u, 1.2, pal.acc);
@@ -876,16 +975,13 @@ impl OskRenderer {
         let m = state.metrics;
         let u = m.u;
         let pal = &state.pal;
-        let fl = state.prefs.mode == KbMode::Float;
-        let inset = 12.5 * u;
-        let gap = 12.0 * u;
-        let row_h = 58.0 * u;
-        let top_y = m.band_h + 6.0 * u;
-        let area_w = m.kb_w - 2.0 * inset;
-        let area_h = m.kb_h - top_y - m.bot_h;
+        let eg = TextEditPanelGeom::compute(
+            &m,
+            state.prefs.mode == KbMode::Float || state.is_side_active(),
+        );
 
         // 1. Trackpad card
-        let pad_local = state.edit_trackpad_rect();
+        let pad_local = eg.pad_rect;
         let pad_r = RectF::new(ox + pad_local.x, oy + pad_local.y, pad_local.w, pad_local.h);
         canvas.fill_round_rect(pad_r, 16.0 * u, pal.card);
         canvas.stroke_round_rect(pad_r, 16.0 * u, 1.0, pal.hair);
@@ -913,28 +1009,18 @@ impl OskRenderer {
         }
 
         // 2. 3x3 Navigation cross
-        let cross_x = if fl { inset } else { pad_local.x + pad_local.w + gap };
-        let cross_y = if fl { pad_local.y + pad_local.h + gap } else { top_y };
-        let cross_w = if fl { area_w } else { inset + area_w - cross_x };
-        let cross_h = pad_local.h;
-        let bw = (cross_w - 20.0 * u) / 3.0;
-        let bh = (cross_h - 20.0 * u) / 3.0;
-        let cells: &[(usize, usize, &str, Option<&str>)] = &[
-            (0, 0, "行首", Some("home")),
-            (1, 0, "", Some("arrow_up")),
-            (2, 0, "行尾", Some("end")),
-            (0, 1, "", Some("arrow_left")),
-            (1, 1, "选取", None),
-            (2, 1, "", Some("arrow_right")),
-            (1, 2, "", Some("arrow_down")),
+        let cells: &[(&str, Option<&str>)] = &[
+            ("行首", Some("home")),
+            ("", Some("arrow_up")),
+            ("行尾", Some("end")),
+            ("", Some("arrow_left")),
+            ("选取", None),
+            ("", Some("arrow_right")),
+            ("", Some("arrow_down")),
         ];
-        for &(c, r, lbl, ic_opt) in cells {
-            let rect = RectF::new(
-                ox + cross_x + (c as f32) * (bw + 10.0 * u),
-                oy + cross_y + (r as f32) * (bh + 10.0 * u),
-                bw,
-                bh,
-            );
+        for (i, &(lbl, ic_opt)) in cells.iter().enumerate() {
+            let cl = eg.cross_rects[i];
+            let rect = RectF::new(ox + cl.x, oy + cl.y, cl.w, cl.h);
             let is_sel = lbl == "选取" && state.edit_selecting;
             canvas.fill_round_rect(rect, 12.0 * u, if is_sel { pal.acc } else { pal.key });
             let fg = if is_sel { Rgba::WHITE } else { pal.ink };
@@ -956,9 +1042,7 @@ impl OskRenderer {
             }
         }
 
-        // 3. Bottom action row (`全选 / 剪切 / 复制 / 粘贴 / 删除`)
-        let bot_y = oy + top_y + area_h - row_h;
-        let act_w = (area_w - 4.0 * gap) / 5.0;
+        // 3. Bottom action row (`全选 / 剪切 / 复制 / 粘贴 / 退格`)
         let acts = [
             ("select_all", "全选"),
             ("cut", "剪切"),
@@ -967,25 +1051,46 @@ impl OskRenderer {
             ("backspace", "退格"),
         ];
         for (i, &(ic, lbl)) in acts.iter().enumerate() {
-            let rect = RectF::new(ox + inset + (i as f32) * (act_w + gap), bot_y, act_w, row_h);
+            let bl = eg.bot_rects[i];
+            let rect = RectF::new(ox + bl.x, oy + bl.y, bl.w, bl.h);
             canvas.fill_round_rect(rect, 12.0 * u, pal.fn_key);
-            let ic_sz = 20.0 * u;
-            self.icons.draw(
-                canvas,
-                ic,
-                RectF::new(rect.x + 18.0 * u, rect.y + (rect.h - ic_sz) * 0.5, ic_sz, ic_sz),
-                pal.icon,
-                1.9,
-            );
-            self.text.draw_in_rect(
-                canvas,
-                lbl,
-                RectF::new(rect.x + 42.0 * u, rect.y, rect.w - 48.0 * u, rect.h),
-                14.5 * u,
-                FontWeight::Medium,
-                pal.ink,
-                Align::Left,
-            );
+            if rect.w < 96.0 * u {
+                let ic_sz = 17.5 * u;
+                self.icons.draw(
+                    canvas,
+                    ic,
+                    RectF::new(rect.x + (rect.w - ic_sz) * 0.5, rect.y + 8.0 * u, ic_sz, ic_sz),
+                    pal.icon,
+                    1.85,
+                );
+                self.text.draw_in_rect(
+                    canvas,
+                    lbl,
+                    RectF::new(rect.x + 2.0 * u, rect.y + 28.0 * u, rect.w - 4.0 * u, rect.h - 30.0 * u),
+                    11.5 * u,
+                    FontWeight::Medium,
+                    pal.ink,
+                    Align::Center,
+                );
+            } else {
+                let ic_sz = 20.0 * u;
+                self.icons.draw(
+                    canvas,
+                    ic,
+                    RectF::new(rect.x + 18.0 * u, rect.y + (rect.h - ic_sz) * 0.5, ic_sz, ic_sz),
+                    pal.icon,
+                    1.9,
+                );
+                self.text.draw_in_rect(
+                    canvas,
+                    lbl,
+                    RectF::new(rect.x + 42.0 * u, rect.y, rect.w - 48.0 * u, rect.h),
+                    14.5 * u,
+                    FontWeight::Medium,
+                    pal.ink,
+                    Align::Left,
+                );
+            }
         }
     }
 
@@ -993,31 +1098,144 @@ impl OskRenderer {
         let m = state.metrics;
         let u = m.u;
         let pal = &state.pal;
-        let fl = state.prefs.mode == KbMode::Float;
-        let inset = 12.5 * u;
-        let gap = 10.0 * u;
-        let row_h = 56.0 * u;
-        let top_y = m.band_h + 6.0 * u;
-        let bar_y = m.kb_h - m.bot_h - row_h;
-        let grid_h = bar_y - top_y - 10.0 * u;
-        let right_w = if fl { 74.0 * u } else { 108.0 * u };
-        let grid_w = m.kb_w - 2.0 * inset - right_w - gap;
+        if state.is_side_active() {
+            let sg = SideSymbolsGeom::compute(&m, state.sym_cat);
+            let syms = SYM_CATS[state.sym_cat.min(SYM_CATS.len() - 1)].1;
+
+            // 1. Top 4×2 category pills + lock toggle (`~74 × 30 px` each, zero CJK overlap)
+            for (i, &(name, _)) in SYM_CATS.iter().enumerate() {
+                let lr = sg.cat_rects[i];
+                let cr = RectF::new(ox + lr.x, oy + lr.y, lr.w, lr.h);
+                let sel = i == state.sym_cat;
+                canvas.fill_round_rect(cr, 9.0 * u, if sel { pal.acc_soft } else { pal.card });
+                if sel {
+                    canvas.stroke_round_rect(cr, 9.0 * u, 1.2, pal.acc.with_alpha(0.55));
+                }
+                self.text.draw_in_rect(
+                    canvas,
+                    name,
+                    cr,
+                    12.8 * u,
+                    if sel { FontWeight::SemiBold } else { FontWeight::Normal },
+                    if sel { pal.acc_ink } else { pal.ink2 },
+                    Align::Center,
+                );
+            }
+            let lock_local = sg.cat_rects[7];
+            let lock_r = RectF::new(ox + lock_local.x, oy + lock_local.y, lock_local.w, lock_local.h);
+            let locked = state.prefs.sym_lock;
+            canvas.fill_round_rect(lock_r, 9.0 * u, if locked { pal.acc_soft } else { pal.fn_key });
+            if locked {
+                canvas.stroke_round_rect(lock_r, 9.0 * u, 1.2, pal.acc.with_alpha(0.55));
+            }
+            let l_fg = if locked { pal.acc_ink } else { pal.icon2 };
+            let l_ic = RectF::new(
+                lock_r.x + 10.0 * u,
+                lock_r.y + (lock_r.h - 15.0 * u) * 0.5,
+                15.0 * u,
+                15.0 * u,
+            );
+            self.icons.draw(canvas, "lock", l_ic, l_fg, 1.85);
+            self.text.draw_in_rect(
+                canvas,
+                "锁定",
+                RectF::new(lock_r.x + 27.0 * u, lock_r.y, lock_r.w - 30.0 * u, lock_r.h),
+                12.4 * u,
+                FontWeight::Medium,
+                l_fg,
+                Align::Left,
+            );
+
+            // 2. Full-width natural-proportioned symbol grid (`~57 × 42 px` keys, ~70 symbols visible at once)
+            let grid_r = RectF::new(
+                ox + sg.grid_rect.x,
+                oy + sg.grid_rect.y,
+                sg.grid_rect.w,
+                sg.grid_rect.h,
+            );
+            canvas.set_clip_round_rect(Some((grid_r, [12.0 * u; 4])));
+            for (idx, &s) in syms.iter().enumerate() {
+                let c = idx % sg.cols;
+                let r = idx / sg.cols;
+                let cy = grid_r.y + (r as f32) * sg.ch - state.panel_scroll_y;
+                if cy + sg.ch < grid_r.y || cy > grid_r.y + grid_r.h {
+                    continue;
+                }
+                let cell = RectF::new(
+                    grid_r.x + (c as f32) * sg.cw + 2.5 * u,
+                    cy + 2.5 * u,
+                    sg.cw - 5.0 * u,
+                    sg.ch - 5.0 * u,
+                );
+                canvas.fill_round_rect(cell, 9.0 * u, pal.key);
+                let fsz = if s.len() > 6 {
+                    12.2 * u
+                } else if s.len() > 3 {
+                    13.8 * u
+                } else {
+                    17.5 * u
+                };
+                self.text
+                    .draw_in_rect(canvas, s, cell, fsz, FontWeight::Normal, pal.ink, Align::Center);
+            }
+            canvas.set_clip_round_rect(None);
+
+            // 3. Bottom compact horizontal action bar (`返回 | 空格 | 退格 | 回车`)
+            let b0 = sg.bot_rects[0];
+            let back_r = RectF::new(ox + b0.x, oy + b0.y, b0.w, b0.h);
+            canvas.fill_round_rect(back_r, 11.0 * u, pal.fn_key);
+            self.text.draw_in_rect(
+                canvas,
+                "返回",
+                back_r,
+                13.8 * u,
+                FontWeight::Medium,
+                pal.ink,
+                Align::Center,
+            );
+
+            for (bi, ic) in [(1usize, "__space"), (2, "backspace"), (3, "enter")] {
+                let bl = sg.bot_rects[bi];
+                let br = RectF::new(ox + bl.x, oy + bl.y, bl.w, bl.h);
+                let is_enter = bi == 3;
+                canvas.fill_round_rect(br, 11.0 * u, if is_enter { pal.acc } else { pal.fn_key });
+                let sz = 20.0 * u;
+                let iw = if ic == "__space" { sz * 1.8 } else { sz };
+                self.icons.draw(
+                    canvas,
+                    ic,
+                    RectF::new(br.x + (br.w - iw) * 0.5, br.y + (br.h - sz) * 0.5, iw, sz),
+                    if is_enter { Rgba::WHITE } else { pal.icon },
+                    2.0,
+                );
+            }
+            return;
+        }
+
+        let sg = DockSymbolsGeom::compute(&m, state.prefs.mode == KbMode::Float, state.sym_cat);
 
         // Symbol grid
-        let grid_r = RectF::new(ox + inset, oy + top_y, grid_w, grid_h);
+        let grid_r = RectF::new(
+            ox + sg.grid_rect.x,
+            oy + sg.grid_rect.y,
+            sg.grid_rect.w,
+            sg.grid_rect.h,
+        );
         canvas.set_clip_round_rect(Some((grid_r, [12.0 * u; 4])));
         let syms = SYM_CATS[state.sym_cat.min(SYM_CATS.len() - 1)].1;
-        let cols = if fl { 5 } else if state.sym_cat == 1 { 11 } else { 10 };
-        let cw = grid_w / (cols as f32);
-        let ch = grid_h / 3.0;
         for (idx, &s) in syms.iter().enumerate() {
-            let c = idx % cols;
-            let r = idx / cols;
-            let cy = oy + top_y + (r as f32) * ch - state.panel_scroll_y;
-            if cy + ch < oy + top_y || cy > oy + top_y + grid_h {
+            let c = idx % sg.cols;
+            let r = idx / sg.cols;
+            let cy = grid_r.y + (r as f32) * sg.ch - state.panel_scroll_y;
+            if cy + sg.ch < grid_r.y || cy > grid_r.y + grid_r.h {
                 continue;
             }
-            let cell = RectF::new(ox + inset + (c as f32) * cw + 3.0 * u, cy + 3.0 * u, cw - 6.0 * u, ch - 6.0 * u);
+            let cell = RectF::new(
+                grid_r.x + (c as f32) * sg.cw + 3.0 * u,
+                cy + 3.0 * u,
+                sg.cw - 6.0 * u,
+                sg.ch - 6.0 * u,
+            );
             canvas.fill_round_rect(cell, 9.0 * u, pal.key);
             let fsz = if s.len() > 4 { 12.5 * u } else { 18.0 * u };
             self.text.draw_in_rect(canvas, s, cell, fsz, FontWeight::Normal, pal.ink, Align::Center);
@@ -1025,10 +1243,9 @@ impl OskRenderer {
         canvas.set_clip_round_rect(None);
 
         // Right column (`退格 / 空格 / 回车`)
-        let rx = ox + m.kb_w - inset - right_w;
-        let rh = (grid_h - 12.0 * u) / 3.0;
         for (i, ic) in ["backspace", "__space", "enter"].iter().enumerate() {
-            let rr = RectF::new(rx, oy + top_y + (i as f32) * (rh + 6.0 * u), right_w, rh);
+            let rl = sg.right_rects[i];
+            let rr = RectF::new(ox + rl.x, oy + rl.y, rl.w, rl.h);
             let is_enter = i == 2;
             canvas.fill_round_rect(rr, 10.0 * u, if is_enter { pal.acc } else { pal.fn_key });
             let sz = 22.0 * u;
@@ -1043,17 +1260,24 @@ impl OskRenderer {
         }
 
         // Bottom category bar (`返回` + 7 categories + `锁定`)
-        let by = oy + bar_y;
-        let back_r = RectF::new(ox + inset, by, 84.0 * u, row_h);
+        let back_r = RectF::new(
+            ox + sg.back_rect.x,
+            oy + sg.back_rect.y,
+            sg.back_rect.w,
+            sg.back_rect.h,
+        );
         canvas.fill_round_rect(back_r, 12.0 * u, pal.fn_key);
         self.text.draw_in_rect(canvas, "返回", back_r, 14.5 * u, FontWeight::Medium, pal.ink, Align::Center);
 
-        let mid_x = ox + inset + 92.0 * u;
-        let mid_w = m.kb_w - 2.0 * inset - 192.0 * u;
-        canvas.fill_round_rect(RectF::new(mid_x, by, mid_w, row_h), 12.0 * u, pal.card);
-        let cat_w = mid_w / (SYM_CATS.len() as f32);
+        let ct = RectF::new(
+            ox + sg.cat_track_rect.x,
+            oy + sg.cat_track_rect.y,
+            sg.cat_track_rect.w,
+            sg.cat_track_rect.h,
+        );
+        canvas.fill_round_rect(ct, 12.0 * u, pal.card);
         for (i, &(name, _)) in SYM_CATS.iter().enumerate() {
-            let cr = RectF::new(mid_x + (i as f32) * cat_w, by, cat_w, row_h);
+            let cr = RectF::new(ct.x + (i as f32) * sg.cat_w, ct.y, sg.cat_w, ct.h);
             let sel = i == state.sym_cat;
             if sel {
                 canvas.fill_round_rect(cr.inset(3.0 * u, 5.0 * u), 9.0 * u, pal.acc_soft);
@@ -1069,16 +1293,26 @@ impl OskRenderer {
             );
         }
 
-        let lock_r = RectF::new(ox + m.kb_w - inset - 92.0 * u, by, 92.0 * u, row_h);
+        let lock_r = RectF::new(
+            ox + sg.lock_rect.x,
+            oy + sg.lock_rect.y,
+            sg.lock_rect.w,
+            sg.lock_rect.h,
+        );
         let locked = state.prefs.sym_lock;
         canvas.fill_round_rect(lock_r, 12.0 * u, if locked { pal.acc_soft } else { pal.fn_key });
-        let l_ic = RectF::new(lock_r.x + 14.0 * u, lock_r.y + (row_h - 18.0 * u) * 0.5, 18.0 * u, 18.0 * u);
+        let l_ic = RectF::new(
+            lock_r.x + 14.0 * u,
+            lock_r.y + (lock_r.h - 18.0 * u) * 0.5,
+            18.0 * u,
+            18.0 * u,
+        );
         let l_fg = if locked { pal.acc_ink } else { pal.icon2 };
         self.icons.draw(canvas, "lock", l_ic, l_fg, 1.9);
         self.text.draw_in_rect(
             canvas,
             "锁定",
-            RectF::new(lock_r.x + 34.0 * u, lock_r.y, lock_r.w - 40.0 * u, row_h),
+            RectF::new(lock_r.x + 34.0 * u, lock_r.y, lock_r.w - 40.0 * u, lock_r.h),
             13.5 * u,
             FontWeight::Medium,
             l_fg,
@@ -1090,43 +1324,133 @@ impl OskRenderer {
         let m = state.metrics;
         let u = m.u;
         let pal = &state.pal;
-        let fl = state.prefs.mode == KbMode::Float;
-        let inset = 12.5 * u;
-        let row_h = 56.0 * u;
-        let top_y = m.band_h + 6.0 * u;
-        let bar_y = m.kb_h - m.bot_h - row_h;
-        let grid_h = bar_y - top_y - 10.0 * u;
-        let grid_w = m.kb_w - 2.0 * inset;
+        if state.is_side_active() {
+            let eg = SideEmojiGeom::compute(&m);
+            let grid_r = RectF::new(
+                ox + eg.grid_rect.x,
+                oy + eg.grid_rect.y,
+                eg.grid_rect.w,
+                eg.grid_rect.h,
+            );
+            canvas.set_clip_round_rect(Some((grid_r, [12.0 * u; 4])));
+            let items = state.emoji_items(state.emo_cat);
+            for (idx, em) in items.iter().enumerate() {
+                let c = idx % eg.cols;
+                let r = idx / eg.cols;
+                let cy = grid_r.y + (r as f32) * eg.ch - state.panel_scroll_y;
+                if cy + eg.ch < grid_r.y || cy > grid_r.y + grid_r.h {
+                    continue;
+                }
+                let cell = RectF::new(grid_r.x + (c as f32) * eg.cw, cy, eg.cw, eg.ch);
+                self.text.draw_in_rect(
+                    canvas,
+                    em,
+                    cell,
+                    26.0 * u,
+                    FontWeight::Normal,
+                    Rgba::WHITE,
+                    Align::Center,
+                );
+            }
+            canvas.set_clip_round_rect(None);
 
-        let grid_r = RectF::new(ox + inset, oy + top_y, grid_w, grid_h);
+            let ct = RectF::new(
+                ox + eg.cat_track_rect.x,
+                oy + eg.cat_track_rect.y,
+                eg.cat_track_rect.w,
+                eg.cat_track_rect.h,
+            );
+            canvas.fill_round_rect(ct, 10.0 * u, pal.card);
+            for (i, &(name, _)) in EMOJI_CATS.iter().enumerate() {
+                let cr = RectF::new(ct.x + (i as f32) * eg.cat_w, ct.y, eg.cat_w, ct.h);
+                let sel = i == state.emo_cat;
+                if sel {
+                    canvas.fill_round_rect(cr.inset(2.0 * u, 3.0 * u), 8.0 * u, pal.acc_soft);
+                }
+                self.text.draw_in_rect(
+                    canvas,
+                    name,
+                    cr,
+                    12.5 * u,
+                    if sel { FontWeight::SemiBold } else { FontWeight::Normal },
+                    if sel { pal.acc_ink } else { pal.ink3 },
+                    Align::Center,
+                );
+            }
+
+            let back_r = RectF::new(
+                ox + eg.back_rect.x,
+                oy + eg.back_rect.y,
+                eg.back_rect.w,
+                eg.back_rect.h,
+            );
+            canvas.fill_round_rect(back_r, 11.0 * u, pal.fn_key);
+            self.text.draw_in_rect(
+                canvas,
+                "ABC",
+                back_r,
+                14.0 * u,
+                FontWeight::SemiBold,
+                pal.ink,
+                Align::Center,
+            );
+
+            let del_r = RectF::new(
+                ox + eg.del_rect.x,
+                oy + eg.del_rect.y,
+                eg.del_rect.w,
+                eg.del_rect.h,
+            );
+            canvas.fill_round_rect(del_r, 11.0 * u, pal.fn_key);
+            let sz = 20.0 * u;
+            self.icons.draw(
+                canvas,
+                "backspace",
+                RectF::new(del_r.x + (del_r.w - sz) * 0.5, del_r.y + (del_r.h - sz) * 0.5, sz, sz),
+                pal.icon,
+                1.9,
+            );
+            return;
+        }
+        let eg = DockEmojiGeom::compute(&m, state.prefs.mode == KbMode::Float);
+        let grid_r = RectF::new(
+            ox + eg.grid_rect.x,
+            oy + eg.grid_rect.y,
+            eg.grid_rect.w,
+            eg.grid_rect.h,
+        );
         canvas.set_clip_round_rect(Some((grid_r, [12.0 * u; 4])));
         let items = state.emoji_items(state.emo_cat);
-        let cols = if fl { 7 } else { 13 };
-        let cw = grid_w / (cols as f32);
-        let ch = 56.0 * u;
         for (idx, em) in items.iter().enumerate() {
-            let c = idx % cols;
-            let r = idx / cols;
-            let cy = oy + top_y + (r as f32) * ch - state.panel_scroll_y;
-            if cy + ch < oy + top_y || cy > oy + top_y + grid_h {
+            let c = idx % eg.cols;
+            let r = idx / eg.cols;
+            let cy = grid_r.y + (r as f32) * eg.ch - state.panel_scroll_y;
+            if cy + eg.ch < grid_r.y || cy > grid_r.y + grid_r.h {
                 continue;
             }
-            let cell = RectF::new(ox + inset + (c as f32) * cw, cy, cw, ch);
+            let cell = RectF::new(grid_r.x + (c as f32) * eg.cw, cy, eg.cw, eg.ch);
             self.text.draw_in_rect(canvas, em, cell, 28.0 * u, FontWeight::Normal, Rgba::WHITE, Align::Center);
         }
         canvas.set_clip_round_rect(None);
 
-        let by = oy + bar_y;
-        let back_r = RectF::new(ox + inset, by, 84.0 * u, row_h);
+        let back_r = RectF::new(
+            ox + eg.back_rect.x,
+            oy + eg.back_rect.y,
+            eg.back_rect.w,
+            eg.back_rect.h,
+        );
         canvas.fill_round_rect(back_r, 12.0 * u, pal.fn_key);
         self.text.draw_in_rect(canvas, "ABC", back_r, 14.5 * u, FontWeight::SemiBold, pal.ink, Align::Center);
 
-        let mid_x = ox + inset + 92.0 * u;
-        let mid_w = m.kb_w - 2.0 * inset - 184.0 * u;
-        canvas.fill_round_rect(RectF::new(mid_x, by, mid_w, row_h), 12.0 * u, pal.card);
-        let cat_w = mid_w / (EMOJI_CATS.len() as f32);
+        let ct = RectF::new(
+            ox + eg.cat_track_rect.x,
+            oy + eg.cat_track_rect.y,
+            eg.cat_track_rect.w,
+            eg.cat_track_rect.h,
+        );
+        canvas.fill_round_rect(ct, 12.0 * u, pal.card);
         for (i, &(name, _)) in EMOJI_CATS.iter().enumerate() {
-            let cr = RectF::new(mid_x + (i as f32) * cat_w, by, cat_w, row_h);
+            let cr = RectF::new(ct.x + (i as f32) * eg.cat_w, ct.y, eg.cat_w, ct.h);
             let sel = i == state.emo_cat;
             if sel {
                 canvas.fill_round_rect(cr.inset(3.0 * u, 5.0 * u), 9.0 * u, pal.acc_soft);
@@ -1142,7 +1466,12 @@ impl OskRenderer {
             );
         }
 
-        let del_r = RectF::new(ox + m.kb_w - inset - 84.0 * u, by, 84.0 * u, row_h);
+        let del_r = RectF::new(
+            ox + eg.del_rect.x,
+            oy + eg.del_rect.y,
+            eg.del_rect.w,
+            eg.del_rect.h,
+        );
         canvas.fill_round_rect(del_r, 12.0 * u, pal.fn_key);
         let sz = 22.0 * u;
         self.icons.draw(
@@ -1158,27 +1487,72 @@ impl OskRenderer {
         let m = state.metrics;
         let u = m.u;
         let pal = &state.pal;
-        let fl = state.prefs.mode == KbMode::Float;
-        let inset = 12.5 * u;
-        let gap = 10.0 * u;
-        let top_y = m.band_h + 6.0 * u;
-        let area_h = m.kb_h - top_y - m.bot_h;
-        let right_w = if fl { 78.0 * u } else { 112.0 * u };
-        let grid_w = m.kb_w - 2.0 * inset - right_w - gap;
+        if state.is_side_active() {
+            let cg = SideCandidatesGeom::compute(&m);
+            let grid_r = RectF::new(
+                ox + cg.grid_rect.x,
+                oy + cg.grid_rect.y,
+                cg.grid_rect.w,
+                cg.grid_rect.h,
+            );
+            canvas.set_clip_round_rect(Some((grid_r, [12.0 * u; 4])));
+            for (idx, cand) in state.candidates.iter().enumerate() {
+                let c = idx % cg.cols;
+                let r = idx / cg.cols;
+                let cy = grid_r.y + (r as f32) * cg.ch - state.panel_scroll_y;
+                if cy + cg.ch < grid_r.y || cy > grid_r.y + grid_r.h {
+                    continue;
+                }
+                let cell = RectF::new(
+                    grid_r.x + (c as f32) * cg.cw + 2.5 * u,
+                    cy + 2.5 * u,
+                    cg.cw - 5.0 * u,
+                    cg.ch - 5.0 * u,
+                );
+                let sel = idx as i32 == state.cand_cursor.max(0);
+                canvas.fill_round_rect(cell, 10.0 * u, if sel { pal.acc_soft } else { pal.card });
+                self.text.draw_in_rect(
+                    canvas,
+                    cand,
+                    cell,
+                    16.5 * u,
+                    if sel { FontWeight::SemiBold } else { FontWeight::Normal },
+                    if sel { pal.acc_ink } else { pal.ink },
+                    Align::Center,
+                );
+            }
+            canvas.set_clip_round_rect(None);
 
-        let grid_r = RectF::new(ox + inset, oy + top_y, grid_w, area_h);
+            for (i, lbl) in ["收起", "退格", "重输"].iter().enumerate() {
+                let bl = cg.bot_rects[i];
+                let br = RectF::new(ox + bl.x, oy + bl.y, bl.w, bl.h);
+                canvas.fill_round_rect(br, 10.0 * u, pal.fn_key);
+                self.text
+                    .draw_in_rect(canvas, lbl, br, 14.0 * u, FontWeight::Medium, pal.ink, Align::Center);
+            }
+            return;
+        }
+        let cg = DockCandidatesGeom::compute(&m, state.prefs.mode == KbMode::Float);
+        let grid_r = RectF::new(
+            ox + cg.grid_rect.x,
+            oy + cg.grid_rect.y,
+            cg.grid_rect.w,
+            cg.grid_rect.h,
+        );
         canvas.set_clip_round_rect(Some((grid_r, [12.0 * u; 4])));
-        let cols = if fl { 3 } else { 6 };
-        let cw = grid_w / (cols as f32);
-        let ch = 62.0 * u;
         for (idx, cand) in state.candidates.iter().enumerate() {
-            let c = idx % cols;
-            let r = idx / cols;
-            let cy = oy + top_y + (r as f32) * ch - state.panel_scroll_y;
-            if cy + ch < oy + top_y || cy > oy + top_y + area_h {
+            let c = idx % cg.cols;
+            let r = idx / cg.cols;
+            let cy = grid_r.y + (r as f32) * cg.ch - state.panel_scroll_y;
+            if cy + cg.ch < grid_r.y || cy > grid_r.y + grid_r.h {
                 continue;
             }
-            let cell = RectF::new(ox + inset + (c as f32) * cw + 3.0 * u, cy + 3.0 * u, cw - 6.0 * u, ch - 6.0 * u);
+            let cell = RectF::new(
+                grid_r.x + (c as f32) * cg.cw + 3.0 * u,
+                cy + 3.0 * u,
+                cg.cw - 6.0 * u,
+                cg.ch - 6.0 * u,
+            );
             let sel = idx as i32 == state.cand_cursor.max(0);
             canvas.fill_round_rect(cell, 10.0 * u, if sel { pal.acc_soft } else { pal.card });
             self.text.draw_in_rect(
@@ -1193,10 +1567,9 @@ impl OskRenderer {
         }
         canvas.set_clip_round_rect(None);
 
-        let rx = ox + m.kb_w - inset - right_w;
-        let rh = (area_h - 16.0 * u) / 3.0;
         for (i, lbl) in ["收起", "退格", "重输"].iter().enumerate() {
-            let rr = RectF::new(rx, oy + top_y + (i as f32) * (rh + 8.0 * u), right_w, rh);
+            let rl = cg.right_rects[i];
+            let rr = RectF::new(ox + rl.x, oy + rl.y, rl.w, rl.h);
             canvas.fill_round_rect(rr, 10.0 * u, pal.fn_key);
             self.text.draw_in_rect(canvas, lbl, rr, 15.0 * u, FontWeight::Medium, pal.ink, Align::Center);
         }
@@ -1206,15 +1579,15 @@ impl OskRenderer {
         let m = state.metrics;
         let u = m.u;
         let pal = &state.pal;
-        let fl = state.prefs.mode == KbMode::Float;
-        let inset = 12.5 * u;
-        let gap = 10.0 * u;
+        let cg = ClipboardPanelGeom::compute(
+            &m,
+            state.prefs.mode == KbMode::Float || state.is_side_active(),
+        );
 
-        let cat_y = oy + m.band_h + 8.0 * u;
         let cats = ["全部", "链接", "号码", "邮箱"];
-        let cw_cat = 84.0 * u;
         for (i, &c_lbl) in cats.iter().enumerate() {
-            let r = RectF::new(ox + inset + (i as f32) * (cw_cat + 8.0 * u), cat_y, cw_cat, 36.0 * u);
+            let cl = cg.cat_rects[i];
+            let r = RectF::new(ox + cl.x, oy + cl.y, cl.w, cl.h);
             let sel = i == state.clip_cat;
             canvas.fill_round_rect(r, 18.0 * u, if sel { pal.acc_soft } else { pal.chip });
             self.text.draw_in_rect(
@@ -1228,15 +1601,18 @@ impl OskRenderer {
             );
         }
 
-        let grid_y = oy + m.band_h + 54.0 * u;
-        let grid_h = m.kb_h - m.band_h - 54.0 * u - m.bot_h;
-        let grid_w = m.kb_w - 2.0 * inset;
+        let grid_r = RectF::new(
+            ox + cg.grid_rect.x,
+            oy + cg.grid_rect.y,
+            cg.grid_rect.w,
+            cg.grid_rect.h,
+        );
         let items = state.filtered_clipboard();
         if items.is_empty() {
             self.text.draw_in_rect(
                 canvas,
                 "暂无内容",
-                RectF::new(ox + inset, grid_y, grid_w, grid_h),
+                grid_r,
                 14.0 * u,
                 FontWeight::Normal,
                 pal.ink2,
@@ -1245,18 +1621,18 @@ impl OskRenderer {
             return;
         }
 
-        canvas.set_clip_round_rect(Some((RectF::new(ox + inset, grid_y, grid_w, grid_h), [12.0 * u; 4])));
-        let cols = if fl { 1 } else { 3 };
-        let cw = (grid_w - ((cols - 1) as f32) * gap) / (cols as f32);
-        let ch = 82.0 * u;
+        canvas.set_clip_round_rect(Some((grid_r, [12.0 * u; 4])));
         for (idx, (txt, pinned)) in items.iter().enumerate() {
-            let c = idx % cols;
-            let r = idx / cols;
-            let cy = grid_y + (r as f32) * (ch + gap) - state.panel_scroll_y;
-            if cy + ch < grid_y || cy > grid_y + grid_h {
+            let local_card = cg.card_local_rect(idx, state.panel_scroll_y);
+            let card = RectF::new(
+                ox + local_card.x,
+                oy + local_card.y,
+                local_card.w,
+                local_card.h,
+            );
+            if card.y + card.h < grid_r.y || card.y > grid_r.y + grid_r.h {
                 continue;
             }
-            let card = RectF::new(ox + inset + (c as f32) * (cw + gap), cy, cw, ch);
             canvas.fill_round_rect(card, 12.0 * u, pal.card);
             if *pinned {
                 canvas.stroke_round_rect(card, 12.0 * u, 1.2, pal.acc.with_alpha(0.55));

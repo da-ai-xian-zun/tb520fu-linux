@@ -1,3 +1,5 @@
-# TB520FU keyboard: let the desktop user drive the mute and mic-mute LEDs
-# (GNOME does not; tb520fu-mute-led.service mirrors the PipeWire mute state).
-ACTION=="add", SUBSYSTEM=="leds", KERNEL=="input*::mute|input*::misc", ATTRS{name}=="Lenovo Keyboard Pack For Yoga Tab", RUN+="/bin/sh -c 'chgrp users /sys%p/brightness && chmod g+w /sys%p/brightness'"
+# TB520FU keyboard: let the desktop user drive the mute, mic-mute and CapsLock LEDs.
+# - mute/misc: GNOME does not; tb520fu-mute-led.service mirrors the PipeWire mute state.
+# - capslock: the lock screen reads raw evdev keycodes (no Wayland modifier state) and
+#   keeps the LED in step itself while the session is locked (2026-12-07).
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="input*::mute|input*::misc|input*::capslock", ATTRS{name}=="Lenovo Keyboard Pack For Yoga Tab", RUN+="/bin/sh -c 'chgrp users /sys%p/brightness && chmod g+w /sys%p/brightness'"

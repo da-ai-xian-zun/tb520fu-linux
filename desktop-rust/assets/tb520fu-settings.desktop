@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+[Desktop Entry]
+Type=Application
+Name=TB520FU Settings
+Name[zh_CN]=系统设置
+Exec=tb520fu-settings
+Icon=fyi.tb520fu.Settings
+StartupWMClass=tb520fu-settings
+Terminal=false
+Categories=Settings;System;
+Keywords=settings;wifi;bluetooth;display;sound;power;stylus;设置;网络;蓝牙;显示;电池;

@@ -163,13 +163,11 @@ binds {
     Mod+R              { switch-preset-column-width; }
     Mod+C              { center-column; }
     Mod+V              { toggle-window-floating; }
-    Mod+BracketLeft    { consume-or-expel-window-left; }
-    Mod+BracketRight   { consume-or-expel-window-right; }
 
     Mod+Left  { focus-column-left; }
     Mod+Right { focus-column-right; }
-    Mod+Down  { focus-window-or-workspace-down; }
-    Mod+Up    { focus-window-or-workspace-up; }
+    Mod+Down  { focus-workspace-down; }
+    Mod+Up    { focus-workspace-up; }
 
     Mod+Ctrl+Left  { move-column-left; }
     Mod+Ctrl+Right { move-column-right; }

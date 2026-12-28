@@ -25,6 +25,25 @@ fn main() {
             }
             return;
         }
+        if matches!(first, "diag" | "--diag") {
+            let tail_n = args
+                .iter()
+                .position(|a| a == "--tail")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(25);
+            let path = tb520fu_osk::diag::default_diag_log_path();
+            match tb520fu_osk::diag::format_diag_report(&path, tail_n) {
+                Ok(report) => {
+                    print!("{report}");
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+        }
     }
 
     // 2. Headless Vulkan visual verification (`tb520fu-osk --render-png <path> ...`)
@@ -45,6 +64,7 @@ fn main() {
         "tb520fu-osk is now hosted inside tb520fu-shell (3-in-1 OSK + Kimpanel IME).\n\
          Usage:\n  \
          tb520fu-osk show | hide | toggle | prime | reload_prefs\n  \
+         tb520fu-osk diag [--tail N]\n  \
          tb520fu-osk --render-png <out.png> [--mode dock|split|float] [--panel ...] [--composing]"
     );
     std::process::exit(2);
@@ -83,6 +103,7 @@ fn run_headless_png(out_path: &str, args: &[String]) -> Result<(), String> {
                 state.prefs.mode = match args[idx + 1].as_str() {
                     "split" => KbMode::Split,
                     "float" => KbMode::Float,
+                    "side" => KbMode::Side,
                     _ => KbMode::Dock,
                 };
                 idx += 1;

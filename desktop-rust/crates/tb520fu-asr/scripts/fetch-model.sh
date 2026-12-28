@@ -5,7 +5,7 @@
 set -euo pipefail
 
 DEST_DIR="/usr/share/tb520fu-asr/model"
-PRESET="zipformer-bilingual"
+PRESET="x-asr-punct"
 TARGET_ARCH="$(uname -m)"
 WITH_RUNTIME=1
 CACHE_DIR=""
@@ -13,7 +13,7 @@ CACHE_DIR=""
 usage() {
     cat <<'EOF'
 Usage: fetch-model.sh [--model-dir DIR] [--preset NAME] [--arch x86_64|aarch64] [--cache-dir DIR] [--skip-runtime] [DEST_DIR]
-Presets: zipformer-bilingual (default) | zipformer-small | x-asr-punct | paraformer
+Presets: x-asr-punct (default, 480ms Zh/En streaming + built-in punctuation) | zipformer-bilingual | zipformer-small | paraformer
 EOF
 }
 

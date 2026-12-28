@@ -212,7 +212,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
             let shutdown_watcher = Arc::clone(&shutdown);
             thread::spawn(move || {
                 while !SIG_STOP.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_millis(50));
+                    thread::sleep(Duration::from_millis(200));
                 }
                 shutdown_watcher.store(true, Ordering::SeqCst);
             });

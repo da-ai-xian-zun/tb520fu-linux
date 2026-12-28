@@ -6,7 +6,6 @@
 //! S3 resume watcher, and bounded async Unix IPC server) on ONE single-threaded Tokio runtime,
 //! while delegating safety-critical hardware mutations to `tb520fu-safetyd`.
 
-use std::ffi::CString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,6 +16,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufR
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, Semaphore};
 
+use tb520fu_daemon::audio_field::{
+    FieldSwitcher, AUDIO_FIELD_DIR, AUDIO_FIELD_MANIFEST, AUDIO_FIELD_PLAN,
+};
 use tb520fu_daemon::autobright::{
     clear_all_hbm, edr_active, edr_end, edr_end_for_owner, edr_set_for_owner, hbm_status,
     notify_als_for_hbm, read_backlight_raw, read_brightness, read_max_brightness,
@@ -28,9 +30,10 @@ use tb520fu_daemon::hardware::TunedConf;
 use tb520fu_daemon::pen_charge::PenTelemetry;
 use tb520fu_daemon::power_key::is_panel_on;
 use tb520fu_daemon::protocol::{
-    call_safetyd, lookup_group_gid, peer_tier, request_allowed, wake_eventfd, DaemonReq,
-    DaemonStatus, PeerTier, SafetyReq, SafetyStatus, MAX_IPC_CLIENTS, MAX_IPC_LINE_BYTES,
-    SAFETY_SOCK_PATH, SOCK_PATH,
+    acquire_systemd_or_bind_std_listener, authorize_polkit_peer, call_safetyd, lookup_group_gid,
+    peer_tier_with_cred, polkit_action_for_req, request_allowed, wake_eventfd, DaemonReq,
+    DaemonStatus, PeerTier, SafetyReq, SafetyStatus, HWD_SOCK_PATH, MAX_IPC_CLIENTS,
+    MAX_IPC_LINE_BYTES, SAFETY_SOCK_PATH, SOCK_PATH,
 };
 use tb520fu_daemon::sched::{
     run_power_profiles_dbus_task, set_persist_callback_and_attach, PowerProfile, SchedController,
@@ -44,6 +47,8 @@ struct SafetyCache {
 }
 
 struct TunedCtx {
+    /// C2 zero-pop Dolby sound-field profile switcher (event driven, no idle wakeups).
+    field: Mutex<FieldSwitcher>,
     ab: Arc<Mutex<SharedAutoBright>>,
     ab_wake: Arc<Notify>,
     stylus: Arc<StylusInputState>,
@@ -53,7 +58,165 @@ struct TunedCtx {
     safety: Mutex<SafetyCache>,
 }
 
+async fn call_hwd_bridge_async(req: &SafetyReq, cur_torch: bool) -> Result<SafetyStatus, String> {
+    let hwd_js = match req {
+        SafetyReq::Status | SafetyReq::CancelPreflash => r#"{"cmd":"status"}"#.to_string(),
+        SafetyReq::SetChargeLimit { limit } => {
+            format!(r#"{{"cmd":"set_charge_limit","pct":{limit}}}"#)
+        }
+        SafetyReq::SetBatteryMaintenance { enabled } => {
+            format!(r#"{{"cmd":"set_maintenance","enabled":{enabled}}}"#)
+        }
+        SafetyReq::SetTorch { enabled } => {
+            let pct = if *enabled { 100 } else { 0 };
+            format!(r#"{{"cmd":"set_torch","pct":{pct}}}"#)
+        }
+        SafetyReq::ToggleTorch => {
+            let pct = if cur_torch { 0 } else { 100 };
+            format!(r#"{{"cmd":"set_torch","pct":{pct}}}"#)
+        }
+        SafetyReq::SetLamp { brightness_pct, .. } => {
+            let pct = (*brightness_pct).min(100);
+            format!(r#"{{"cmd":"set_torch","pct":{pct}}}"#)
+        }
+        SafetyReq::Preflash { brightness_pct, .. } => {
+            let pct = brightness_pct.unwrap_or(100).min(100);
+            format!(r#"{{"cmd":"set_torch","pct":{pct}}}"#)
+        }
+        SafetyReq::RebootAndroid => r#"{"cmd":"reboot_android"}"#.to_string(),
+        SafetyReq::PowerOff => {
+            let ok = tokio::task::spawn_blocking(|| {
+                std::process::Command::new("/usr/bin/systemctl")
+                    .arg("poweroff")
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+            .await
+            .unwrap_or(false);
+            let mut st = SafetyStatus::default();
+            st.ok = ok;
+            if !ok {
+                st.error = Some("systemctl poweroff failed".into());
+            }
+            return Ok(st);
+        }
+        SafetyReq::Reboot => {
+            let ok = tokio::task::spawn_blocking(|| {
+                std::process::Command::new("/usr/bin/systemctl")
+                    .arg("reboot")
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+            .await
+            .unwrap_or(false);
+            let mut st = SafetyStatus::default();
+            st.ok = ok;
+            if !ok {
+                st.error = Some("systemctl reboot failed".into());
+            }
+            return Ok(st);
+        }
+    };
+
+    let stream = tokio::time::timeout(
+        Duration::from_millis(800),
+        UnixStream::connect(HWD_SOCK_PATH),
+    )
+    .await
+    .map_err(|_| format!("connect {HWD_SOCK_PATH}: timeout"))?
+    .map_err(|e| format!("connect {HWD_SOCK_PATH}: {e}"))?;
+
+    let (read_half, mut write_half) = stream.into_split();
+    let mut line_out = hwd_js;
+    line_out.push('\n');
+    tokio::time::timeout(Duration::from_millis(1000), write_half.write_all(line_out.as_bytes()))
+        .await
+        .map_err(|_| "write to tb520fu-hwd timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+
+    let mut reader = BufReader::new(read_half);
+    let mut reply = String::new();
+    let n = tokio::time::timeout(
+        Duration::from_millis(2500),
+        read_bounded_async_line(&mut reader, &mut reply, MAX_IPC_LINE_BYTES),
+    )
+    .await
+    .map_err(|_| "read from tb520fu-hwd timed out".to_string())??;
+    if n == 0 {
+        return Err("empty reply from tb520fu-hwd".into());
+    }
+    let val: serde_json::Value = serde_json::from_str(&reply).map_err(|e| e.to_string())?;
+    let mut st = SafetyStatus::default();
+    st.ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    st.error = val.get("error").and_then(|v| v.as_str()).map(String::from);
+    if let Some(s) = val.get("status") {
+        if let Some(cfg) = s.get("config").and_then(|c| c.get("battery")) {
+            st.charge_limit = cfg
+                .get("charge_limit_pct")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(90) as u8;
+            st.battery_maintenance = cfg
+                .get("maintenance_mode")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        }
+        let eff_torch = s
+            .get("effective_torch_pct")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u8;
+        st.torch = eff_torch > 0;
+        st.lamp_level_pct = s
+            .get("requested_torch_pct")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u8;
+        if let Some(th) = s.get("thermal") {
+            st.lamp_cap_pct = th
+                .get("torch_cap_pct")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(100) as u8;
+            st.charge_blocked = !th
+                .get("usbc_charging_allowed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            st.flash_temp_c = th
+                .get("channels_c")
+                .and_then(|c| c.get("pm8550_cam_flash_therm"))
+                .and_then(|v| v.as_f64());
+        }
+        if let Some(pen) = s.get("pen") {
+            st.pen_docked = pen.get("docked").and_then(|v| v.as_bool()).unwrap_or(false);
+            st.pen_hall_ready = pen
+                .get("hall_present")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(st.pen_docked);
+            st.pen_tx = pen
+                .get("tx_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            st.pen_charging = pen
+                .get("charging")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            st.pen_level = pen
+                .get("battery_pct")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1) as i32;
+            st.pen_iin_ma = pen
+                .get("iin_ma")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i32;
+        }
+    }
+    st.panel_on = is_panel_on();
+    Ok(st)
+}
+
 async fn call_safetyd_async(req: &SafetyReq) -> Result<SafetyStatus, String> {
+    if std::path::Path::new(HWD_SOCK_PATH).exists()
+        && !std::path::Path::new(SAFETY_SOCK_PATH).exists()
+    {
+        return call_hwd_bridge_async(req, false).await;
+    }
     let stream = tokio::time::timeout(
         Duration::from_millis(800),
         UnixStream::connect(SAFETY_SOCK_PATH),
@@ -163,8 +326,31 @@ impl TunedCtx {
             pen_hover: self.stylus.hover.load(Ordering::Relaxed),
             pen_action_seq: self.stylus.action_seq.load(Ordering::Acquire),
             pen_action_code: self.stylus.action_code.load(Ordering::Relaxed),
+            field_profile: lock_unpoison(&self.field).current().map(|s| s.to_string()),
+            lamp_level_pct: safety.lamp_level_pct,
+            lamp_cct_k: safety.lamp_cct_k,
+            lamp_cool: safety.lamp_cool,
+            lamp_warm: safety.lamp_warm,
+            lamp_cap_pct: safety.lamp_cap_pct,
+            flash_state: safety.flash_state.clone(),
+            flash_temp_c: safety.flash_temp_c,
+            preflash_active: safety.preflash_active,
         }
     }
+}
+
+/// Write the zero-pop control-ramp plan atomically for the user-session applier
+/// (`tb520fu-audio-field --plan-file /run/tb520fu-audio-field/plan.json`).
+fn write_field_plan(plan: &tb520fu_daemon::audio_field::SwitchPlan) -> Result<(), String> {
+    let dir = std::path::Path::new(AUDIO_FIELD_DIR);
+    fs::create_dir_all(dir).map_err(|e| format!("create {AUDIO_FIELD_DIR}: {e}"))?;
+    let tmp = dir.join("plan.json.tmp");
+    // compact single-line JSON: the user-session applier is a POSIX shell + awk script,
+    // one `{"t_ms":N,"controls":[...]}` object per step keeps that parser trivial.
+    let js = serde_json::to_string(plan).map_err(|e| e.to_string())?;
+    fs::write(&tmp, js + "\n").map_err(|e| format!("write {tmp:?}: {e}"))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, AUDIO_FIELD_PLAN).map_err(|e| format!("rename to {AUDIO_FIELD_PLAN}: {e}"))
 }
 
 async fn next_bus_msg(stream: &mut zbus::MessageStream) -> Option<zbus::Message> {
@@ -287,7 +473,15 @@ async fn write_status_reply<W: AsyncWriteExt + Unpin>(w: &mut W, resp: &DaemonSt
 }
 
 async fn forward_safety(ctx: &TunedCtx, sreq: SafetyReq) -> (SafetyStatus, bool, Option<String>) {
-    match call_safetyd_async(&sreq).await {
+    let cur_torch = lock_unpoison(&ctx.safety).status.torch;
+    let res = if std::path::Path::new(HWD_SOCK_PATH).exists()
+        && !std::path::Path::new(SAFETY_SOCK_PATH).exists()
+    {
+        call_hwd_bridge_async(&sreq, cur_torch).await
+    } else {
+        call_safetyd_async(&sreq).await
+    };
+    match res {
         Ok(st) => {
             ctx.sync_from_safety(st.clone());
             let ok = st.ok;
@@ -302,7 +496,8 @@ async fn forward_safety(ctx: &TunedCtx, sreq: SafetyReq) -> (SafetyStatus, bool,
 }
 
 async fn handle_client(stream: UnixStream, conn_id: u64, ctx: Arc<TunedCtx>) {
-    let (tier, peer_uid) = peer_tier(&stream);
+    let (tier, peer_cred) = peer_tier_with_cred(&stream);
+    let peer_uid = peer_cred.map_or(u32::MAX, |c| c.uid);
     let (read_half, mut write_half) = stream.into_split();
     if tier == PeerTier::Denied {
         eprintln!("tb520fu-tuned: denied unauthorized IPC peer uid={peer_uid}");
@@ -360,6 +555,30 @@ async fn handle_client(stream: UnixStream, conn_id: u64, ctx: Arc<TunedCtx>) {
             );
             write_status_reply(&mut write_half, &resp).await;
             continue;
+        }
+
+        // require standard Polkit authorization for privileged system/charge/boot mutations.
+        if let Some(action_id) = polkit_action_for_req(&req) {
+            let Some(cred) = peer_cred else {
+                let cached = lock_unpoison(&ctx.safety).status.clone();
+                let resp = ctx.build_status(&cached, false, Some("missing SO_PEERCRED".into()));
+                write_status_reply(&mut write_half, &resp).await;
+                continue;
+            };
+            if cred.uid != 0 {
+                let auth_res = tokio::task::spawn_blocking(move || {
+                    authorize_polkit_peer(cred, action_id)
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                if let Err(e) = auth_res {
+                    eprintln!("tb520fu-tuned: polkit denied {action_id} for uid={peer_uid}: {e}");
+                    let cached = lock_unpoison(&ctx.safety).status.clone();
+                    let resp = ctx.build_status(&cached, false, Some(e));
+                    write_status_reply(&mut write_half, &resp).await;
+                    continue;
+                }
+            }
         }
 
         let mut ok = true;
@@ -435,6 +654,48 @@ async fn handle_client(stream: UnixStream, conn_id: u64, ctx: Arc<TunedCtx>) {
                 ok = s_ok;
                 err_msg = s_err;
             }
+            DaemonReq::SetLamp {
+                brightness_pct,
+                cct_k,
+            } => {
+                let (st, s_ok, s_err) = forward_safety(
+                    &ctx,
+                    SafetyReq::SetLamp {
+                        brightness_pct,
+                        cct_k,
+                    },
+                )
+                .await;
+                safety_override = Some(st);
+                ok = s_ok;
+                err_msg = s_err;
+            }
+            DaemonReq::Preflash {
+                preflash_ms,
+                main_ms,
+                cct_k,
+                brightness_pct,
+            } => {
+                let (st, s_ok, s_err) = forward_safety(
+                    &ctx,
+                    SafetyReq::Preflash {
+                        preflash_ms,
+                        main_ms,
+                        cct_k,
+                        brightness_pct,
+                    },
+                )
+                .await;
+                safety_override = Some(st);
+                ok = s_ok;
+                err_msg = s_err;
+            }
+            DaemonReq::CancelPreflash => {
+                let (st, s_ok, s_err) = forward_safety(&ctx, SafetyReq::CancelPreflash).await;
+                safety_override = Some(st);
+                ok = s_ok;
+                err_msg = s_err;
+            }
             DaemonReq::SetChargeLimit { limit } => {
                 let (st, s_ok, s_err) =
                     forward_safety(&ctx, SafetyReq::SetChargeLimit { limit }).await;
@@ -505,6 +766,33 @@ async fn handle_client(stream: UnixStream, conn_id: u64, ctx: Arc<TunedCtx>) {
                 safety_override = Some(st);
                 ok = s_ok;
                 err_msg = s_err;
+            }
+            DaemonReq::SetFieldProfile { orientation, scene } => {
+                // Zero-pop Dolby sound-field switch: no audio node is re-created, no
+                // stream is re-linked; we only resolve the manifest profile and hand a
+                // bounded parameter morph plan to the PipeWire control-port applier.
+                let mut sw = lock_unpoison(&ctx.field);
+                match sw.request_field(orientation.as_deref(), scene.as_deref()) {
+                    Ok(Some(plan)) => {
+                        eprintln!(
+                            "tb520fu-tuned: field profile {} -> {} ({} steps x 4 ms)",
+                            plan.from,
+                            plan.to,
+                            plan.steps.len()
+                        );
+                        if let Err(e) = write_field_plan(&plan) {
+                            ok = false;
+                            err_msg = Some(e);
+                        } else {
+                            sw.commit_handed_off();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        ok = false;
+                        err_msg = Some(e);
+                    }
+                }
             }
             DaemonReq::WifiRescan | DaemonReq::WifiConnect { .. } => {
                 ok = false;
@@ -585,7 +873,16 @@ fn main() {
     let edr_wake = Arc::new(Notify::new());
     let ppd_wake = Arc::new(Notify::new());
 
+    // C2: load the generated Dolby sound-field manifest (best effort; the daemon still
+    // tracks the profile name when the audio package is not installed yet).
+    let field_manifest_json = fs::read_to_string(AUDIO_FIELD_MANIFEST).ok();
+    let field_switcher = FieldSwitcher::from_manifest_json(
+        field_manifest_json.as_deref(),
+        Some("landscape-music".to_string()),
+    );
+
     let ctx = Arc::new(TunedCtx {
+        field: Mutex::new(field_switcher),
         ab: ab_state.clone(),
         ab_wake: ab_wake.clone(),
         stylus: stylus_state,
@@ -616,35 +913,26 @@ fn main() {
         .expect("tb520fu-tuned tokio runtime");
 
     let exit_code: i32 = rt.block_on(async {
-        if let Ok(meta) = fs::symlink_metadata(SOCK_PATH) {
-            use std::os::unix::fs::FileTypeExt;
-            if !meta.file_type().is_socket() {
-                eprintln!("tb520fu-tuned: refusing to unlink non-socket {SOCK_PATH}");
-                return 1;
-            }
-            let _ = fs::remove_file(SOCK_PATH);
-        }
-        let prev_umask = unsafe { libc::umask(0o077) };
-        let bind_res = UnixListener::bind(SOCK_PATH);
-        unsafe {
-            libc::umask(prev_umask);
-        }
-        let listener = match bind_res {
+        let video_gid = lookup_group_gid("video");
+        let std_listener = match acquire_systemd_or_bind_std_listener(
+            std::path::Path::new(SOCK_PATH),
+            video_gid,
+            0o660,
+        ) {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("tb520fu-tuned: cannot bind {SOCK_PATH}: {e}");
+                eprintln!("tb520fu-tuned: cannot acquire {SOCK_PATH}: {e}");
                 return 1;
             }
         };
-        if let Some(video_gid) = lookup_group_gid("video") {
-            if let Ok(cpath) = CString::new(SOCK_PATH) {
-                unsafe {
-                    let _ = libc::chown(cpath.as_ptr(), 0, video_gid);
-                }
+        let listener = match UnixListener::from_std(std_listener) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("tb520fu-tuned: UnixListener::from_std failed: {e}");
+                return 1;
             }
-        }
-        let _ = fs::set_permissions(SOCK_PATH, fs::Permissions::from_mode(0o660));
-        eprintln!("tb520fu-tuned: started (listening on {SOCK_PATH}, 0660 + SO_PEERCRED)");
+        };
+        eprintln!("tb520fu-tuned: started (listening on {SOCK_PATH}, 0660 + SO_PEERCRED + Polkit)");
 
         let ppd_task = tokio::spawn(run_power_profiles_dbus_task(
             shutdown.clone(),

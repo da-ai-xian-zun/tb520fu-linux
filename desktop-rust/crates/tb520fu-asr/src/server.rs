@@ -209,11 +209,10 @@ fn spawn_capture_worker(
     source: AudioSource,
     session_gen: u64,
     chunk_ms: u32,
-    capture: Arc<dyn AudioCaptureProvider>,
+    mut stream: crate::capture::CaptureStream,
     mut recognizer: Box<dyn RecognizerSession>,
     tx: mpsc::Sender<HubEvent>,
 ) -> Result<ActiveWorker, String> {
-    let mut stream = capture.open_source(source)?;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop_flag);
 
@@ -224,6 +223,11 @@ fn spawn_capture_worker(
         let samples_per_chunk = frames_per_chunk * usize::from(ch);
         let mut byte_buf = vec![0u8; samples_per_chunk * 2];
         let mut carry_byte: Option<u8> = None;
+        // Start in silent-gated state (`> 12`) so enabling Live Subtitles while no audio plays
+        // burns 0.0% ONNX CPU instead of feeding digital zeros at 29% A720 load; once audio
+        // speaks and stops, 12 trailing silent chunks (~1.2s) still flow through so sherpa-onnx
+        // endpointing finalizes and punctuates the sentence cleanly.
+        let mut silent_chunks: u32 = 16;
 
         while !stop_clone.load(Ordering::SeqCst) {
             let start_off = if let Some(b) = carry_byte.take() {
@@ -259,6 +263,14 @@ fn spawn_capture_worker(
                         while idx + 1 < even {
                             pcm.push(i16::from_le_bytes([byte_buf[idx], byte_buf[idx + 1]]));
                             idx += 2;
+                        }
+                        if pcm.iter().all(|&s| s.unsigned_abs() <= 2) {
+                            silent_chunks = silent_chunks.saturating_add(1);
+                            if silent_chunks > 12 {
+                                continue;
+                            }
+                        } else {
+                            silent_chunks = 0;
                         }
                         match recognizer.accept_pcm_i16(&pcm, rate, ch) {
                             Ok(events) => {
@@ -394,11 +406,20 @@ pub fn serve_with_listener(
                         let _ = tx_reader.send(HubEvent::ClientDisconnected { id });
                     });
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(15));
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    thread::sleep(Duration::from_millis(60));
                 }
-                Err(_) => {
-                    thread::sleep(Duration::from_millis(25));
+                Err(e) => {
+                    eprintln!("tb520fu-asr: accept error on control socket: {e}");
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK)
+                    ) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(250));
                 }
             }
         }
@@ -414,7 +435,7 @@ pub fn serve_with_listener(
         let next_ev = if let Some(ev) = deferred.pop_front() {
             Ok(ev)
         } else {
-            rx.recv_timeout(Duration::from_millis(25))
+            rx.recv_timeout(Duration::from_millis(100))
         };
         match next_ev {
             Ok(HubEvent::ClientConnected { id, writer }) => {
@@ -492,6 +513,19 @@ pub fn serve_with_listener(
                                 }
                             }
                         }
+                        // Open audio capture BEFORE initializing ONNX recognizer: `pw-record`'s
+                        // 256 KiB kernel pipe (~8.2s at 16 kHz mono s16le) buffers early speech
+                        // while ONNX loads (~2.3s on cold start), so opening words are never lost.
+                        let opened_stream = match capture.open_source(source) {
+                            Ok(st) => st,
+                            Err(err) => {
+                                let ej = error_json(&err);
+                                broadcast_line(&mut clients, &ej);
+                                let st = state_json(&active);
+                                broadcast_line(&mut clients, &st);
+                                continue;
+                            }
+                        };
                         match backend.start_session() {
                             Ok(rec_sess) => {
                                 session_gen += 1;
@@ -499,7 +533,7 @@ pub fn serve_with_listener(
                                     source,
                                     session_gen,
                                     cfg.chunk_ms,
-                                    Arc::clone(&capture),
+                                    opened_stream,
                                     rec_sess,
                                     tx.clone(),
                                 ) {
@@ -517,6 +551,7 @@ pub fn serve_with_listener(
                                 }
                             }
                             Err(err) => {
+                                drop(opened_stream);
                                 let ej = error_json(&err);
                                 if let Some(s) = clients.get_mut(&id) {
                                     let _ = send_json_line(s, &ej);

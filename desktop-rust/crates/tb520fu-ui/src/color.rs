@@ -194,55 +194,57 @@ impl AccentColor {
     }
 
     /// Returns `(acc, acc_press_light, acc_press_dark, acc_ink_light, acc_ink_dark, drawer_dark)`.
+    /// Restrained architectural chroma (`C <= 0.042..0.065`) so normal running state
+    /// stays quiet and preserves >= 4.7x..18x chroma pop-out for Level-4 alerts (`danger`/`warn`).
     pub fn swatches(self) -> (Rgba, Rgba, Rgba, Rgba, Rgba, Rgba) {
         match self {
             Self::Blue => (
-                Rgba::hex(0x2e6bf6),
-                Rgba::hex(0x2658ca),
-                Rgba::hex(0x5486f8),
-                Rgba::hex(0x2e6bf6),
-                Rgba::hex(0x7cb0ff),
-                Rgba::hex(0x93c5fd),
+                Rgba::hex(0x4b6a8b),
+                Rgba::hex(0x3c5775),
+                Rgba::hex(0x6383a6),
+                Rgba::hex(0x35506e),
+                Rgba::hex(0x9fb8d4),
+                Rgba::hex(0xb8cce3),
             ),
             Self::Indigo => (
-                Rgba::hex(0x6366f1),
-                Rgba::hex(0x4f46e5),
-                Rgba::hex(0x818cf8),
-                Rgba::hex(0x4f46e5),
-                Rgba::hex(0xa5b4fc),
-                Rgba::hex(0xc7d2fe),
+                Rgba::hex(0x5b608a),
+                Rgba::hex(0x494e73),
+                Rgba::hex(0x7378a3),
+                Rgba::hex(0x454a70),
+                Rgba::hex(0xa8add4),
+                Rgba::hex(0xc2c6e6),
             ),
             Self::Teal => (
-                Rgba::hex(0x0d9488),
-                Rgba::hex(0x0f766e),
-                Rgba::hex(0x2dd4bf),
-                Rgba::hex(0x0f766e),
-                Rgba::hex(0x5eead4),
-                Rgba::hex(0x99f6e4),
+                Rgba::hex(0x3f7572),
+                Rgba::hex(0x325e5c),
+                Rgba::hex(0x568f8b),
+                Rgba::hex(0x2d5957),
+                Rgba::hex(0x8ec2be),
+                Rgba::hex(0xb0dad7),
             ),
             Self::Amber => (
-                Rgba::hex(0xd97706),
-                Rgba::hex(0xb45309),
-                Rgba::hex(0xf59e0b),
-                Rgba::hex(0xb45309),
-                Rgba::hex(0xfbbf24),
-                Rgba::hex(0xfde68a),
+                Rgba::hex(0x8f6b3e),
+                Rgba::hex(0x755630),
+                Rgba::hex(0xa88252),
+                Rgba::hex(0x6e502b),
+                Rgba::hex(0xd4b285),
+                Rgba::hex(0xe6cba6),
             ),
             Self::Rose => (
-                Rgba::hex(0xe11d48),
-                Rgba::hex(0xbe123c),
-                Rgba::hex(0xfb7185),
-                Rgba::hex(0xbe123c),
-                Rgba::hex(0xfda4af),
-                Rgba::hex(0xfecdd3),
+                Rgba::hex(0x8c5260),
+                Rgba::hex(0x73414d),
+                Rgba::hex(0xa66877),
+                Rgba::hex(0x6e3c48),
+                Rgba::hex(0xd49aa7),
+                Rgba::hex(0xe6b8c3),
             ),
             Self::Emerald => (
-                Rgba::hex(0x059669),
-                Rgba::hex(0x047857),
-                Rgba::hex(0x34d399),
-                Rgba::hex(0x047857),
-                Rgba::hex(0x6ee7b7),
-                Rgba::hex(0xa7f3d0),
+                Rgba::hex(0x43735b),
+                Rgba::hex(0x355c48),
+                Rgba::hex(0x598c72),
+                Rgba::hex(0x305743),
+                Rgba::hex(0x92c2a9),
+                Rgba::hex(0xb3dac6),
             ),
         }
     }
@@ -302,46 +304,49 @@ impl Palette {
         let light = skin.is_light();
         let glass = skin.is_glass();
         let (acc, acc_pl, acc_pd, ink_l, ink_d, drawer_d) = accent.swatches();
+        // ISA-101 4-tier achromatic neutral bases (`C <= 0.008`, h ~= 250 deg)
+        // avoiding #000000 IPS glow (`#121416`, L=0.19) and #FFFFFF glare (`#c8cbcd`, L=0.84),
+        // with glare-suppressed `glass_rim <= 0.14` and `glass_sheen = 0.0`.
         let card = match skin {
-            Skin::GlassLight => Rgba::rgba_f(255, 255, 255, 0.56),
-            Skin::SolidLight => Rgba::hex(0xffffff),
-            Skin::SolidDark => Rgba::hex(0x2e313a),
-            Skin::GlassDark => Rgba::rgba_f(255, 255, 255, 0.12),
+            Skin::GlassLight => Rgba::rgba_f(232, 235, 238, 0.62),
+            Skin::SolidLight => Rgba::hex(0xdcdee0),
+            Skin::SolidDark => Rgba::hex(0x1f2224),
+            Skin::GlassDark => Rgba::rgba_f(31, 34, 36, 0.66),
         };
         let ink = if light {
-            Rgba::hex(0x141824)
+            Rgba::hex(0x141619)
         } else if skin == Skin::SolidDark {
-            Rgba::hex(0xedf0f7)
+            Rgba::hex(0xced1d4)
         } else {
-            Rgba::rgba_f(255, 255, 255, 0.96)
+            Rgba::rgba_f(226, 229, 232, 0.96)
         };
         Self {
             skin,
             light,
             glass,
             mat: match skin {
-                Skin::GlassLight => Rgba::rgba_f(244, 246, 252, 0.58),
-                Skin::SolidLight => Rgba::hex(0xebeff6),
-                Skin::SolidDark => Rgba::hex(0x1c1f27),
-                Skin::GlassDark => Rgba::rgba_f(18, 22, 34, 0.58),
+                Skin::GlassLight => Rgba::rgba_f(212, 215, 218, 0.64),
+                Skin::SolidLight => Rgba::hex(0xc8cbcd),
+                Skin::SolidDark => Rgba::hex(0x121416),
+                Skin::GlassDark => Rgba::rgba_f(18, 20, 22, 0.68),
             },
             glass_tint: match skin {
-                Skin::GlassLight => Rgba::rgba_f(244, 246, 252, 0.58),
-                Skin::GlassDark => Rgba::rgba_f(18, 22, 34, 0.58),
-                Skin::SolidLight => Rgba::hex(0xebeff6),
-                Skin::SolidDark => Rgba::hex(0x1c1f27),
+                Skin::GlassLight => Rgba::rgba_f(212, 215, 218, 0.64),
+                Skin::GlassDark => Rgba::rgba_f(18, 20, 22, 0.68),
+                Skin::SolidLight => Rgba::hex(0xc8cbcd),
+                Skin::SolidDark => Rgba::hex(0x121416),
             },
             glass_rim: if light {
-                Rgba::rgba_f(255, 255, 255, 0.65)
+                Rgba::rgba_f(20, 24, 30, 0.10)
             } else {
-                Rgba::rgba_f(255, 255, 255, 0.12)
+                Rgba::rgba_f(255, 255, 255, 0.08)
             },
-            glass_sheen: if light { 0.04 } else { 0.018 },
+            glass_sheen: 0.0,
             hair: match skin {
-                Skin::GlassLight => Rgba::rgba_f(255, 255, 255, 0.65),
-                Skin::SolidLight => Rgba::rgba_f(0, 0, 0, 0.07),
-                Skin::SolidDark => Rgba::rgba_f(255, 255, 255, 0.08),
-                Skin::GlassDark => Rgba::rgba_f(255, 255, 255, 0.10),
+                Skin::GlassLight => Rgba::rgba_f(20, 24, 30, 0.08),
+                Skin::SolidLight => Rgba::rgba_f(20, 24, 30, 0.07),
+                Skin::SolidDark => Rgba::rgba_f(255, 255, 255, 0.07),
+                Skin::GlassDark => Rgba::rgba_f(255, 255, 255, 0.08),
             },
             key: match skin {
                 Skin::GlassLight => Rgba::rgba_f(255, 255, 255, 0.54),
@@ -513,7 +518,16 @@ impl WallpaperMonet {
             return Self::default();
         }
 
-        // 1. Top ~4.5% statusbar strip luminance
+        // 1. Top ~4.5% statusbar strip true physical relative luminance
+        #[inline]
+        fn srgb_u8_to_lin(u: u8) -> f64 {
+            let s = (u as f64) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
         let top_h = (h / 22).clamp(1, h);
         let sx_top = (w / 96).max(1);
         let sy_top = (top_h / 6).max(1);
@@ -523,11 +537,11 @@ impl WallpaperMonet {
             for x in (0..w).step_by(sx_top) {
                 let i = (y * w + x) * 4;
                 let (r, g, b) = if bgra {
-                    (pixels[i + 2] as f64, pixels[i + 1] as f64, pixels[i] as f64)
+                    (srgb_u8_to_lin(pixels[i + 2]), srgb_u8_to_lin(pixels[i + 1]), srgb_u8_to_lin(pixels[i]))
                 } else {
-                    (pixels[i] as f64, pixels[i + 1] as f64, pixels[i + 2] as f64)
+                    (srgb_u8_to_lin(pixels[i]), srgb_u8_to_lin(pixels[i + 1]), srgb_u8_to_lin(pixels[i + 2]))
                 };
-                luma_sum += (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+                luma_sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
                 luma_cnt += 1;
             }
         }
@@ -630,7 +644,7 @@ mod tests {
             }
         }
         let m = WallpaperMonet::extract(&img, w, h, false);
-        assert!(m.top_luma > 0.60, "silver top edge must report bright top_luma");
+        assert!(m.top_luma > 0.38 && m.top_luma < 0.48, "silver top edge linear EOTF luma (~0.42): {}", m.top_luma);
         assert!(
             m.accent.r > 200 && m.accent.r > m.accent.b + 100,
             "dominant warm coral bin must win cleanly instead of cancelling with blue: {:?}",

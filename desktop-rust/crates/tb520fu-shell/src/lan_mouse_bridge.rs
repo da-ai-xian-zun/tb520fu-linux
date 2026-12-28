@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! Bridge helpers so `Layer::Overlay` shell surfaces (`tb520fu-curtain`, `tb520fu-osk`)
-//! and `ext-session-lock-v1` lockscreens never trap a shared `lan-mouse` cursor on the tablet.
+//! and `ext-session-lock-v1` lockscreens never trap a shared `tb520fu-link` v3 mesh cursor.
 //!
-//! 1. Overlay surfaces leave a 2px passthrough margin along screen edges so `lan-mouse`'s
-//!    1px `Layer::Overlay` barrier ("LAN Mouse Sharing") still receives `wl_pointer::enter`.
+//! 1. Overlay surfaces leave a 2px passthrough margin along screen edges so the 1px
+//!    `Layer::Overlay` edge barrier still receives `wl_pointer::enter`.
 //! 2. During `ext-session-lock-v1`, Wayland compositors mask all layer-shell surfaces by spec.
-//!    The lockscreen therefore monitors pointer motion against configured `lan-mouse` edges
-//!    and sends `SIGUSR1` to the current user's `lan-mouse` daemon to emit `ProtoEvent::Leave`.
+//!    The lockscreen therefore monitors pointer motion against `~/.config/tb520fu-link/active-edges.txt`
+//!    and sends `SIGUSR1` to the current user's `tb520fu-clipd` mesh daemon to release incoming capture.
 
 use std::fs;
 use std::path::PathBuf;
@@ -66,7 +66,7 @@ pub fn overlay_edge_passthrough_rects(
     out
 }
 
-/// Configured `lan-mouse` return edges parsed from `~/.config/lan-mouse/config.toml`.
+/// Active P2P link mesh return edges read from `~/.config/tb520fu-link/active-edges.txt`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LanMouseEdges {
     pub left: bool,
@@ -81,52 +81,39 @@ impl LanMouseEdges {
     }
 }
 
-/// Parse `position = "left" | "right" | "top" | "bottom"` entries from `lan-mouse`'s `config.toml`.
-pub fn parse_lan_mouse_edges(toml_txt: &str) -> LanMouseEdges {
-    let mut edges = LanMouseEdges::default();
-    for raw in toml_txt.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        let Some(rest) = line.strip_prefix("position") else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        let Some(val) = rest.strip_prefix('=') else {
-            continue;
-        };
-        let val = val.trim().trim_matches('"').trim_matches('\'').trim();
-        match val.to_ascii_lowercase().as_str() {
-            "left" => edges.left = true,
-            "right" => edges.right = true,
-            "top" => edges.top = true,
-            "bottom" => edges.bottom = true,
-            _ => {}
-        }
-    }
-    edges
-}
-
-/// Load configured `lan-mouse` edges from `$XDG_CONFIG_HOME/lan-mouse/config.toml` or `~/.config/lan-mouse/config.toml`.
+/// Load active P2P link mesh edges from `~/.config/tb520fu-link/active-edges.txt`.
 pub fn load_lan_mouse_edges() -> LanMouseEdges {
-    let path = std::env::var_os("XDG_CONFIG_HOME")
+    let cfg_base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".config"))
-        })
-        .map(|base| base.join("lan-mouse/config.toml"));
+        });
 
-    let Some(path) = path else {
+    let Some(base) = cfg_base else {
         return LanMouseEdges::default();
     };
-    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return LanMouseEdges::default();
+
+    let v3_path = base.join("tb520fu-link/active-edges.txt");
+    if !fs::symlink_metadata(&v3_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        if let Ok(txt) = fs::read_to_string(&v3_path) {
+            let mut edges = LanMouseEdges::default();
+            for line in txt.lines() {
+                match line.trim().to_ascii_lowercase().as_str() {
+                    "left" => edges.left = true,
+                    "right" => edges.right = true,
+                    "top" => edges.top = true,
+                    "bottom" => edges.bottom = true,
+                    _ => {}
+                }
+            }
+            return edges;
+        }
     }
-    match fs::read_to_string(&path) {
-        Ok(txt) => parse_lan_mouse_edges(&txt),
-        Err(_) => LanMouseEdges::default(),
-    }
+
+    LanMouseEdges::default()
 }
 
 /// Edge-hit detector used while `ext-session-lock-v1` hides `lan-mouse`'s layer-shell barriers.
@@ -228,8 +215,8 @@ impl LockEdgeReleaseState {
     }
 }
 
-/// Send `SIGUSR1` to any `lan-mouse` daemon running under the current effective UID,
-/// asking it to emit `ProtoEvent::Leave` to active incoming peers.
+/// Send `SIGUSR1` to the current effective UID's `tb520fu-clipd` mesh daemon
+/// to release incoming remote pointer/keyboard capture while locked.
 pub fn signal_lan_mouse_release() -> usize {
     use std::os::unix::fs::MetadataExt;
     let my_uid = unsafe { libc::geteuid() };
@@ -261,7 +248,7 @@ pub fn signal_lan_mouse_release() -> usize {
         let Ok(comm) = fs::read_to_string(proc_dir.join("comm")) else {
             continue;
         };
-        if comm.trim() == "lan-mouse" {
+        if matches!(comm.trim(), "tb520fu-clipd" | "tb520fu-linkd") {
             let rc = unsafe { libc::kill(pid, libc::SIGUSR1) };
             if rc == 0 {
                 signaled += 1;
@@ -274,32 +261,6 @@ pub fn signal_lan_mouse_release() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_edges_handles_comments_quotes_and_multiple_clients() {
-        let cfg = r#"
-port = 4242
-
-[[clients]]
-ips = ["10.52.0.2"]
-position = "left" # laptop on left
-position_offset = 10
-
-[[clients]]
-position = 'Bottom'
-# position = "right"
-"#;
-        let edges = parse_lan_mouse_edges(cfg);
-        assert_eq!(
-            edges,
-            LanMouseEdges {
-                left: true,
-                right: false,
-                top: false,
-                bottom: true,
-            }
-        );
-    }
 
     #[test]
     fn full_screen_curtain_leaves_2px_border_for_lan_mouse() {

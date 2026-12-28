@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
-Date: Thu, 26 Nov 2026 12:00:00 +0000
-Subject: [PATCH] ASoC: qcom: upstream AudioReach TDM, AW88461 SmartPA and S3
- suspend/resume
+From 56c9a2dc88594671b258addacdeb88179a11f825 Mon Sep 17 00:00:00 2001
+From: tb520fu-builder <builder@local>
+Date: Wed, 23 Dec 2026 06:06:20 -0500
+Subject: [PATCH 05/16] ASoC: qcom: upstream AudioReach TDM, AW88461 SmartPA
+ and S3 suspend/resume
 
 Keep the upstream v7.3.6 Q6APM/APR/WCD audio stack intact and add minimal
 topical patches: AudioReach TDM sink/source module support, mainline-style
@@ -25,10 +25,10 @@ suspend/resume across sc8280xp, q6apm-dai and q6apm-lpass-dais.
  create mode 100644 sound/soc/codecs/aw88461.c
 
 diff --git a/drivers/soc/qcom/Kconfig b/drivers/soc/qcom/Kconfig
-index 2b524154d..fe1358657 100644
+index 535c86191..6c2fc4648 100644
 --- a/drivers/soc/qcom/Kconfig
 +++ b/drivers/soc/qcom/Kconfig
-@@ -303,8 +303,16 @@ config QCOM_KRYO_L2_ACCESSORS
+@@ -302,8 +302,16 @@ config QCOM_KRYO_L2_ACCESSORS
  	depends on ARM64
  
  config QCOM_MDT_LOADER
@@ -47,7 +47,7 @@ index 2b524154d..fe1358657 100644
  config QCOM_PDR_HELPERS
  	tristate
 diff --git a/drivers/soc/qcom/smp2p.c b/drivers/soc/qcom/smp2p.c
-index af0ceeaf6..d7360b276 100644
+index 027c588ee..9b6602cd9 100644
 --- a/drivers/soc/qcom/smp2p.c
 +++ b/drivers/soc/qcom/smp2p.c
 @@ -194,10 +194,12 @@ static bool qcom_smp2p_check_ssr(struct qcom_smp2p *smp2p)
@@ -68,10 +68,10 @@ index af0ceeaf6..d7360b276 100644
  
  	return restart;
 diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
-index 8e251e1d8..39d77375d 100644
+index ba59dabee..57b0984c4 100644
 --- a/sound/soc/codecs/Kconfig
 +++ b/sound/soc/codecs/Kconfig
-@@ -664,6 +664,17 @@ config SND_SOC_AW8738
+@@ -667,6 +667,17 @@ config SND_SOC_AW8738
  	  SND_SOC_SIMPLE_AMPLIFIER, but additionally allows setting the
  	  operation mode using the Awinic-specific one-wire pulse control.
  
@@ -90,7 +90,7 @@ index 8e251e1d8..39d77375d 100644
  	select CRC8
  	tristate
 diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
-index 3d122ace7..134b7fb98 100644
+index 3826f9e4f..95155d433 100644
 --- a/sound/soc/codecs/Makefile
 +++ b/sound/soc/codecs/Makefile
 @@ -47,6 +47,7 @@ snd-soc-ak5558-y := ak5558.o
@@ -101,7 +101,7 @@ index 3d122ace7..134b7fb98 100644
  snd-soc-aw87390-y := aw87390.o
  snd-soc-aw88081-y := aw88081.o
  snd-soc-aw88395-lib-y := aw88395/aw88395_lib.o \
-@@ -492,6 +493,7 @@ obj-$(CONFIG_SND_SOC_ALC5632)	+= snd-soc-alc5632.o
+@@ -496,6 +497,7 @@ obj-$(CONFIG_SND_SOC_ALC5632)	+= snd-soc-alc5632.o
  obj-$(CONFIG_SND_SOC_ARIZONA)	+= snd-soc-arizona.o
  obj-$(CONFIG_SND_SOC_AUDIO_IIO_AUX)	+= snd-soc-audio-iio-aux.o
  obj-$(CONFIG_SND_SOC_AW8738)	+= snd-soc-aw8738.o
@@ -1020,7 +1020,7 @@ index 000000000..d103485df
 +MODULE_DESCRIPTION("ASoC Awinic AW88461 Smart PA Driver");
 +MODULE_LICENSE("GPL");
 diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
-index cce0ad31f..3d496504a 100644
+index b682a6a7e..20f8b5a12 100644
 --- a/sound/soc/qcom/qdsp6/audioreach.c
 +++ b/sound/soc/qcom/qdsp6/audioreach.c
 @@ -152,6 +152,13 @@ struct apm_i2s_module_intf_cfg {
@@ -1037,7 +1037,7 @@ index cce0ad31f..3d496504a 100644
  struct apm_audio_if_module_intf_cfg {
  	struct apm_module_param_data param_data;
  	struct param_id_audio_if_intf_cfg cfg;
-@@ -1066,6 +1073,74 @@ static int audioreach_i2s_set_media_format(struct q6apm_graph *graph,
+@@ -1070,6 +1077,74 @@ static int audioreach_i2s_set_media_format(struct q6apm_graph *graph,
  	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
  }
  
@@ -1112,7 +1112,7 @@ index cce0ad31f..3d496504a 100644
  static int audioreach_audio_if_set_media_format(struct q6apm_graph *graph,
  						const struct audioreach_module *module,
  						const struct audioreach_module_config *cfg)
-@@ -1531,6 +1606,10 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
+@@ -1541,6 +1616,10 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
  	case MODULE_ID_AUDIO_IF_SINK:
  		rc = audioreach_audio_if_set_media_format(graph, module, cfg);
  		break;
@@ -1124,7 +1124,7 @@ index cce0ad31f..3d496504a 100644
  	default:
  		rc = 0;
 diff --git a/sound/soc/qcom/qdsp6/audioreach.h b/sound/soc/qcom/qdsp6/audioreach.h
-index 35541b2d8..a2621626e 100644
+index 587f14ce7..a9e106489 100644
 --- a/sound/soc/qcom/qdsp6/audioreach.h
 +++ b/sound/soc/qcom/qdsp6/audioreach.h
 @@ -22,6 +22,8 @@ struct q6apm_graph;
@@ -1176,10 +1176,10 @@ index 35541b2d8..a2621626e 100644
  struct param_id_i2s_intf_cfg {
  	uint32_t lpaif_type;
 diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
-index cac59c101..98cd1c934 100644
+index 3dcbaa64f..24c3f93fc 100644
 --- a/sound/soc/qcom/qdsp6/q6apm-dai.c
 +++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
-@@ -90,7 +90,7 @@ struct q6apm_dai_data {
+@@ -199,7 +199,7 @@ static void q6apm_dai_reserved_mem_release(void *data)
  static const struct snd_pcm_hardware q6apm_dai_hardware_capture = {
  	.info =                 (SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_BLOCK_TRANSFER |
  				 SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_INTERLEAVED |
@@ -1188,7 +1188,7 @@ index cac59c101..98cd1c934 100644
  				 SNDRV_PCM_INFO_NO_REWINDS | SNDRV_PCM_INFO_SYNC_APPLPTR |
  				 SNDRV_PCM_INFO_BATCH),
  	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE),
-@@ -110,7 +110,7 @@ static const struct snd_pcm_hardware q6apm_dai_hardware_capture = {
+@@ -219,7 +219,7 @@ static const struct snd_pcm_hardware q6apm_dai_hardware_capture = {
  static const struct snd_pcm_hardware q6apm_dai_hardware_playback = {
  	.info =                 (SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_BLOCK_TRANSFER |
  				 SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_INTERLEAVED |
@@ -1197,7 +1197,7 @@ index cac59c101..98cd1c934 100644
  				 SNDRV_PCM_INFO_NO_REWINDS | SNDRV_PCM_INFO_SYNC_APPLPTR |
  				 SNDRV_PCM_INFO_BATCH),
  	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE),
-@@ -348,12 +348,12 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
+@@ -457,12 +457,12 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
  	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
  		break;
  	case SNDRV_PCM_TRIGGER_STOP:
@@ -1211,7 +1211,7 @@ index cac59c101..98cd1c934 100644
  	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
  		break;
  	default:
-@@ -1005,8 +1005,52 @@ static const struct snd_compress_ops q6apm_dai_compress_ops = {
+@@ -1171,8 +1171,52 @@ static const struct snd_compress_ops q6apm_dai_compress_ops = {
  	.copy		= q6apm_compr_copy,
  };
  
@@ -1265,7 +1265,7 @@ index cac59c101..98cd1c934 100644
  	.close		= q6apm_dai_close,
  	.prepare	= q6apm_dai_prepare,
 diff --git a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
-index e204fd59e..be1786775 100644
+index fb9a0d7c5..47c740bb3 100644
 --- a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
 +++ b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
 @@ -25,6 +25,8 @@ struct q6apm_dai_priv_data {
@@ -1330,7 +1330,7 @@ index e204fd59e..be1786775 100644
  }
  
  static int q6i2s_set_sysclk(struct snd_soc_dai *dai, int clk_id, unsigned int freq, int dir)
-@@ -445,8 +479,41 @@ static const struct snd_soc_dai_ops q6tdm_ops = {
+@@ -446,8 +480,41 @@ static const struct snd_soc_dai_ops q6tdm_ops = {
  	.trigger	= q6apm_lpass_dai_trigger,
  };
  
@@ -1373,7 +1373,7 @@ index e204fd59e..be1786775 100644
  	.be_pcm_base = AUDIOREACH_BE_PCM_BASE,
  	.use_dai_pcm_id = true,
 diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
-index 612d8f03e..6f493c371 100644
+index aa2ab2b05..4406f27fb 100644
 --- a/sound/soc/qcom/qdsp6/topology.c
 +++ b/sound/soc/qcom/qdsp6/topology.c
 @@ -922,6 +922,9 @@ static int audioreach_widget_load_buffer(struct snd_soc_component *component,
@@ -1387,18 +1387,18 @@ index 612d8f03e..6f493c371 100644
  		break;
  	case MODULE_ID_AUDIO_IF_SINK:
 diff --git a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
-index 4d48e1012..e782d3e63 100644
+index 874b4a19c..42a7c86f8 100644
 --- a/sound/soc/qcom/sc8280xp.c
 +++ b/sound/soc/qcom/sc8280xp.c
-@@ -3,6 +3,7 @@
- 
+@@ -4,6 +4,7 @@
  #include <dt-bindings/sound/qcom,q6afe.h>
  #include <linux/module.h>
+ #include <linux/of.h>
 +#include <linux/pinctrl/consumer.h>
  #include <linux/platform_device.h>
  #include <sound/soc.h>
  #include <sound/soc-dapm.h>
-@@ -382,6 +383,13 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
+@@ -514,6 +515,13 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
  	int i;
  
  	for_each_card_prelinks(card, i, link) {
@@ -1411,10 +1411,10 @@ index 4d48e1012..e782d3e63 100644
 +		link->ignore_suspend = 0;
  		if (link->no_pcm == 1) {
  			link->init = sc8280xp_snd_init;
- 			link->be_hw_params_fixup = sc8280xp_be_hw_params_fixup;
-@@ -390,6 +398,17 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
- 	}
- }
+ 			link->exit = sc8280xp_snd_exit;
+@@ -526,6 +534,17 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
+ static const struct qcom_snd_soc_common monza_priv_data;
+ static const struct qcom_snd_soc_common qcs8275_priv_data;
  
 +/* Park the I2S/TDM pins the card owns while the system sleeps. */
 +static int sc8280xp_suspend_post(struct snd_soc_card *card)
@@ -1430,7 +1430,7 @@ index 4d48e1012..e782d3e63 100644
  static int sc8280xp_platform_probe(struct platform_device *pdev)
  {
  	struct snd_soc_card *card;
-@@ -412,6 +431,8 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
+@@ -557,6 +576,8 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
  
  	card->owner = THIS_MODULE;
  	card->dev = dev;
@@ -1439,7 +1439,7 @@ index 4d48e1012..e782d3e63 100644
  	dev_set_drvdata(dev, card);
  	snd_soc_card_set_drvdata(card, data);
  	card->dapm_widgets = data->priv->dapm_widgets;
-@@ -586,6 +607,7 @@ static struct platform_driver snd_sc8280xp_driver = {
+@@ -782,6 +803,7 @@ static struct platform_driver snd_sc8280xp_driver = {
  	.driver = {
  		.name = "snd-sc8280xp",
  		.of_match_table = snd_sc8280xp_dt_match,
@@ -1447,3 +1447,6 @@ index 4d48e1012..e782d3e63 100644
  	},
  };
  module_platform_driver(snd_sc8280xp_driver);
+-- 
+2.98.0
+

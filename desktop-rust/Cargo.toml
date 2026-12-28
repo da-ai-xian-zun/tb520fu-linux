@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 [workspace]
 resolver = "2"
 members = [
@@ -7,15 +8,15 @@ members = [
     "crates/tb520fu-shell",
     "crates/tb520fu-sys",
     "crates/tb520fu-settings",
+    "crates/tb520fu-link",
     "crates/tb520fu-clipd",
     "crates/tb520fu-asr",
-    "crates/tb520fu-mcp",
     "crates/tb520fu-kdeconnect",
-    "crates/tb520fu-assistant",
+    "crates/tb520fu-sensors",
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 authors = ["TB520FU Linux Project"]
@@ -41,7 +42,6 @@ serde_json = "1"
 toml = "1"
 toml_edit = "0.25"
 libloading = "0.8"
-slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2", "backend-winit-wayland", "renderer-femtovg"] }
 
 [profile.release]
 opt-level = 3

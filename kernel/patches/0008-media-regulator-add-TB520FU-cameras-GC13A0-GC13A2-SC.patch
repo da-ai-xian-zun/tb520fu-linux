@@ -1,7 +1,7 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 57095f9324959872ca6e710b4ae2f40547110634 Mon Sep 17 00:00:00 2001
 From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 12:00:00 +0000
-Subject: [PATCH] media & regulator: add TB520FU cameras
+Subject: [PATCH 08/16] media & regulator: add TB520FU cameras
  (GC13A0/GC13A2/SC202CS), CAMSS and WL2868C
 
 Add GC13A0, GC13A2, SC202CS camera sensors, DW9768 VCM, CAMSS CSID gen3
@@ -11,18 +11,18 @@ and on-demand WL2868C camera PMIC regulator driver.
  drivers/media/i2c/Makefile                    |    3 +
  drivers/media/i2c/dw9768.c                    |  197 ++-
  drivers/media/i2c/gc13a0-y700-regs.h          |  511 +++++++
- drivers/media/i2c/gc13a0.c                    |  884 ++++++++++++
+ drivers/media/i2c/gc13a0.c                    |  886 ++++++++++++
  drivers/media/i2c/gc13a2-lapis-regs.h         | 1229 +++++++++++++++++
- drivers/media/i2c/gc13a2.c                    |  910 ++++++++++++
+ drivers/media/i2c/gc13a2.c                    |  912 ++++++++++++
  drivers/media/i2c/sc202cs-y700-regs.h         |  126 ++
  drivers/media/i2c/sc820cs-y700-regs.h         |  448 ++++++
- drivers/media/i2c/y700-smartsens.c            | 1067 ++++++++++++++
+ drivers/media/i2c/y700-smartsens.c            | 1069 ++++++++++++++
  .../platform/qcom/camss/camss-csid-gen3.c     |   64 +-
  .../media/platform/qcom/camss/camss-csid.c    |   52 +-
  drivers/regulator/Kconfig                     |    8 +
  drivers/regulator/Makefile                    |    1 +
  drivers/regulator/wl2868c-regulator.c         |  510 +++++++
- 15 files changed, 5948 insertions(+), 92 deletions(-)
+ 15 files changed, 5954 insertions(+), 92 deletions(-)
  create mode 100644 drivers/media/i2c/gc13a0-y700-regs.h
  create mode 100644 drivers/media/i2c/gc13a0.c
  create mode 100644 drivers/media/i2c/gc13a2-lapis-regs.h
@@ -33,7 +33,7 @@ and on-demand WL2868C camera PMIC regulator driver.
  create mode 100644 drivers/regulator/wl2868c-regulator.c
 
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
-index 5c52007f9..1ecff7660 100644
+index 11c302525..95f2584c5 100644
 --- a/drivers/media/i2c/Kconfig
 +++ b/drivers/media/i2c/Kconfig
 @@ -100,6 +100,36 @@ config VIDEO_GC08A3
@@ -74,7 +74,7 @@ index 5c52007f9..1ecff7660 100644
  	select V4L2_CCI_I2C
  	tristate "GalaxyCore GC2145 sensor support"
 diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
-index d04bd5724..8c97fc2ed 100644
+index 59e31af45..72254af65 100644
 --- a/drivers/media/i2c/Makefile
 +++ b/drivers/media/i2c/Makefile
 @@ -41,6 +41,9 @@ obj-$(CONFIG_VIDEO_GC0308) += gc0308.o
@@ -88,7 +88,7 @@ index d04bd5724..8c97fc2ed 100644
  obj-$(CONFIG_VIDEO_HI556) += hi556.o
  obj-$(CONFIG_VIDEO_HI846) += hi846.o
 diff --git a/drivers/media/i2c/dw9768.c b/drivers/media/i2c/dw9768.c
-index d037d3009..5c06a000e 100644
+index f31e0e832..71b9bda13 100644
 --- a/drivers/media/i2c/dw9768.c
 +++ b/drivers/media/i2c/dw9768.c
 @@ -4,6 +4,7 @@
@@ -952,10 +952,10 @@ index 000000000..449189e67
 +};
 diff --git a/drivers/media/i2c/gc13a0.c b/drivers/media/i2c/gc13a0.c
 new file mode 100644
-index 000000000..6dda24004
+index 000000000..44fdb4265
 --- /dev/null
 +++ b/drivers/media/i2c/gc13a0.c
-@@ -0,0 +1,884 @@
+@@ -0,0 +1,886 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * V4L2 subdev driver for the GalaxyCore GC13A0 image sensor
@@ -1219,6 +1219,7 @@ index 000000000..6dda24004
 +}
 +
 +static int gc13a0_set_format(struct v4l2_subdev *sd,
++			     const struct v4l2_subdev_client_info *ci,
 +			     struct v4l2_subdev_state *state,
 +			     struct v4l2_subdev_format *fmt)
 +{
@@ -1251,6 +1252,7 @@ index 000000000..6dda24004
 +}
 +
 +static int gc13a0_get_selection(struct v4l2_subdev *sd,
++				const struct v4l2_subdev_client_info *ci,
 +				struct v4l2_subdev_state *state,
 +				struct v4l2_subdev_selection *sel)
 +{
@@ -1285,7 +1287,7 @@ index 000000000..6dda24004
 +		},
 +	};
 +
-+	gc13a0_set_format(sd, state, &fmt);
++	gc13a0_set_format(sd, NULL, state, &fmt);
 +
 +	return 0;
 +}
@@ -3077,10 +3079,10 @@ index 000000000..e2431a847
 +};
 diff --git a/drivers/media/i2c/gc13a2.c b/drivers/media/i2c/gc13a2.c
 new file mode 100644
-index 000000000..f8340c32f
+index 000000000..c976d0adf
 --- /dev/null
 +++ b/drivers/media/i2c/gc13a2.c
-@@ -0,0 +1,910 @@
+@@ -0,0 +1,912 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * V4L2 subdev driver for the GalaxyCore GC13A2 image sensor
@@ -3439,6 +3441,7 @@ index 000000000..f8340c32f
 +}
 +
 +static int gc13a2_set_format(struct v4l2_subdev *sd,
++			     const struct v4l2_subdev_client_info *ci,
 +			     struct v4l2_subdev_state *state,
 +			     struct v4l2_subdev_format *fmt)
 +{
@@ -3468,6 +3471,7 @@ index 000000000..f8340c32f
 +}
 +
 +static int gc13a2_get_selection(struct v4l2_subdev *sd,
++				const struct v4l2_subdev_client_info *ci,
 +				struct v4l2_subdev_state *state,
 +				struct v4l2_subdev_selection *sel)
 +{
@@ -3502,7 +3506,7 @@ index 000000000..f8340c32f
 +		},
 +	};
 +
-+	return gc13a2_set_format(sd, state, &fmt);
++	return gc13a2_set_format(sd, NULL, state, &fmt);
 +}
 +
 +static int gc13a2_test_pattern(struct gc13a2 *gc13a2, u32 pattern_menu)
@@ -4579,10 +4583,10 @@ index 000000000..4760f5c8b
 +#endif /* SC820CS_Y700_REGS_H */
 diff --git a/drivers/media/i2c/y700-smartsens.c b/drivers/media/i2c/y700-smartsens.c
 new file mode 100644
-index 000000000..49d4d45cf
+index 000000000..d3f66a593
 --- /dev/null
 +++ b/drivers/media/i2c/y700-smartsens.c
-@@ -0,0 +1,1067 @@
+@@ -0,0 +1,1069 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Minimal Lenovo Y700 SmartSens sensor bring-up driver.
@@ -5061,7 +5065,8 @@ index 000000000..49d4d45cf
 +}
 +
 +static int y700_ss_set_format(struct v4l2_subdev *sd,
-+			      struct v4l2_subdev_state *state,
++			     const struct v4l2_subdev_client_info *ci,
++			     struct v4l2_subdev_state *state,
 +			      struct v4l2_subdev_format *fmt)
 +{
 +	struct y700_ss *sensor = to_y700_ss(sd);
@@ -5092,7 +5097,8 @@ index 000000000..49d4d45cf
 +}
 +
 +static int y700_ss_get_selection(struct v4l2_subdev *sd,
-+				 struct v4l2_subdev_state *state,
++				const struct v4l2_subdev_client_info *ci,
++				struct v4l2_subdev_state *state,
 +				 struct v4l2_subdev_selection *sel)
 +{
 +	struct y700_ss *sensor = to_y700_ss(sd);
@@ -5126,7 +5132,7 @@ index 000000000..49d4d45cf
 +
 +	y700_ss_update_pad_format(y700_ss_cur_mode(to_y700_ss(sd)),
 +				  &fmt.format);
-+	return y700_ss_set_format(sd, state, &fmt);
++	return y700_ss_set_format(sd, NULL, state, &fmt);
 +}
 +
 +static int y700_ss_start_streaming(struct y700_ss *sensor)
@@ -5801,7 +5807,7 @@ index 0fdbf75fb..72bfd9995 100644
  		}
  }
 diff --git a/drivers/media/platform/qcom/camss/camss-csid.c b/drivers/media/platform/qcom/camss/camss-csid.c
-index 48459b46a..6200c43eb 100644
+index 51f20907f..f3f707fcc 100644
 --- a/drivers/media/platform/qcom/camss/camss-csid.c
 +++ b/drivers/media/platform/qcom/camss/camss-csid.c
 @@ -35,8 +35,6 @@
@@ -5827,7 +5833,7 @@ index 48459b46a..6200c43eb 100644
  	{
  		MEDIA_BUS_FMT_SGBRG10_1X10,
  		MIPI_CSI2_DT_RAW10,
-@@ -1217,22 +1222,18 @@ void msm_csid_get_csid_id(struct media_entity *entity, u8 *id)
+@@ -1215,22 +1220,18 @@ void msm_csid_get_csid_id(struct media_entity *entity, u8 *id)
  }
  
  /*
@@ -5855,7 +5861,7 @@ index 48459b46a..6200c43eb 100644
  
  	return lane_assign;
  }
-@@ -1257,7 +1258,6 @@ static int csid_link_setup(struct media_entity *entity,
+@@ -1255,7 +1256,6 @@ static int csid_link_setup(struct media_entity *entity,
  	if ((local->flags & MEDIA_PAD_FL_SINK) &&
  	    (flags & MEDIA_LNK_FL_ENABLED)) {
  		struct v4l2_subdev *sd;
@@ -5863,7 +5869,7 @@ index 48459b46a..6200c43eb 100644
  		struct csid_device *csid;
  		struct csiphy_device *csiphy;
  		struct csiphy_lanes_cfg *lane_cfg;
-@@ -1272,28 +1272,18 @@ static int csid_link_setup(struct media_entity *entity,
+@@ -1270,28 +1270,18 @@ static int csid_link_setup(struct media_entity *entity,
  			return -EBUSY;
  
  		sd = media_entity_to_v4l2_subdev(remote->entity);
@@ -5902,10 +5908,10 @@ index 48459b46a..6200c43eb 100644
  	/* Decide which virtual channels to enable based on which source pads are enabled */
  	if (local->flags & MEDIA_PAD_FL_SOURCE) {
 diff --git a/drivers/regulator/Kconfig b/drivers/regulator/Kconfig
-index 89789ac7a..5c8485580 100644
+index 83a76b78e..69b9ef97a 100644
 --- a/drivers/regulator/Kconfig
 +++ b/drivers/regulator/Kconfig
-@@ -1858,6 +1858,14 @@ config REGULATOR_VQMMC_IPQ4019
+@@ -1878,6 +1878,14 @@ config REGULATOR_VQMMC_IPQ4019
  	  This driver provides support for the VQMMC LDO I/0
  	  voltage regulator of the IPQ4019 SD/EMMC controller.
  
@@ -5921,10 +5927,10 @@ index 89789ac7a..5c8485580 100644
  	tristate "Wolfson Microelectronics WM831x PMIC regulators"
  	depends on MFD_WM831X
 diff --git a/drivers/regulator/Makefile b/drivers/regulator/Makefile
-index 5a764cec8..d70695958 100644
+index 6aabcc543..37ffa93a9 100644
 --- a/drivers/regulator/Makefile
 +++ b/drivers/regulator/Makefile
-@@ -212,6 +212,7 @@ obj-$(CONFIG_REGULATOR_RZG2L_VBCTRL) += renesas-usb-vbus-regulator.o
+@@ -214,6 +214,7 @@ obj-$(CONFIG_REGULATOR_RZG2L_VBCTRL) += renesas-usb-vbus-regulator.o
  obj-$(CONFIG_REGULATOR_VCTRL) += vctrl-regulator.o
  obj-$(CONFIG_REGULATOR_VEXPRESS) += vexpress-regulator.o
  obj-$(CONFIG_REGULATOR_VQMMC_IPQ4019) += vqmmc-ipq4019-regulator.o
@@ -6448,3 +6454,6 @@ index 000000000..fd8e1d248
 +
 +MODULE_DESCRIPTION("Will Semiconductor WL2868C regulator driver");
 +MODULE_LICENSE("GPL");
+-- 
+2.98.0
+

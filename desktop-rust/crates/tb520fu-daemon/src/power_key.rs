@@ -81,7 +81,11 @@ fn find_pwrkey_dev() -> Option<PathBuf> {
         .collect();
     names.sort();
     for ev in names {
-        let name_path = format!("/sys/class/input/{ev}/device/name");
+        let dev_dir = PathBuf::from(format!("/sys/class/input/{ev}/device"));
+        if crate::hardware::is_waydroid_uinput_clone(&dev_dir) {
+            continue;
+        }
+        let name_path = dev_dir.join("name");
         if fs::read_to_string(name_path).is_ok_and(|s| s.trim() == "pmic_pwrkey") {
             return Some(PathBuf::from(format!("/dev/input/{ev}")));
         }
@@ -101,7 +105,11 @@ fn find_lid_dev() -> Option<PathBuf> {
         .collect();
     names.sort();
     for ev in names {
-        let cap_path = format!("/sys/class/input/{ev}/device/capabilities/sw");
+        let dev_dir = PathBuf::from(format!("/sys/class/input/{ev}/device"));
+        if crate::hardware::is_waydroid_uinput_clone(&dev_dir) {
+            continue;
+        }
+        let cap_path = dev_dir.join("capabilities/sw");
         let Ok(cap_txt) = fs::read_to_string(cap_path) else {
             continue;
         };
@@ -169,11 +177,18 @@ pub(crate) fn parse_active_seat0_sid(seat_txt: &str) -> Option<&str> {
 }
 
 /// Return the UID of `seat0`'s currently active local `systemd-logind` session, if any.
+/// Verifies root ownership (`uid == 0`) and rejects symlinks on `/run/systemd` state files.
 pub(crate) fn active_seat0_uid() -> Option<u32> {
-    let seat_txt = fs::read_to_string("/run/systemd/seats/seat0").ok()?;
+    let seat_path = Path::new("/run/systemd/seats/seat0");
+    let seat_meta = fs::symlink_metadata(seat_path).ok()?;
+    if seat_meta.file_type().is_symlink() || seat_meta.uid() != 0 {
+        return None;
+    }
+    let seat_txt = fs::read_to_string(seat_path).ok()?;
     let sid = parse_active_seat0_sid(&seat_txt)?;
-    let sess_path = format!("/run/systemd/sessions/{sid}");
-    if fs::symlink_metadata(&sess_path).is_ok_and(|m| m.file_type().is_symlink()) {
+    let sess_path = PathBuf::from(format!("/run/systemd/sessions/{sid}"));
+    let sess_meta = fs::symlink_metadata(&sess_path).ok()?;
+    if sess_meta.file_type().is_symlink() || sess_meta.uid() != 0 {
         return None;
     }
     let sess_txt = fs::read_to_string(sess_path).ok()?;
@@ -182,6 +197,63 @@ pub(crate) fn active_seat0_uid() -> Option<u32> {
         .find_map(|l| l.strip_prefix("UID="))
         .map(str::trim)
         .and_then(|s| s.parse::<u32>().ok())
+}
+
+/// True iff a `/sys/class/wakeup/wakeup*/name` entry corresponds to an explicit physical user
+/// wake gesture (Power key, Pogo keyboard/touchpad/folio UART, GPIO volume keys, Hall cover, or
+/// USB-C cable hotplug), excluding 28-minute background Dark-Resume sources (`qcom-battmgr-bat`,
+/// `rtc@6100`, `alarmtimer`, `thermal-sensor`, `mhi0`, `remoteproc`).
+pub fn is_user_physical_wakeup_name(name: &str) -> bool {
+    let n = name.trim();
+    n.contains("pwrkey")
+        || n == "serial1-0"
+        || n == "gpio-keys"
+        || n == "hall-keys"
+        || n == "qcom-battmgr-usb"
+}
+
+/// Sum `(wakeup_count + event_count)` across physical user-intent wakeup sources under `dir`
+/// (`/sys/class/wakeup`). Used before/after S3 sleep to distinguish human wakeups from 28-minute
+/// background ADSP/RTC Dark Resumes.
+pub fn read_physical_wakeup_counts_in(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(name) = fs::read_to_string(p.join("name")) else {
+            continue;
+        };
+        if !is_user_physical_wakeup_name(&name) {
+            continue;
+        }
+        let wc = fs::read_to_string(p.join("wakeup_count"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let ec = fs::read_to_string(p.join("event_count"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        total = total.saturating_add(wc).saturating_add(ec);
+    }
+    total
+}
+
+/// Pure decision function for S3 resume panel wake:
+/// - Closed folio lid ALWAYS stays blank.
+/// - Open lid wakes the panel ONLY when a physical user wakeup source incremented or a direct
+///   `KEY_POWER` / `SW_LID` input event is queued on `evdev`. Background ADSP battery (`28m`),
+///   RTC/alarmtimer, TSENS, or Wi-Fi MHI Dark Resumes keep the panel dark (`0.0 Hz`).
+#[inline]
+pub fn should_wake_panel_on_resume(
+    lid_closed: bool,
+    prev_phys_wake_count: u64,
+    cur_phys_wake_count: u64,
+    has_pending_input_ev: bool,
+) -> bool {
+    !lid_closed && (cur_phys_wake_count > prev_phys_wake_count || has_pending_input_ev)
 }
 
 #[cfg(test)]
@@ -490,36 +562,49 @@ pub fn spawn_power_key_thread_supervised(
             let mut press_t: Option<f64> = None;
             let mut long_fired = false;
             let mut last_slept = slept_sec();
+            let mut last_phys_wake = read_physical_wakeup_counts_in(Path::new("/sys/class/wakeup"));
             let mut ignore_until = 0.0_f64;
             let mut inotify_buf = [0u8; 1024];
 
             let check_resume = |last_slept: &mut f64,
+                                last_phys_wake: &mut u64,
                                 ignore_until: &mut f64,
                                 press_t: &mut Option<f64>,
                                 long_fired: &mut bool,
-                                lid_fd: &mut i32| {
+                                lid_fd: &mut i32,
+                                has_input_ev: bool| {
                 let s = slept_sec();
+                let cur_phys_wake = read_physical_wakeup_counts_in(Path::new("/sys/class/wakeup"));
                 if (s - *last_slept).is_finite() && s - *last_slept > RESUME_GAP_S {
                     *ignore_until = boottime() + RESUME_DEBOUNCE_S;
                     *press_t = None;
                     *long_fired = false;
-                    if is_lid_closed(lid_fd) {
+                    let lid_closed = is_lid_closed(lid_fd);
+                    if should_wake_panel_on_resume(
+                        lid_closed,
+                        *last_phys_wake,
+                        cur_phys_wake,
+                        has_input_ev,
+                    ) {
                         eprintln!(
-                            "tb520fu-safetyd[pwrkey]: resume detected (slept {:.1}s) while lid closed -> keep panel blank",
+                            "tb520fu-safetyd[pwrkey]: physical resume detected (slept {:.1}s, wake_cnt {}->{}) -> wake panel",
+                            s - *last_slept,
+                            *last_phys_wake,
+                            cur_phys_wake
+                        );
+                        set_screen_blank(false);
+                    } else {
+                        eprintln!(
+                            "tb520fu-safetyd[pwrkey]: dark resume (slept {:.1}s, lid_closed={lid_closed}, wake_cnt={cur_phys_wake}) -> keep panel blank",
                             s - *last_slept
                         );
                         if is_panel_on() {
                             set_screen_blank(true);
                         }
-                    } else {
-                        eprintln!(
-                            "tb520fu-safetyd[pwrkey]: resume detected (slept {:.1}s) -> wake panel",
-                            s - *last_slept
-                        );
-                        set_screen_blank(false);
                     }
                 }
                 *last_slept = s;
+                *last_phys_wake = cur_phys_wake;
             };
 
             let ev_sz = std::mem::size_of::<InputEvent>();
@@ -537,10 +622,12 @@ pub fn spawn_power_key_thread_supervised(
 
                 check_resume(
                     &mut last_slept,
+                    &mut last_phys_wake,
                     &mut ignore_until,
                     &mut press_t,
                     &mut long_fired,
                     &mut lid_fd,
+                    false,
                 );
                 let now = boottime();
                 if let Some(t0) = press_t {
@@ -549,10 +636,12 @@ pub fn spawn_power_key_thread_supervised(
                         lock_and_suspend();
                         check_resume(
                             &mut last_slept,
+                            &mut last_phys_wake,
                             &mut ignore_until,
                             &mut press_t,
                             &mut long_fired,
                             &mut lid_fd,
+                            false,
                         );
                         press_t = None;
                         ignore_until = boottime() + RESUME_DEBOUNCE_S;
@@ -627,12 +716,16 @@ pub fn spawn_power_key_thread_supervised(
                         }
                     }
                 }
+                let has_input_ev = (pfds[0].revents & libc::POLLIN) != 0
+                    || (lid_fd >= 0 && (pfds[1].revents & libc::POLLIN) != 0);
                 check_resume(
                     &mut last_slept,
+                    &mut last_phys_wake,
                     &mut ignore_until,
                     &mut press_t,
                     &mut long_fired,
                     &mut lid_fd,
+                    has_input_ev,
                 );
 
                 // 1. Handle Pogo folio lid switch (`SW_LID`: 1 = closed -> blank, 0 = opened -> wake)
@@ -810,5 +903,45 @@ mod tests {
         s2.read_to_string(&mut b2).unwrap();
         assert_eq!(b2, "{\"Action\":{\"PowerOnMonitors\":{}}}\n");
         let _ = fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn v2_dark_resume_physical_wakeup_filter_blocks_28m_battmgr_and_rtc_wakeups() {
+        let dir = std::env::temp_dir().join(format!("tb520fu-v2-wake-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for (sub, name, wc, ec) in [
+            ("wakeup10", "c400000.spmi:pmic@0:rtc@6100", "4", "12"),
+            ("wakeup11", "alarmtimer.0.auto", "9", "9"),
+            ("wakeup14", "qcom-battmgr-bat", "31", "180"),
+            ("wakeup7", "mhi0", "2", "5"),
+            ("wakeup12", "c400000.spmi:pmic@0:pon@1300:pwrkey", "3", "6"),
+            ("wakeup13", "serial1-0", "1", "2"),
+        ] {
+            let p = dir.join(sub);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("name"), format!("{name}\n")).unwrap();
+            fs::write(p.join("wakeup_count"), format!("{wc}\n")).unwrap();
+            fs::write(p.join("event_count"), format!("{ec}\n")).unwrap();
+        }
+
+        let c0 = read_physical_wakeup_counts_in(&dir);
+        assert_eq!(c0, (3 + 6) + (1 + 2));
+
+        // 28-minute ADSP battery fuel-gauge / RTC Dark Resume increments ONLY background sources:
+        fs::write(dir.join("wakeup14/wakeup_count"), "32\n").unwrap();
+        fs::write(dir.join("wakeup14/event_count"), "181\n").unwrap();
+        fs::write(dir.join("wakeup10/wakeup_count"), "5\n").unwrap();
+        let c_dark = read_physical_wakeup_counts_in(&dir);
+        assert_eq!(c_dark, c0);
+        assert!(!should_wake_panel_on_resume(false, c0, c_dark, false));
+
+        // Physical Power key press increments wakeup12 -> open lid wakes panel, closed lid stays blank!
+        fs::write(dir.join("wakeup12/wakeup_count"), "4\n").unwrap();
+        let c_pwr = read_physical_wakeup_counts_in(&dir);
+        assert!(c_pwr > c0);
+        assert!(should_wake_panel_on_resume(false, c0, c_pwr, false));
+        assert!(!should_wake_panel_on_resume(true, c0, c_pwr, true));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

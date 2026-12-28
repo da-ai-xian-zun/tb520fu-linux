@@ -118,7 +118,7 @@ find_internal_ufs_partdev() {
             [ -n "$DEVNAME" ] && [ -b "/dev/${DEVNAME}" ] || continue
             SYS_REAL=$(readlink -f "/sys/class/block/${DEVNAME}" 2>/dev/null || true)
             case "$SYS_REAL" in
-                *1d84000.ufshc*)
+                */1d84000.ufshc/*)
                     echo "/dev/${DEVNAME}"
                     return 0
                     ;;
@@ -146,33 +146,60 @@ valid_subvol_name() {
     return 0
 }
 
-# Verify /sbin/init inside /newroot resolves (within /newroot) to an actual executable file,
-# preventing dangling symlinks from passing a naive `[ -L ]` check and panicking PID 1.
+# Verify /sbin/init inside /newroot resolves (strictly contained within /newroot) to an actual
+# executable regular file. Walks path components one-by-one from /newroot so legitimate relative
+# symlinks like Debian/Arch usrmerge `/usr/sbin/init -> ../lib/systemd/systemd` resolve cleanly,
+# while any `..` component attempting to climb above `/newroot` (e.g. `../../bin/busybox`) fails.
 check_newroot_init() {
-    CUR="/sbin/init"
+    RESOLVED=""
+    QUEUE="sbin/init"
     HOPS=0
-    while [ "$HOPS" -lt 8 ]; do
-        FULL="/newroot${CUR}"
-        if [ -L "$FULL" ]; then
-            LINK=$(readlink "$FULL" 2>/dev/null || true)
+    while [ -n "$QUEUE" ]; do
+        case "$QUEUE" in
+            */*)
+                COMP="${QUEUE%%/*}"
+                QUEUE="${QUEUE#*/}"
+                ;;
+            *)
+                COMP="$QUEUE"
+                QUEUE=""
+                ;;
+        esac
+        case "$COMP" in
+            ""|".")
+                continue
+                ;;
+            "..")
+                [ -n "$RESOLVED" ] || return 1
+                RESOLVED="${RESOLVED%/*}"
+                continue
+                ;;
+        esac
+        CAND="/newroot${RESOLVED}/${COMP}"
+        if [ -L "$CAND" ]; then
+            HOPS=$((HOPS + 1))
+            [ "$HOPS" -le 16 ] || return 1
+            LINK=$(readlink "$CAND" 2>/dev/null || true)
             [ -n "$LINK" ] || return 1
             case "$LINK" in
                 /*)
-                    CUR="$LINK"
+                    RESOLVED=""
+                    LINK_REL="${LINK#/}"
                     ;;
                 *)
-                    DIR=$(dirname "$CUR")
-                    [ "$DIR" = "/" ] && CUR="/${LINK}" || CUR="${DIR}/${LINK}"
+                    LINK_REL="$LINK"
                     ;;
             esac
-            HOPS=$((HOPS + 1))
-        elif [ -f "$FULL" ] && [ -x "$FULL" ]; then
-            return 0
+            if [ -n "$QUEUE" ]; then
+                QUEUE="${LINK_REL}/${QUEUE}"
+            else
+                QUEUE="$LINK_REL"
+            fi
         else
-            return 1
+            RESOLVED="${RESOLVED}/${COMP}"
         fi
     done
-    return 1
+    [ -n "$RESOLVED" ] && [ -f "/newroot${RESOLVED}" ] && [ -x "/newroot${RESOLVED}" ]
 }
 
 STAGE="stage3"
@@ -244,26 +271,65 @@ boot_linux_part() {
     [ -n "$LP" ] || rescue_shell "no internal UFS PARTNAME=linux partition found after 10s"
 
     mkdir -p /mnt/top
-    mount -t btrfs -o rw,noatime,subvolid=5 "$LP" /mnt/top || rescue_shell "cannot mount btrfs top-level (subvolid=5) on ${LP}"
+    mount -t btrfs -o ro,noatime,subvolid=5 "$LP" /mnt/top || rescue_shell "cannot mount btrfs top-level (subvolid=5) on ${LP}"
 
-    TGT="@daily"
+    IS_RO_VERIFY=0
+    case "$STAGE" in
+        stage2|2|ro_verify_only) IS_RO_VERIFY=1 ;;
+    esac
+
+    FALLBACK="@daily"
+    if [ -f /mnt/top/boot-fallback ] && [ ! -L /mnt/top/boot-fallback ] && [ -s /mnt/top/boot-fallback ]; then
+        RAW_FB=$(head -c 64 /mnt/top/boot-fallback | tr -d ' \t\r\n')
+        if valid_subvol_name "$RAW_FB" && [ -d "/mnt/top/${RAW_FB}" ]; then
+            FALLBACK="$RAW_FB"
+        fi
+    elif [ -d /mnt/top/@debian-gnome ] && [ -e /mnt/top/@debian-gnome/sbin/init ]; then
+        FALLBACK="@debian-gnome"
+    fi
+
+    TGT="$FALLBACK"
     USED_ONCE=0
-    if [ -s /mnt/top/boot-target.once ]; then
-        RAW_TGT=$(tr -d ' \t\r\n' < /mnt/top/boot-target.once)
-        rm -f /mnt/top/boot-target.once
-        sync
+    if [ -f /mnt/top/boot-target.once ] && [ ! -L /mnt/top/boot-target.once ] && [ -s /mnt/top/boot-target.once ]; then
+        RAW_TGT=$(head -c 64 /mnt/top/boot-target.once | tr -d ' \t\r\n')
+        if [ "$IS_RO_VERIFY" -eq 0 ] && mount -o remount,rw /mnt/top 2>/dev/null; then
+            rm -f /mnt/top/boot-target.once
+            sync
+            mount -o remount,ro /mnt/top 2>/dev/null || true
+        fi
         USED_ONCE=1
         if valid_subvol_name "$RAW_TGT"; then
             TGT="$RAW_TGT"
         else
-            echo "[tb520fu-initramfs] ignoring invalid boot-target.once '${RAW_TGT}', using @daily"
+            echo "[tb520fu-initramfs] ignoring invalid boot-target.once '${RAW_TGT}', using ${FALLBACK}"
         fi
-    elif [ -s /mnt/top/boot-target ]; then
-        RAW_TGT=$(tr -d ' \t\r\n' < /mnt/top/boot-target)
+    elif [ -f /mnt/top/boot-target ] && [ ! -L /mnt/top/boot-target ] && [ -s /mnt/top/boot-target ]; then
+        RAW_TGT=$(head -c 64 /mnt/top/boot-target | tr -d ' \t\r\n')
         if valid_subvol_name "$RAW_TGT"; then
             TGT="$RAW_TGT"
         else
-            echo "[tb520fu-initramfs] ignoring invalid boot-target '${RAW_TGT}', using @daily"
+            echo "[tb520fu-initramfs] ignoring invalid boot-target '${RAW_TGT}', using ${FALLBACK}"
+        fi
+        if [ "$IS_RO_VERIFY" -eq 0 ] && [ -f /mnt/top/boot-tries ] && [ ! -L /mnt/top/boot-tries ] && [ "$TGT" != "$FALLBACK" ]; then
+            RAW_TRIES=$(head -c 16 /mnt/top/boot-tries 2>/dev/null | tr -d ' \t\r\n' || echo "0")
+            if mount -o remount,rw /mnt/top 2>/dev/null; then
+                case "$RAW_TRIES" in
+                    [1-9])
+                        NEXT_TRIES=$((RAW_TRIES - 1))
+                        echo "$NEXT_TRIES" > /mnt/top/boot-tries
+                        sync
+                        echo "[tb520fu-initramfs] boot-tries: ${RAW_TRIES} -> ${NEXT_TRIES} for ${TGT} (fallback=${FALLBACK})"
+                        ;;
+                    *)
+                        echo "[tb520fu-initramfs] boot-tries exhausted (${RAW_TRIES}) for ${TGT}; reverting boot-target to ${FALLBACK}"
+                        echo "$FALLBACK" > /mnt/top/boot-target
+                        rm -f /mnt/top/boot-tries
+                        sync
+                        TGT="$FALLBACK"
+                        ;;
+                esac
+                mount -o remount,ro /mnt/top 2>/dev/null || true
+            fi
         fi
     fi
 
@@ -272,7 +338,7 @@ boot_linux_part() {
         umount -l /mnt/top 2>/dev/null || true
     fi
 
-    echo "[tb520fu-initramfs] linux partition ${LP}, boot target ${TGT} (once=${USED_ONCE})"
+    echo "[tb520fu-initramfs] linux partition ${LP}, boot target ${TGT} (fallback=${FALLBACK}, once=${USED_ONCE})"
     case "$STAGE" in
         stage2|2|ro_verify_only)
             if mount -t btrfs -o "ro,subvol=${TGT},noatime" "$LP" /newroot; then
@@ -285,8 +351,12 @@ boot_linux_part() {
     esac
 
     try_subvol "$TGT" || true
-    if [ "$TGT" != "@daily" ]; then
-        echo "[tb520fu-initramfs] retrying with @daily"
+    if [ "$TGT" != "$FALLBACK" ]; then
+        echo "[tb520fu-initramfs] retrying with fallback ${FALLBACK}"
+        try_subvol "$FALLBACK" || true
+    fi
+    if [ "$TGT" != "@daily" ] && [ "$FALLBACK" != "@daily" ]; then
+        echo "[tb520fu-initramfs] retrying with legacy @daily"
         try_subvol "@daily" || true
     fi
     rescue_shell "could not boot ${TGT} from ${LP}. In the shell: mount -o subvolid=5 ${LP} /mnt/top, fix /mnt/top/boot-target (e.g. @daily), umount /mnt/top && sync && reboot -f; or pick Android in the menu"

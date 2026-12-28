@@ -43,8 +43,75 @@ use zbus::zvariant::{OwnedValue, Str, Value};
 use crate::haptics_stylus::StylusInputState;
 use crate::pen_charge::PenTelemetry;
 use crate::power_key::{find_niri_socket, is_panel_on};
-use crate::telemetry::{SchedTelemetryInput, TelemetryLogger};
 use crate::sync_util::lock_unpoison;
+use crate::telemetry::{SchedTelemetryInput, TelemetryLogger};
+use crate::thermal::Sac305ThermalFilter;
+use tb520fu_sys::posture::{probe_physical_posture, PhysicalPosture};
+
+/// Canonical single 3-tier thermal budget:
+/// - `Nominal` (0): `< 42.0°C` filtered skin & zero cooling state -> full boost, media floor, and bypass workstation floor permitted.
+/// - `Warm` (1): `42.0°C .. 43.5°C` (`0.8°C` hysteresis down to `41.2°C`) -> suppress transient gesture boosts and bypass floor elevation.
+/// - `Throttled` (2): `>= 43.5°C` or active kernel cooling (`1.0°C` hysteresis down to `42.5°C`) -> clamp Prime/Gold/GPU ceilings and report `high-operating-temperature`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ThermalLevel {
+    Nominal = 0,
+    Warm = 1,
+    Throttled = 2,
+}
+
+impl ThermalLevel {
+    #[inline]
+    pub fn allows_boost(self) -> bool {
+        self == Self::Nominal
+    }
+
+    #[inline]
+    pub fn is_throttled(self) -> bool {
+        self == Self::Throttled
+    }
+}
+
+pub fn evaluate_thermal_level(
+    prev: ThermalLevel,
+    skin_c_filt: Option<f64>,
+    hw_cooling_active: bool,
+) -> ThermalLevel {
+    if hw_cooling_active {
+        return ThermalLevel::Throttled;
+    }
+    let Some(t) = skin_c_filt.filter(|v| v.is_finite()) else {
+        return prev;
+    };
+    match prev {
+        ThermalLevel::Throttled => {
+            if t > 42.5 {
+                ThermalLevel::Throttled
+            } else if t > 41.2 {
+                ThermalLevel::Warm
+            } else {
+                ThermalLevel::Nominal
+            }
+        }
+        ThermalLevel::Warm => {
+            if t >= 43.5 {
+                ThermalLevel::Throttled
+            } else if t > 41.2 {
+                ThermalLevel::Warm
+            } else {
+                ThermalLevel::Nominal
+            }
+        }
+        ThermalLevel::Nominal => {
+            if t >= 43.5 {
+                ThermalLevel::Throttled
+            } else if t >= 42.0 {
+                ThermalLevel::Warm
+            } else {
+                ThermalLevel::Nominal
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PowerProfile {
@@ -87,7 +154,7 @@ struct ClusterLimits {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ProfileTuning {
+pub struct ProfileTuning {
     clusters: [ClusterLimits; 4],
     cpu_boost: bool,
     migration_cost_ns: u64,
@@ -196,12 +263,14 @@ pub fn parse_media_irq_totals(proc_interrupts: &str) -> (Option<u64>, Option<u64
     (iris, gpu)
 }
 
-/// True when either `qcom-iris` hardware video decode (`>= 18 IRQs/s`, covering 24/30/60fps streams)
-/// or high-rate software-decoded video / danmaku / WebGL composition (`gpu-irq >= 240 IRQs/s`) is
-/// active. Static desktop / web reading / terminal stays at `iris = 0`, `gpu-irq < 30 IRQs/s`.
+/// True when `qcom-iris` hardware VPU video decode (`>= 18 IRQs/s`, covering 24/30/60fps streams)
+/// is active. Non-VPU rendering (WebGL, browser composition, scrolling, software decode) relies
+/// directly on kernel proportional `msm_gpu_devfreq` + `schedutil` + 4-tier EAS rather than
+/// guessing from `gpu-irq` rate (which previously locked `366 MHz` GPU + `845 MHz` Gold+ on
+/// idle webpage/bookshelf micro-animations).
 #[inline]
-pub fn is_media_irq_rate_active(iris_hz: f64, gpu_irq_hz: f64) -> bool {
-    (iris_hz.is_finite() && iris_hz >= 18.0) || (gpu_irq_hz.is_finite() && gpu_irq_hz >= 240.0)
+pub fn is_media_irq_rate_active(iris_hz: f64, _gpu_irq_hz: f64) -> bool {
+    iris_hz.is_finite() && iris_hz >= 18.0
 }
 
 const MEDIA_HOLDOFF_TICKS: u8 = 2;
@@ -224,191 +293,195 @@ pub fn advance_media_hold_ticks(prev_ticks: u8, active_sample: bool) -> u8 {
 /// - `policy2` (3× A720 Gold, `cap=801`): multi-thread overflow pool up to `2.96 GHz` (`3.15 GHz` Perf).
 /// - `policy7` (1× X4 Prime, `cap=1024`): promoted via `!fits_capacity` on `>= 63%` single-core sprints;
 ///   Balanced trims the `3.30 GHz` `4.64W` ash-zone at `3.11 GHz`.
-fn tuning_for(
-    profile: PowerProfile,
-    bypass_workstation: bool,
+/// Orthogonal Dual-Budget Scheduling Policy:
+/// Folds the former `3 × 4` static profile table into a pure composition of:
+/// - `perf_budget` (`PowerProfile`: PowerSaver / Balanced / Performance)
+/// - `thermal_budget` (`ThermalLevel`: Nominal / Warm / Throttled)
+/// - `posture` (`PhysicalPosture`: LaptopDocked / FoldedTablet / DetachedTablet / LidClosed)
+/// - `bypass` (`bool`: true AC bypass workstation mode)
+pub fn policy(
+    perf_budget: PowerProfile,
+    thermal_budget: ThermalLevel,
+    posture: PhysicalPosture,
+    bypass: bool,
     gpu_bounds_hz: (u64, u64),
 ) -> ProfileTuning {
+    const HW_CLUSTERS: [(u8, u64, u64); 4] = [
+        (0, 364_800, 2_265_600), // 2x Cortex-A520 housekeeping sweet-spot island
+        (2, 499_200, 3_148_800), // 3x Cortex-A720 Gold
+        (5, 499_200, 2_956_800), // 2x Cortex-A720 Gold+
+        (7, 480_000, 3_302_400), // 1x Cortex-X4 Prime
+    ];
+
     let (gpu_hw_min, gpu_hw_max) = gpu_bounds_hz;
-    match profile {
-        PowerProfile::PowerSaver => ProfileTuning {
-            clusters: [
-                ClusterLimits {
-                    policy_id: 0,
-                    hw_min_khz: 364_800,
-                    hw_max_khz: 2_265_600,
-                    min_khz: 364_800,
-                    max_khz: 1_344_000,
-                    rate_limit_us: 8_000,
-                },
-                ClusterLimits {
-                    policy_id: 2,
-                    hw_min_khz: 499_200,
-                    hw_max_khz: 3_148_800,
-                    min_khz: 499_200,
-                    max_khz: 2_323_200,
-                    rate_limit_us: 6_000,
-                },
-                ClusterLimits {
-                    policy_id: 5,
-                    hw_min_khz: 499_200,
-                    hw_max_khz: 2_956_800,
-                    min_khz: 499_200,
-                    max_khz: 2_438_400,
-                    rate_limit_us: 5_000,
-                },
-                ClusterLimits {
-                    policy_id: 7,
-                    hw_min_khz: 480_000,
-                    hw_max_khz: 3_302_400,
-                    min_khz: 480_000,
-                    max_khz: 2_169_600,
-                    rate_limit_us: 8_000,
-                },
+    let closed = posture == PhysicalPosture::LidClosed;
+    let eff_bypass = bypass && thermal_budget.allows_boost() && !closed;
+
+    let (mut max_khz, mut min_khz, rate_us, mut gpu_max, mut gpu_min) = match perf_budget {
+        PowerProfile::PowerSaver => (
+            [1_344_000, 2_323_200, 2_438_400, 2_169_600],
+            [364_800, 499_200, 499_200, 480_000],
+            [8_000, 6_000, 5_000, 8_000],
+            578_000_000,
+            gpu_hw_min,
+        ),
+        PowerProfile::Balanced => (
+            [1_344_000, 2_956_800, 2_956_800, 3_110_400],
+            [364_800, 499_200, 499_200, 480_000],
+            [5_000, 2_000, 1_000, 2_500],
+            834_000_000,
+            gpu_hw_min,
+        ),
+        PowerProfile::Performance => (
+            [1_344_000, 3_148_800, 2_956_800, 3_302_400],
+            [
+                364_800,
+                if eff_bypass { 844_800 } else { 729_600 },
+                if eff_bypass { 960_000 } else { 844_800 },
+                if eff_bypass { 787_200 } else { 480_000 },
             ],
-            cpu_boost: false,
-            migration_cost_ns: 500_000,
-            rt_uclamp_min_default: 0,
-            gpu_min_hz: gpu_hw_min,
-            gpu_max_hz: 578_000_000.min(gpu_hw_max).max(gpu_hw_min),
-            gpu_media_min_hz: 310_000_000,
-            gpu_media_60hz_min_hz: 310_000_000,
-            gpu_pulse_min_hz: 366_000_000,
-            cpu_gold_media_min_khz: 499_200,
-            cpu_gold_plus_media_min_khz: 729_600,
-            cpu_gold_plus_pulse_min_khz: 960_000,
-            l0_uclamp_min_pct: "0.00",
-            l0_pulse_uclamp_min_pct: "15.00",
-            waydroid_bg_weight: 10,
-            waydroid_bg_uclamp_max_pct: "10.00",
-            waydroid_fg_uclamp_min_pct: "15.00",
-        },
-        PowerProfile::Balanced => ProfileTuning {
-            clusters: [
-                ClusterLimits {
-                    policy_id: 0,
-                    hw_min_khz: 364_800,
-                    hw_max_khz: 2_265_600,
-                    min_khz: 364_800,
-                    max_khz: 1_344_000,
-                    rate_limit_us: 5_000,
-                },
-                ClusterLimits {
-                    policy_id: 2,
-                    hw_min_khz: 499_200,
-                    hw_max_khz: 3_148_800,
-                    min_khz: 499_200,
-                    max_khz: 2_956_800,
-                    rate_limit_us: 2_000,
-                },
-                ClusterLimits {
-                    policy_id: 5,
-                    hw_min_khz: 499_200,
-                    hw_max_khz: 2_956_800,
-                    min_khz: 499_200,
-                    max_khz: 2_956_800,
-                    rate_limit_us: 1_000,
-                },
-                ClusterLimits {
-                    policy_id: 7,
-                    hw_min_khz: 480_000,
-                    hw_max_khz: 3_302_400,
-                    min_khz: 480_000,
-                    max_khz: 3_110_400,
-                    rate_limit_us: 2_500,
-                },
-            ],
-            cpu_boost: true,
-            migration_cost_ns: 250_000,
-            rt_uclamp_min_default: 0,
-            gpu_min_hz: gpu_hw_min,
-            gpu_max_hz: 834_000_000.min(gpu_hw_max).max(gpu_hw_min),
-            gpu_media_min_hz: 366_000_000,
-            gpu_media_60hz_min_hz: 310_000_000,
-            gpu_pulse_min_hz: 500_000_000,
-            cpu_gold_media_min_khz: 499_200,
-            cpu_gold_plus_media_min_khz: 844_800,
-            cpu_gold_plus_pulse_min_khz: 1_190_400,
-            l0_uclamp_min_pct: "0.00",
-            l0_pulse_uclamp_min_pct: "20.00",
-            waydroid_bg_weight: 20,
-            waydroid_bg_uclamp_max_pct: "10.00",
-            waydroid_fg_uclamp_min_pct: "15.00",
-        },
-        PowerProfile::Performance => ProfileTuning {
-            clusters: [
-                ClusterLimits {
-                    policy_id: 0,
-                    hw_min_khz: 364_800,
-                    hw_max_khz: 2_265_600,
-                    min_khz: 364_800,
-                    max_khz: 1_344_000,
-                    rate_limit_us: 4_000,
-                },
-                ClusterLimits {
-                    policy_id: 2,
-                    hw_min_khz: 499_200,
-                    hw_max_khz: 3_148_800,
-                    min_khz: if bypass_workstation { 844_800 } else { 729_600 },
-                    max_khz: 3_148_800,
-                    rate_limit_us: 500,
-                },
-                ClusterLimits {
-                    policy_id: 5,
-                    hw_min_khz: 499_200,
-                    hw_max_khz: 2_956_800,
-                    min_khz: if bypass_workstation { 960_000 } else { 844_800 },
-                    max_khz: 2_956_800,
-                    rate_limit_us: 500,
-                },
-                ClusterLimits {
-                    policy_id: 7,
-                    hw_min_khz: 480_000,
-                    hw_max_khz: 3_302_400,
-                    min_khz: if bypass_workstation { 787_200 } else { 480_000 },
-                    max_khz: 3_302_400,
-                    rate_limit_us: 500,
-                },
-            ],
-            cpu_boost: true,
-            migration_cost_ns: 200_000,
-            rt_uclamp_min_default: 256,
-            gpu_min_hz: if bypass_workstation {
-                366_000_000
-            } else {
-                310_000_000
-            }
-            .max(gpu_hw_min)
-            .min(gpu_hw_max),
-            gpu_max_hz: gpu_hw_max,
-            gpu_media_min_hz: 500_000_000,
-            gpu_media_60hz_min_hz: 422_000_000,
-            gpu_pulse_min_hz: 578_000_000,
-            cpu_gold_media_min_khz: 1_075_200,
-            cpu_gold_plus_media_min_khz: 1_190_400,
-            cpu_gold_plus_pulse_min_khz: 1_401_600,
-            l0_uclamp_min_pct: "10.00",
-            l0_pulse_uclamp_min_pct: "30.00",
-            waydroid_bg_weight: 25,
-            waydroid_bg_uclamp_max_pct: "10.00",
-            waydroid_fg_uclamp_min_pct: "20.00",
-        },
+            [4_000, 500, 500, 500],
+            gpu_hw_max,
+            if eff_bypass { 366_000_000 } else { 310_000_000 },
+        ),
+    };
+
+    // Orthogonal thermal budget & folded-lid posture envelopes:
+    if thermal_budget == ThermalLevel::Throttled || closed {
+        max_khz[1] = max_khz[1].min(2_323_200);
+        max_khz[2] = max_khz[2].min(2_438_400);
+        max_khz[3] = max_khz[3].min(2_169_600);
+        min_khz = [364_800, 499_200, 499_200, 480_000];
+        gpu_max = gpu_max.min(578_000_000);
+        gpu_min = gpu_hw_min;
+    } else if thermal_budget == ThermalLevel::Warm {
+        // Warm tier suppresses X4 3.30 GHz 4.64W ash-zone & Performance resting floor elevation.
+        max_khz[3] = max_khz[3].min(2_956_800);
+        min_khz = [364_800, 499_200, 499_200, 480_000];
+        gpu_min = gpu_hw_min;
+    }
+
+    let mut clusters = [ClusterLimits {
+        policy_id: 0,
+        hw_min_khz: 0,
+        hw_max_khz: 0,
+        min_khz: 0,
+        max_khz: 0,
+        rate_limit_us: 0,
+    }; 4];
+    for i in 0..4 {
+        let (pid, hw_min, hw_max) = HW_CLUSTERS[i];
+        let mx = max_khz[i].clamp(hw_min, hw_max);
+        let mn = min_khz[i].clamp(hw_min, mx);
+        clusters[i] = ClusterLimits {
+            policy_id: pid,
+            hw_min_khz: hw_min,
+            hw_max_khz: hw_max,
+            min_khz: mn,
+            max_khz: mx,
+            rate_limit_us: rate_us[i],
+        };
+    }
+
+    let boost_ok = thermal_budget.allows_boost() && !closed;
+    let (
+        cpu_boost,
+        migration_cost_ns,
+        rt_uclamp_min_default,
+        gpu_media_min_hz,
+        gpu_media_60hz_min_hz,
+        gpu_pulse_min_hz,
+        cpu_gold_media_min_khz,
+        cpu_gold_plus_media_min_khz,
+        cpu_gold_plus_pulse_min_khz,
+        l0_uclamp_min_pct,
+        l0_pulse_uclamp_min_pct,
+        waydroid_bg_weight,
+        waydroid_fg_uclamp_min_pct,
+    ) = match perf_budget {
+        PowerProfile::PowerSaver => (
+            false,
+            500_000,
+            0,
+            310_000_000,
+            310_000_000,
+            366_000_000,
+            499_200,
+            729_600,
+            960_000,
+            "0.00",
+            "15.00",
+            10,
+            "15.00",
+        ),
+        PowerProfile::Balanced => (
+            boost_ok,
+            250_000,
+            0,
+            366_000_000,
+            310_000_000,
+            500_000_000,
+            499_200,
+            844_800,
+            1_190_400,
+            "0.00",
+            "20.00",
+            20,
+            "15.00",
+        ),
+        PowerProfile::Performance => (
+            boost_ok,
+            200_000,
+            if boost_ok { 256 } else { 0 },
+            500_000_000,
+            422_000_000,
+            578_000_000,
+            1_075_200,
+            1_190_400,
+            1_401_600,
+            if boost_ok { "10.00" } else { "0.00" },
+            "30.00",
+            25,
+            "20.00",
+        ),
+    };
+
+    let clamped_gpu_max = gpu_max.min(gpu_hw_max).max(gpu_hw_min);
+    let clamped_gpu_min = gpu_min.max(gpu_hw_min).min(clamped_gpu_max);
+
+    ProfileTuning {
+        clusters,
+        cpu_boost,
+        migration_cost_ns,
+        rt_uclamp_min_default,
+        gpu_min_hz: clamped_gpu_min,
+        gpu_max_hz: clamped_gpu_max,
+        gpu_media_min_hz,
+        gpu_media_60hz_min_hz,
+        gpu_pulse_min_hz,
+        cpu_gold_media_min_khz,
+        cpu_gold_plus_media_min_khz,
+        cpu_gold_plus_pulse_min_khz,
+        l0_uclamp_min_pct,
+        l0_pulse_uclamp_min_pct,
+        waydroid_bg_weight,
+        waydroid_bg_uclamp_max_pct: "10.00",
+        waydroid_fg_uclamp_min_pct,
     }
 }
-
-/// Thermal thresholds (millidegrees Celsius):
-/// - `42.0°C` skin: suppress transient touch/gesture CPU+GPU boost & bypass floor elevation.
-/// - `43.5°C` skin (or any cpufreq/gpu cooling `cur_state > 0`): report `high-operating-temperature`
-///   with `1.0°C` hysteresis down to `42.5°C`.
-const SKIN_BOOST_CUTOFF_MC: i64 = 42_000;
-const SKIN_DEGRADED_TRIP_MC: i64 = 43_500;
-const SKIN_DEGRADED_CLEAR_MC: i64 = 42_500;
 
 const GPU_DEVFREQ_DIR: &str = "/sys/class/devfreq/3d00000.gpu";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const SYSTEM_SLICE_CG: &str = "/sys/fs/cgroup/system.slice";
 const USER_SLICE_CG: &str = "/sys/fs/cgroup/user.slice";
 const WAYDROID_PAYLOAD_CG: &str = "/sys/fs/cgroup/lxc.payload.waydroid";
+/// Foreground Waydroid idle threshold (ms) before capping `cpu.uclamp.max` to keep static
+/// reading/browsing sessions (e.g. reader/shopping apps) off the X4 prime core (`cpu7`, cap=1024)
+/// while still preserving full Cortex-A720 Gold headroom (`cap=752..801` -> `78.00%`).
+const WAYDROID_FG_IDLE_MS: u64 = 45_000;
+/// Rearm cadence (ms) for interactive CPU/GPU boost pulses during continuous touch drags or fast
+/// OSK typing (`240 ms` pulse window re-extended every `90 ms` -> zero mid-scroll boost dropout).
+const PULSE_CONTINUOUS_REARM_MS: u64 = 90;
 const HOUSEKEEPING_CPUS: &str = "0-1";
 const DESKTOP_BIG_CPUS: &str = "2-7";
 
@@ -452,16 +525,10 @@ pub fn safe_minmax_write_order(cur_max: u64, new_min: u64) -> WriteOrder {
     }
 }
 
-#[inline]
-pub fn evaluate_thermal_degraded(
-    prev_degraded: bool,
-    skin_mc: i64,
-    hw_cooling_active: bool,
-) -> bool {
-    hw_cooling_active
-        || skin_mc >= SKIN_DEGRADED_TRIP_MC
-        || (prev_degraded && skin_mc > SKIN_DEGRADED_CLEAR_MC)
-}
+/// Plausible NTC millidegree window; rejects open (`-40_000`), shorted, or overflow values
+/// so a bad probe can neither bypass the board fallback nor lock throttling forever.
+const NTC_VALID_MIN_MC: i64 = -20_000;
+const NTC_VALID_MAX_MC: i64 = 120_000;
 
 struct ThermalPaths {
     /// Physical chassis/skin reference thermistors (`quiet-thermal`, `back-chg-thermal`,
@@ -537,20 +604,23 @@ impl ThermalPaths {
         }
     }
 
-    fn sample(&self) -> (i64, i64, bool) {
+    fn has_skin_sources(&self) -> bool {
+        !self.chassis_temps.is_empty() || self.board_fallback.is_some()
+    }
+
+    fn sample(&self) -> (Option<i64>, Option<i64>, bool) {
         let skin_mc = self
             .chassis_temps
             .iter()
-            .filter_map(|p| read_i64(p))
+            .filter_map(|p| read_ntc_mc(p))
             .max()
-            .or_else(|| self.board_fallback.as_ref().and_then(|p| read_i64(p)))
-            .unwrap_or(36_000);
+            .or_else(|| self.board_fallback.as_ref().and_then(|p| read_ntc_mc(p)));
         let cpu_mc = self
             .cpu_temps
             .iter()
-            .filter_map(|p| read_i64(p))
+            .filter_map(|p| read_ntc_mc(p))
             .max()
-            .unwrap_or(skin_mc);
+            .or(skin_mc);
         let cooling_active = self
             .cooling_states
             .iter()
@@ -558,6 +628,10 @@ impl ThermalPaths {
             .any(|st| st > 0);
         (skin_mc, cpu_mc, cooling_active)
     }
+}
+
+fn read_ntc_mc(p: &Path) -> Option<i64> {
+    read_i64(p).filter(|v| (NTC_VALID_MIN_MC..=NTC_VALID_MAX_MC).contains(v))
 }
 
 fn read_i64(p: &Path) -> Option<i64> {
@@ -668,7 +742,8 @@ struct InnerState {
     gpu_bounds_hz: (u64, u64),
     skin_mc: i64,
     cpu_mc: i64,
-    thermal_throttled: bool,
+    sac_skin: Sac305ThermalFilter,
+    thermal_level: ThermalLevel,
     eas_enabled: bool,
     uclamp_enabled: bool,
     bypass_active: bool,
@@ -698,7 +773,7 @@ impl InnerState {
             battery_aware: self.battery_aware,
             skin_temp_c: ((self.skin_mc as f32) / 100.0).round() / 10.0,
             cpu_temp_c: ((self.cpu_mc as f32) / 100.0).round() / 10.0,
-            thermal_throttled: self.thermal_throttled,
+            thermal_throttled: self.thermal_level.is_throttled(),
             eas_enabled: self.eas_enabled,
             uclamp_enabled: self.uclamp_enabled,
             bypass_active: self.bypass_active,
@@ -718,6 +793,7 @@ pub struct SchedController {
     cvar: Condvar,
     dbus_tx: Mutex<Option<mpsc::Sender<DbusEvent>>>,
     last_input_ms: AtomicU64,
+    last_pulse_ms: AtomicU64,
     applied_refresh_hz: AtomicU32,
     high_refresh: AtomicBool,
     refresh_lock: Mutex<()>,
@@ -783,10 +859,10 @@ const VIDEO_INPUT_HOLD_MS: u64 = 3_000;
 ///   **Returns early — must NOT fall through to the `gpu_irq_hz >= 45` branch:** the
 ///   va-driver GpuCopy + niri composition keep gpu-irq at 150-400+/s even for 30/60 fps
 ///   video, which would otherwise pin `120 Hz` forever and defeat the tiering.
-/// - Non-video desktop: `120 Hz` on recent input (`< IDLE_REFRESH_DOWN_MS`) or sustained
-///   high-rate animation/composition (`gpu_irq_hz >= 85`); `30 Hz` on static idle or light
-///   `<=30 fps` `wl_shm` indicators (e.g. topbar media equalizer ~56 gpu-irq/s, which renders
-///   1:1 smoothly at 30 Hz without wasting ~0.8 W on 120 Hz panel scan).
+/// - Non-video desktop: purely input-driven (`120 Hz` within `IDLE_REFRESH_DOWN_MS` of local
+///   evdev or remote P2P `InputActivity`; `30 Hz` once idle `>= 15 s`), so background webpage
+///   or bookshelf micro-animations (`gpu-irq >= 85/s`) can never trap an untouched screen at
+///   `120 Hz` forever.
 #[inline]
 pub fn compute_target_refresh_hz(
     profile: PowerProfile,
@@ -794,14 +870,13 @@ pub fn compute_target_refresh_hz(
     since_input_ms: u64,
     iris_video: bool,
     iris_hz: f64,
-    gpu_irq_hz: f64,
+    _gpu_irq_hz: f64,
     cur_hz: u32,
 ) -> u32 {
     if profile == PowerProfile::Performance || pen_active {
         return 120;
     }
     let iris_hz = if iris_hz.is_finite() && iris_hz > 0.0 { iris_hz } else { 0.0 };
-    let gpu_irq_hz = if gpu_irq_hz.is_finite() && gpu_irq_hz > 0.0 { gpu_irq_hz } else { 0.0 };
     if iris_video {
         if since_input_ms < VIDEO_INPUT_HOLD_MS {
             return 120;
@@ -817,7 +892,7 @@ pub fn compute_target_refresh_hz(
         } else {
             60
         }
-    } else if since_input_ms < IDLE_REFRESH_DOWN_MS || gpu_irq_hz >= 85.0 {
+    } else if since_input_ms < IDLE_REFRESH_DOWN_MS {
         120
     } else {
         30
@@ -869,6 +944,9 @@ fn discover_interactive_evdev_paths() -> Vec<PathBuf> {
             continue;
         }
         let dev_dir = e.path().join("device");
+        if crate::hardware::is_waydroid_uinput_clone(&dev_dir) {
+            continue;
+        }
         let name = fs::read_to_string(dev_dir.join("name")).unwrap_or_default();
         let abs_cap = fs::read_to_string(dev_dir.join("capabilities/abs")).unwrap_or_default();
         let rel_cap = fs::read_to_string(dev_dir.join("capabilities/rel")).unwrap_or_default();
@@ -1031,17 +1109,7 @@ fn spawn_input_refresh_listener(
                 }
 
                 if got_event {
-                    let prev_ms = ctrl.last_input_ms.swap(mono_ms(), Ordering::Relaxed);
-                    if is_panel_on() && ctrl.seamless_vfp_active() {
-                        if ctrl.applied_refresh_hz.load(Ordering::Relaxed) != 120 {
-                            let _ = ctrl.request_refresh_hz(120, false);
-                            ctrl.pulse_interaction(160);
-                        } else if mono_ms().saturating_sub(prev_ms) >= 400 {
-                            ctrl.pulse_interaction(140);
-                        }
-                    } else if mono_ms().saturating_sub(prev_ms) >= 400 && is_panel_on() {
-                        ctrl.pulse_interaction(140);
-                    }
+                    ctrl.on_interactive_input();
                 }
             }
 
@@ -1070,14 +1138,20 @@ impl SchedController {
         Option<std::thread::JoinHandle<()>>,
     ) {
         let thermal = ThermalPaths::discover();
-        let (skin_mc, cpu_mc, cooling_active) = thermal.sample();
+        let (skin_sample, cpu_sample, cooling_active) = thermal.sample();
+        let skin_mc = skin_sample.unwrap_or(36_000);
+        let cpu_mc = cpu_sample.unwrap_or(skin_mc);
         let eas_enabled =
             read_i64(Path::new("/proc/sys/kernel/sched_energy_aware")).unwrap_or(0) == 1;
         let (task_uclamp_on, cgroup_uclamp_on) = probe_uclamp_support();
         let uclamp_enabled = task_uclamp_on && cgroup_uclamp_on;
         let bypass_active = probe_bypass_active(initial_charge_limit);
-        let thermal_throttled = evaluate_thermal_degraded(false, skin_mc, cooling_active);
+        let mut sac_skin = Sac305ThermalFilter::default();
+        let skin_filt_opt = skin_sample.map(|mc| sac_skin.step((mc as f64) * 0.001));
+        let thermal_level =
+            evaluate_thermal_level(ThermalLevel::Nominal, skin_filt_opt, cooling_active);
         let gpu_bounds_hz = discover_gpu_bounds_hz();
+        apply_static_irq_affinity();
 
         let me = Arc::new(Self {
             inner: Mutex::new(InnerState {
@@ -1092,7 +1166,8 @@ impl SchedController {
                 gpu_bounds_hz,
                 skin_mc,
                 cpu_mc,
-                thermal_throttled,
+                sac_skin,
+                thermal_level,
                 eas_enabled,
                 uclamp_enabled,
                 bypass_active,
@@ -1101,6 +1176,7 @@ impl SchedController {
             cvar: Condvar::new(),
             dbus_tx: Mutex::new(None),
             last_input_ms: AtomicU64::new(mono_ms()),
+            last_pulse_ms: AtomicU64::new(0),
             applied_refresh_hz: AtomicU32::new(if initial_high_refresh { 120 } else { 60 }),
             high_refresh: AtomicBool::new(initial_high_refresh),
             refresh_lock: Mutex::new(()),
@@ -1342,7 +1418,7 @@ impl SchedController {
         let ms = duration_ms.clamp(80, 1500) as u64;
         let target = Instant::now() + Duration::from_millis(ms);
         let mut st = lock_unpoison(&self.inner);
-        if st.skin_mc >= SKIN_BOOST_CUTOFF_MC || st.thermal_throttled {
+        if !st.thermal_level.allows_boost() {
             return;
         }
         if st.pulse_until.is_none_or(|cur| target > cur) {
@@ -1353,22 +1429,48 @@ impl SchedController {
         }
     }
 
+    /// Unified interactive input handler shared by physical evdev (`tb520fu-input-rr`) and
+    /// virtual/remote Wayland input (`DaemonReq::InputActivity`):
+    /// 1. Fires `pulse_interaction` FIRST so `tb520fu-sched` lifts CPU/GPU floors and uncages
+    ///    Waydroid on another core immediately without waiting behind Niri's Unix-socket IPC.
+    /// 2. Tracks `last_pulse_ms` separately from `last_input_ms` so continuous 240 Hz touch
+    ///    scrolling and rapid OSK typing re-extend the boost every `90 ms` instead of starving.
+    pub fn on_interactive_input(&self) {
+        self.record_input_at(mono_ms(), is_panel_on());
+    }
+
+    fn record_input_at(&self, now: u64, panel_on: bool) {
+        let prev_input = self.last_input_ms.swap(now, Ordering::Relaxed);
+        if !panel_on {
+            return;
+        }
+        let need_rr_120 =
+            self.seamless_vfp_active() && self.applied_refresh_hz.load(Ordering::Relaxed) != 120;
+        let prev_pulse = self.last_pulse_ms.load(Ordering::Relaxed);
+        if need_rr_120 {
+            self.last_pulse_ms.store(now, Ordering::Relaxed);
+            self.pulse_interaction(260);
+            let _ = self.request_refresh_hz(120, false);
+        } else if prev_pulse == 0 || now.saturating_sub(prev_pulse) >= PULSE_CONTINUOUS_REARM_MS {
+            self.last_pulse_ms.store(now, Ordering::Relaxed);
+            self.pulse_interaction(240);
+        }
+        // Ensure foreground Waydroid uncages immediately on touch after a long static read even if
+        // `pulse_interaction` was skipped due to high chassis temperature.
+        if now.saturating_sub(prev_input) >= WAYDROID_FG_IDLE_MS {
+            let mut st = lock_unpoison(&self.inner);
+            if st.waydroid_active {
+                st.dirty_hw = true;
+                self.cvar.notify_one();
+            }
+        }
+    }
+
     /// Record virtual/remote input activity (Wayland virtual pointer/keyboard
     /// that does not emit `/dev/input/event*`) with the same 120 Hz ramp and
     /// interactive boost as local evdev input.
     pub fn notify_remote_input(&self) {
-        let now = mono_ms();
-        let prev_ms = self.last_input_ms.swap(now, Ordering::Relaxed);
-        if is_panel_on() && self.seamless_vfp_active() {
-            if self.applied_refresh_hz.load(Ordering::Relaxed) != 120 {
-                let _ = self.request_refresh_hz(120, false);
-                self.pulse_interaction(160);
-            } else if now.saturating_sub(prev_ms) >= 400 {
-                self.pulse_interaction(140);
-            }
-        } else if now.saturating_sub(prev_ms) >= 400 && is_panel_on() {
-            self.pulse_interaction(140);
-        }
+        self.on_interactive_input();
     }
 
     pub fn set_waydroid_active(&self, active: bool) {
@@ -1462,14 +1564,19 @@ impl SchedController {
         }
     }
 
-    fn run_worker_loop(&self, shutdown: Arc<AtomicBool>, thermal: ThermalPaths) {
+    fn run_worker_loop(&self, shutdown: Arc<AtomicBool>, mut thermal: ThermalPaths) {
         const HOUSEKEEP_INTERVAL: Duration = Duration::from_millis(1500);
         const OFFSCREEN_HOUSEKEEP_INTERVAL: Duration = Duration::from_secs(30);
+        const OFFSCREEN_PANEL_POLL_INTERVAL: Duration = Duration::from_secs(1);
         const BOOTSTRAP_MEDIA_INTERVAL: Duration = Duration::from_millis(350);
+        /// Periodic rediscovery of `/sys/class/thermal` zones (early boot registration or
+        /// thermal_zone renumbering after a driver rebind).
+        const THERMAL_REDISCOVER_INTERVAL: Duration = Duration::from_secs(60);
+        /// Screen-off net-discharging auto-suspend safety net (`25 min` continuous net battery drain
+        /// with DPMS off and no active ALSA audio playback -> `systemctl suspend`).
+        const OFFSCREEN_DISCHARGE_SUSPEND_DUR: Duration = Duration::from_secs(25 * 60);
         let mut last_housekeep = Instant::now() - Duration::from_secs(60);
-        let mut nice_pids: HashMap<i32, i32> = HashMap::new();
-        let mut proc_scan_tick: u8 = 0;
-        let mut saw_rdd_proc = false;
+        let mut last_thermal_discover = Instant::now();
         let mut last_panel_on = is_panel_on();
         let mut last_cg_sig: u64 = 0;
         let mut last_irq_sample: Option<(Option<u64>, Option<u64>, Instant)> = None;
@@ -1480,6 +1587,12 @@ impl SchedController {
         let mut media_primed = false;
         let mut telem = TelemetryLogger::new();
         let mut telem_pwr_tick: u8 = 0;
+        let mut last_wd_fg_idle = false;
+        let mut rr_synced = false;
+        let mut wd_leaf_cache: HashMap<PathBuf, WaydroidLeafCacheEntry> = HashMap::new();
+        let mut wd_leaf_gen: u64 = 0;
+        let mut last_wd_leaf_sync = Instant::now() - Duration::from_secs(60);
+        let mut offscreen_discharging_since: Option<Instant> = None;
 
         telem.emit(
             self.build_telem_input("boot", last_panel_on, 0.0, 0.0, true),
@@ -1500,7 +1613,13 @@ impl SchedController {
                 );
                 let bounds = discover_gpu_bounds_hz();
                 apply_cpufreq_and_gpu(
-                    &tuning_for(PowerProfile::Balanced, false, bounds),
+                    &policy(
+                        PowerProfile::Balanced,
+                        ThermalLevel::Nominal,
+                        PhysicalPosture::LaptopDocked,
+                        false,
+                        bounds,
+                    ),
                     false,
                     false,
                     120,
@@ -1511,6 +1630,7 @@ impl SchedController {
 
             match self.pending_sleep_ev.swap(0, Ordering::AcqRel) {
                 1 => {
+                    offscreen_discharging_since = None;
                     telem.emit(
                         self.build_telem_input(
                             "sleep",
@@ -1523,6 +1643,8 @@ impl SchedController {
                     );
                 }
                 2 => {
+                    offscreen_discharging_since = None;
+                    apply_static_irq_affinity();
                     telem.emit(
                         self.build_telem_input(
                             "resume",
@@ -1552,7 +1674,14 @@ impl SchedController {
 
             if need_housekeep {
                 last_housekeep = now;
-                let (skin_mc, cpu_mc, cooling_active) = thermal.sample();
+                if !thermal.has_skin_sources()
+                    || now.saturating_duration_since(last_thermal_discover)
+                        >= THERMAL_REDISCOVER_INTERVAL
+                {
+                    thermal = ThermalPaths::discover();
+                    last_thermal_discover = now;
+                }
+                let (skin_sample, cpu_sample, cooling_active) = thermal.sample();
                 let eas_on =
                     read_i64(Path::new("/proc/sys/kernel/sched_energy_aware")).unwrap_or(0) == 1;
                 let (task_uclamp_on, cgroup_uclamp_on) = probe_uclamp_support();
@@ -1607,12 +1736,17 @@ impl SchedController {
                 let eff_for_rr = {
                     let mut st = lock_unpoison(&self.inner);
                     let bypass = probe_bypass_active(st.charge_limit);
-                    let next_degraded =
-                        evaluate_thermal_degraded(st.thermal_throttled, skin_mc, cooling_active);
-                    if next_degraded != st.thermal_throttled {
-                        st.thermal_throttled = next_degraded;
+                    // Single stateful SAC305 low-pass filter + 3-tier thermal budget (`Nominal`/`Warm`/`Throttled`).
+                    // If all skin NTC readings fail (`None`), keep the previous filter value and thermal level latch.
+                    let skin_filt_opt = skin_sample.map(|mc| st.sac_skin.step((mc as f64) * 0.001));
+                    let next_level =
+                        evaluate_thermal_level(st.thermal_level, skin_filt_opt, cooling_active);
+                    if next_level != st.thermal_level {
+                        if next_level.is_throttled() != st.thermal_level.is_throttled() {
+                            degraded_flipped = true;
+                        }
+                        st.thermal_level = next_level;
                         st.dirty_hw = true;
-                        degraded_flipped = true;
                     }
                     if bypass != st.bypass_active {
                         st.bypass_active = bypass;
@@ -1636,8 +1770,20 @@ impl SchedController {
                         last_cg_sig = cg_sig;
                         st.dirty_hw = true;
                     }
-                    st.skin_mc = skin_mc;
-                    st.cpu_mc = cpu_mc;
+                    let wd_fg_idle_now = panel_on
+                        && st.waydroid_active
+                        && mono_ms().saturating_sub(self.last_input_ms.load(Ordering::Relaxed))
+                            >= WAYDROID_FG_IDLE_MS;
+                    if wd_fg_idle_now != last_wd_fg_idle {
+                        last_wd_fg_idle = wd_fg_idle_now;
+                        st.dirty_hw = true;
+                    }
+                    if let Some(skin_mc) = skin_sample {
+                        st.skin_mc = skin_mc;
+                    }
+                    if let Some(cpu_mc) = cpu_sample {
+                        st.cpu_mc = cpu_mc;
+                    }
                     st.eas_enabled = eas_on;
                     st.uclamp_enabled = uclamp_both;
                     st.effective_profile()
@@ -1656,16 +1802,34 @@ impl SchedController {
                         last_gpu_irq_hz,
                         cur_hz,
                     );
-                    if target_hz != cur_hz {
-                        let _ = self.request_refresh_hz(target_hz, false);
+                    let force_rr = panel_flipped || !rr_synced;
+                    if (target_hz != cur_hz || force_rr)
+                        && self.request_refresh_hz(target_hz, force_rr)
+                    {
+                        rr_synced = true;
                     }
                 }
 
                 if panel_on {
-                    if proc_scan_tick == 0 || saw_rdd_proc {
-                        saw_rdd_proc = elevate_l0_processes(&mut nice_pids, task_uclamp_on);
+                    offscreen_discharging_since = None;
+                    wd_leaf_gen = wd_leaf_gen.wrapping_add(1);
+                    sync_waydroid_leaf_cgroups(&mut wd_leaf_cache, wd_leaf_gen, cgroup_uclamp_on);
+                    last_wd_leaf_sync = Instant::now();
+                } else {
+                    let bypass_now = lock_unpoison(&self.inner).bypass_active;
+                    if probe_net_battery_discharging(bypass_now) && !is_alsa_playback_running() {
+                        let since = *offscreen_discharging_since.get_or_insert(now);
+                        if now.saturating_duration_since(since) >= OFFSCREEN_DISCHARGE_SUSPEND_DUR {
+                            offscreen_discharging_since = None;
+                            let _ = std::process::Command::new("/usr/bin/systemctl")
+                                .arg("suspend")
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status();
+                        }
+                    } else {
+                        offscreen_discharging_since = None;
                     }
-                    proc_scan_tick = (proc_scan_tick + 1) % 3;
                 }
 
                 if panel_flipped {
@@ -1714,7 +1878,7 @@ impl SchedController {
                 let mut st = lock_unpoison(&self.inner);
                 let now = Instant::now();
                 if st.pulse_until.is_some_and(|until| {
-                    now >= until || st.skin_mc >= SKIN_BOOST_CUTOFF_MC || st.thermal_throttled
+                    now >= until || !st.thermal_level.allows_boost()
                 }) {
                     st.pulse_until = None;
                     st.dirty_hw = true;
@@ -1724,18 +1888,41 @@ impl SchedController {
                 let args = if st.dirty_hw {
                     st.dirty_hw = false;
                     let eff = st.effective_profile();
-                    let thermal_healthy =
-                        !st.thermal_throttled && st.skin_mc < SKIN_BOOST_CUTOFF_MC;
-                    let bypass_ws = st.bypass_active && thermal_healthy;
+                    let thermal_level = st.thermal_level;
+                    let posture_now = if !last_panel_on {
+                        PhysicalPosture::LidClosed
+                    } else {
+                        let p = probe_physical_posture();
+                        if p == PhysicalPosture::LidClosed {
+                            PhysicalPosture::LaptopDocked
+                        } else {
+                            p
+                        }
+                    };
+                    let thermal_healthy = thermal_level.allows_boost();
                     let media_boost = st.media_active && last_panel_on && thermal_healthy;
                     let (_, cgroup_uclamp_on) = probe_uclamp_support();
+                    let wd_fg_idle = last_panel_on
+                        && st.waydroid_active
+                        && !pulsing
+                        && mono_ms().saturating_sub(self.last_input_ms.load(Ordering::Relaxed))
+                            >= WAYDROID_FG_IDLE_MS;
+                    last_wd_fg_idle = wd_fg_idle;
                     Some((
-                        tuning_for(eff, bypass_ws, st.gpu_bounds_hz),
+                        policy(
+                            eff,
+                            thermal_level,
+                            posture_now,
+                            st.bypass_active,
+                            st.gpu_bounds_hz,
+                        ),
                         pulsing,
                         media_boost,
+                        st.media_active,
                         self.applied_refresh_hz.load(Ordering::Relaxed),
                         cgroup_uclamp_on,
                         st.waydroid_active,
+                        wd_fg_idle,
                         last_panel_on,
                     ))
                 } else {
@@ -1752,12 +1939,17 @@ impl SchedController {
                 let next_housekeep = target_hk
                     .saturating_sub(now.duration_since(last_housekeep))
                     .max(Duration::from_millis(50));
+                let next_wake = if !last_panel_on {
+                    next_housekeep.min(OFFSCREEN_PANEL_POLL_INTERVAL)
+                } else {
+                    next_housekeep
+                };
                 let wait = match st.pulse_until {
                     Some(until) => until
                         .saturating_duration_since(now)
                         .min(Duration::from_millis(250))
                         .max(Duration::from_millis(20)),
-                    None => next_housekeep,
+                    None => next_wake,
                 };
                 (args, wait)
             };
@@ -1766,14 +1958,32 @@ impl SchedController {
                 tuning,
                 pulsing,
                 media_boost,
+                media_active,
                 refresh_hz,
                 cgroup_uclamp_on,
                 waydroid_fg,
+                wd_fg_idle,
                 panel_on,
             )) = apply_args
             {
                 apply_cpufreq_and_gpu(&tuning, pulsing, media_boost, refresh_hz, cgroup_uclamp_on);
-                apply_cgroups(&tuning, pulsing, cgroup_uclamp_on, waydroid_fg, panel_on);
+                apply_cgroups(
+                    &tuning,
+                    pulsing,
+                    cgroup_uclamp_on,
+                    waydroid_fg,
+                    media_active,
+                    wd_fg_idle,
+                    panel_on,
+                );
+                if panel_on
+                    && waydroid_fg
+                    && last_wd_leaf_sync.elapsed() >= Duration::from_millis(400)
+                {
+                    wd_leaf_gen = wd_leaf_gen.wrapping_add(1);
+                    sync_waydroid_leaf_cgroups(&mut wd_leaf_cache, wd_leaf_gen, cgroup_uclamp_on);
+                    last_wd_leaf_sync = Instant::now();
+                }
             }
 
             let guard = lock_unpoison(&self.inner);
@@ -1933,6 +2143,7 @@ pub fn is_session_slice_desktop_unit(unit_name: &str) -> bool {
             | "filter-chain.service"
             | "tb520fu-shell.service"
             | "tb520fu-osk.service"
+            | "tb520fu-asr.service"
     )
 }
 
@@ -1959,6 +2170,7 @@ pub fn is_app_slice_housekeeping_unit(unit_name: &str) -> bool {
         || unit_name.starts_with("mpris-")
         || unit_name.starts_with("tb520fu-idle")
         || unit_name.starts_with("tb520fu-clipd")
+        || unit_name.starts_with("tb520fu-kdeconnect")
         || unit_name.starts_with("waydroid-zui")
         || unit_name.starts_with("lan-mouse")
         || unit_name.starts_with("at-spi-")
@@ -2039,11 +2251,80 @@ fn compute_cgroup_topology_sig() -> u64 {
     sig
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaydroidCagePolicy {
+    weight: u32,
+    uclamp_min: &'static str,
+    uclamp_max: &'static str,
+}
+
+fn compute_waydroid_cage_policy(
+    tuning: &ProfileTuning,
+    panel_on: bool,
+    waydroid_fg: bool,
+    pulsing: bool,
+    media_active: bool,
+    fg_idle: bool,
+) -> WaydroidCagePolicy {
+    if !panel_on {
+        if media_active {
+            WaydroidCagePolicy {
+                weight: 10,
+                uclamp_min: "0.00",
+                uclamp_max: "15.00",
+            }
+        } else {
+            WaydroidCagePolicy {
+                weight: 5,
+                uclamp_min: "0.00",
+                uclamp_max: "10.00",
+            }
+        }
+    } else if !waydroid_fg {
+        if media_active {
+            WaydroidCagePolicy {
+                weight: tuning.waydroid_bg_weight,
+                uclamp_min: "0.00",
+                uclamp_max: "20.00",
+            }
+        } else {
+            WaydroidCagePolicy {
+                weight: tuning.waydroid_bg_weight,
+                uclamp_min: "0.00",
+                uclamp_max: tuning.waydroid_bg_uclamp_max_pct,
+            }
+        }
+    } else if pulsing {
+        WaydroidCagePolicy {
+            weight: 100,
+            uclamp_min: tuning.waydroid_fg_uclamp_min_pct,
+            uclamp_max: "max",
+        }
+    } else if media_active || !fg_idle {
+        WaydroidCagePolicy {
+            weight: 100,
+            uclamp_min: "0.00",
+            uclamp_max: "max",
+        }
+    } else {
+        // Static foreground reading (>= 45s): keep off X4 prime (`cap=1024`) while preserving
+        // full Cortex-A720 Gold headroom (`cpu2-4 cap=801 -> 78.2%`, `cpu5-6 cap=752 -> 73.4%`)
+        // so `SurfaceFlinger` and reader `RenderThread`s never get frequency-crushed to ~580 MHz.
+        WaydroidCagePolicy {
+            weight: 100,
+            uclamp_min: "0.00",
+            uclamp_max: "78.00",
+        }
+    }
+}
+
 fn apply_cgroups(
     tuning: &ProfileTuning,
     pulsing: bool,
     cgroup_uclamp_on: bool,
     waydroid_fg: bool,
+    media_active: bool,
+    wd_fg_idle: bool,
     panel_on: bool,
 ) {
     let root_cg = Path::new(CGROUP_ROOT);
@@ -2119,7 +2400,19 @@ fn apply_cgroups(
                                         } else {
                                             HOUSEKEEPING_CPUS
                                         };
-                                        write_if_diff(&su.path().join("cpuset.cpus"), target_cpus);
+                                        let su_path = su.path();
+                                        write_if_diff(&su_path.join("cpuset.cpus"), target_cpus);
+                                        let weight_opt = match su_str.as_ref() {
+                                            "niri.service" => Some("400"),
+                                            "tb520fu-shell.service" => Some("300"),
+                                            _ => None,
+                                        };
+                                        if let Some(w) = weight_opt {
+                                            let wp = su_path.join("cpu.weight");
+                                            if wp.exists() {
+                                                write_if_diff(&wp, w);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2148,199 +2441,404 @@ fn apply_cgroups(
 
     // 3. L3 Waydroid Android container (`/sys/fs/cgroup/lxc.payload.waydroid`)
     //    Never modify `cpuset.cpus` here so Android apps keep intact 8-core `sched_getaffinity`.
-    //    Since `policy0` is capped at `1.344 GHz` (`actual_cap = 136` / `13.3%`), `uclamp.max = 10%`
-    //    herds unfocused Android onto `0-1`, while `uclamp.min = 15%` (`154 > 136`) pushes focused
-    //    Android onto `2-7`.
+    //    - Focused + touch pulse: boost `uclamp.min` onto `2-7` with uncapped `uclamp.max`/`cpu.max`.
+    //    - Focused + post-input idle (>= 15 s, non-media): drop `uclamp.min` to 0 and cap `uclamp.max`
+    //      at 35% so static reading/browsing sessions stay off the X4 prime core.
+    //    - Unfocused / screen-off: herd onto `0-1` via `uclamp.max` AND enforce a `cpu.max` bandwidth
+    //      ceiling so rogue background Android daemons cannot saturate the housekeeping island.
     let wd_cg = Path::new(WAYDROID_PAYLOAD_CG);
     if wd_cg.exists() {
-        let (weight, umin, umax) = if !panel_on {
-            (5u32, "0.00", "10.00")
-        } else if waydroid_fg {
-            (100u32, tuning.waydroid_fg_uclamp_min_pct, "max")
-        } else {
-            (
-                tuning.waydroid_bg_weight,
-                "0.00",
-                tuning.waydroid_bg_uclamp_max_pct,
-            )
-        };
-        write_if_diff(&wd_cg.join("cpu.weight"), &weight.to_string());
+        let policy = compute_waydroid_cage_policy(
+            tuning,
+            panel_on,
+            waydroid_fg,
+            pulsing,
+            media_active,
+            wd_fg_idle,
+        );
+        write_if_diff(&wd_cg.join("cpu.weight"), &policy.weight.to_string());
         if cgroup_uclamp_on {
             // Write `max` / `min` safely (`cpu.uclamp.min` <= `cpu.uclamp.max` advisory)
             let umin_path = wd_cg.join("cpu.uclamp.min");
             let umax_path = wd_cg.join("cpu.uclamp.max");
-            if waydroid_fg && panel_on {
+            if policy.uclamp_max == "max" {
                 if umax_path.exists() {
-                    write_if_diff(&umax_path, umax);
+                    write_if_diff(&umax_path, policy.uclamp_max);
                 }
                 if umin_path.exists() {
-                    write_if_diff(&umin_path, umin);
+                    write_if_diff(&umin_path, policy.uclamp_min);
                 }
             } else {
                 if umin_path.exists() {
-                    write_if_diff(&umin_path, umin);
+                    write_if_diff(&umin_path, policy.uclamp_min);
                 }
                 if umax_path.exists() {
-                    write_if_diff(&umax_path, umax);
+                    write_if_diff(&umax_path, policy.uclamp_max);
                 }
             }
         }
     }
 }
 
-fn get_tid_nice(tid: i32) -> Option<i32> {
-    unsafe {
-        *libc::__errno_location() = 0;
-        let prio = libc::getpriority(libc::PRIO_PROCESS, tid as libc::id_t);
-        if *libc::__errno_location() == 0 {
-            Some(prio)
-        } else {
-            None
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaydroidLeafTier {
+    /// Display/Input/Audio/Media/SystemServer/SystemUI/BridgeIME pipeline: never throttled while
+    /// container is interactive; inherits parent touch-pulse `uclamp.min` (`<= 20.00`).
+    Backbone,
+    /// Active Android `TOP_APP` (`0 <= oom_score_adj <= 50`): 4x CFS share + full big-core pulse.
+    TopApp,
+    /// Secondary side-by-side visible foreground window (`51 <= oom_score_adj <= 102`, excluding
+    /// GMS/push helpers): smooth Cortex-A720 Gold budget without stealing X4 prime turbo.
+    SecondaryVisible,
+    /// Off-screen parked `#3..#5` windows (`103..=299`), GMS persistent services, and vendor
+    /// `-800` helpers: herded onto `A520` (`uclamp.max = 12.00 < 13.3%` A520 capacity) while
+    /// keeping `Cpus_allowed_list: 0-7` untouched for anti-detection parity.
+    PerceptibleBg,
+    /// Push daemons (`:push*`), `:background`/`.unstable` helpers, and cached apps (`adj >= 300`):
+    /// deep efficiency floor on `A520` (`weight = 5`, `uclamp.max = 6.00`).
+    BackgroundCached,
+}
+
+impl WaydroidLeafTier {
+    pub const fn params(self) -> (u32, &'static str, &'static str) {
+        match self {
+            Self::Backbone => (200, "20.00", "max"),
+            Self::TopApp => (400, "20.00", "max"),
+            Self::SecondaryVisible => (150, "0.00", "65.00"),
+            Self::PerceptibleBg => (20, "0.00", "12.00"),
+            Self::BackgroundCached => (5, "0.00", "6.00"),
         }
     }
 }
 
-#[repr(C)]
-struct KernelSchedAttr {
-    size: u32,
-    sched_policy: u32,
-    sched_flags: u64,
-    sched_nice: i32,
-    sched_priority: u32,
-    sched_runtime: u64,
-    sched_deadline: u64,
-    sched_period: u64,
-    sched_util_min: u32,
-    sched_util_max: u32,
+struct WaydroidLeafCacheEntry {
+    host_pid: i32,
+    proc_name: String,
+    applied_tier: Option<WaydroidLeafTier>,
+    seen_gen: u64,
 }
 
-fn clear_tid_uclamp_min(tid: i32) {
-    // SCHED_FLAG_KEEP_ALL (0x38) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
-    const FLAGS: u64 = 0x38 | 0x20;
-    let attr = KernelSchedAttr {
-        size: std::mem::size_of::<KernelSchedAttr>() as u32,
-        sched_policy: 0,
-        sched_flags: FLAGS,
-        sched_nice: 0,
-        sched_priority: 0,
-        sched_runtime: 0,
-        sched_deadline: 0,
-        sched_period: 0,
-        sched_util_min: 0,
-        sched_util_max: 1024,
-    };
-    unsafe {
-        let _ = libc::syscall(
-            libc::SYS_sched_setattr,
-            tid as libc::c_long,
-            &attr as *const KernelSchedAttr,
-            0u32 as libc::c_ulong,
-        );
+/// Explicit whitelist of true interactive display/input/audio/media/system pipeline processes in
+/// Waydroid (`Backbone`), avoiding the `oom_score_adj <= -900` trap where ~60 idle Android vendor
+/// HAL services (`face`, `fingerprint`, `camera`, `bluetooth`, `factory`, `statsd`, etc.) were
+/// granted `weight=200, uclamp.min=20.00`.
+pub fn is_waydroid_backbone_process(proc_name: &str) -> bool {
+    let p = proc_name.trim();
+    let base = p.rsplit('/').next().unwrap_or(p);
+    matches!(
+        base,
+        "surfaceflinger"
+            | "gpuservice"
+            | "system_server"
+            | "com.android.systemui"
+            | "com.tb520fu.bridgeime"
+            | "tb520fu-inputd"
+            | "audioserver"
+            | "mediaserver"
+            | "media.hwcodec"
+            | "media.swcodec"
+            | "media.audio.qc.codec"
+            | "servicemanager"
+            | "hwservicemanager"
+            | "vndservicemanager"
+            | "zygote"
+            | "zygote64"
+            | "zygote_next"
+    ) || base.contains("display.composer")
+        || base.contains("graphics.allocator")
+        || base.contains("hardware.audio.service")
+}
+
+pub fn classify_waydroid_leaf(oom_score_adj: i32, proc_name: &str) -> WaydroidLeafTier {
+    let p = proc_name.trim();
+    if p.contains(":push")
+        || p.ends_with(":background")
+        || p.ends_with(".unstable")
+        || p.contains("adservices")
+    {
+        return WaydroidLeafTier::BackgroundCached;
+    }
+    if is_waydroid_backbone_process(p) {
+        return WaydroidLeafTier::Backbone;
+    }
+    if (0..=50).contains(&oom_score_adj) {
+        return WaydroidLeafTier::TopApp;
+    }
+    if (51..=102).contains(&oom_score_adj) {
+        if p.starts_with("com.google.android.gms")
+            || p.starts_with("com.google.android.ext.")
+            || p == "com.tb520fu.blankhome"
+        {
+            return WaydroidLeafTier::PerceptibleBg;
+        }
+        return WaydroidLeafTier::SecondaryVisible;
+    }
+    if oom_score_adj < 0 || (103..=299).contains(&oom_score_adj) {
+        return WaydroidLeafTier::PerceptibleBg;
+    }
+    WaydroidLeafTier::BackgroundCached
+}
+
+fn read_proc_first_arg(host_pid: i32) -> String {
+    let path = format!("/proc/{host_pid}/cmdline");
+    if let Ok(bytes) = fs::read(&path) {
+        let first = bytes.split(|&b| b == 0 || b == b' ').next().unwrap_or(&[]);
+        if !first.is_empty() {
+            return String::from_utf8_lossy(first).trim().to_string();
+        }
+    }
+    fs::read_to_string(format!("/proc/{host_pid}/comm"))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn read_first_pid_in_cgroup(procs_path: &Path) -> Option<i32> {
+    let txt = fs::read_to_string(procs_path).ok()?;
+    txt.lines().next()?.trim().parse::<i32>().ok().filter(|&p| p > 0)
+}
+
+fn write_uclamp_pair_safe(dir: &Path, umin: &str, umax: &str) {
+    let umin_path = dir.join("cpu.uclamp.min");
+    let umax_path = dir.join("cpu.uclamp.max");
+    if umax == "max" {
+        if umax_path.exists() {
+            write_if_diff(&umax_path, umax);
+        }
+        if umin_path.exists() {
+            write_if_diff(&umin_path, umin);
+        }
+    } else {
+        if umin_path.exists() {
+            write_if_diff(&umin_path, umin);
+        }
+        if umax_path.exists() {
+            write_if_diff(&umax_path, umax);
+        }
     }
 }
 
-fn clamp_pid_tasks_max_nice(
-    pid: i32,
-    max_nice: i32,
-    skip_background_helpers: bool,
-    clear_uclamp: bool,
+/// Delegate `+cpu` down `lxc.payload.waydroid/{apps,system}/uid_*/pid_*` and apply per-process
+/// EAS `cpu.weight` + `cpu.uclamp.{min,max}` driven by Android's live `oom_score_adj`, without
+/// modifying `cpuset.cpus` (`sched_getaffinity` stays `0-7` across all processes).
+fn sync_waydroid_leaf_cgroups(
+    cache: &mut HashMap<PathBuf, WaydroidLeafCacheEntry>,
+    cur_gen: u64,
+    cgroup_uclamp_on: bool,
 ) {
-    let task_dir = PathBuf::from(format!("/proc/{pid}/task"));
-    let Ok(entries) = fs::read_dir(&task_dir) else {
+    let wd_cg = Path::new(WAYDROID_PAYLOAD_CG);
+    if !wd_cg.exists() {
+        cache.clear();
         return;
-    };
-    for te in entries.flatten() {
-        let Ok(tid) = te.file_name().to_string_lossy().parse::<i32>() else {
+    }
+    enable_subtree_controllers(wd_cg, &["cpu"]);
+
+    for sub in ["apps", "system"] {
+        let sub_dir = wd_cg.join(sub);
+        if !sub_dir.exists() {
+            continue;
+        }
+        enable_subtree_controllers(&sub_dir, &["cpu"]);
+        if cgroup_uclamp_on {
+            // Pass parent `lxc.payload.waydroid/cpu.uclamp.min` (0.00 at rest, 15..20% on pulse)
+            // down through intermediate nodes so opted-in TopApp/Backbone leaves receive pulses.
+            write_uclamp_pair_safe(&sub_dir, "20.00", "max");
+        }
+        let Ok(uid_entries) = fs::read_dir(&sub_dir) else {
             continue;
         };
-        if let Some(cur_nice) = get_tid_nice(tid) {
-            if skip_background_helpers && cur_nice >= 10 {
+        for ue in uid_entries.flatten() {
+            let u_name = ue.file_name();
+            if !u_name.to_string_lossy().starts_with("uid_") {
                 continue;
             }
-            if cur_nice > max_nice {
-                unsafe {
-                    let _ = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, max_nice);
+            let u_dir = ue.path();
+            enable_subtree_controllers(&u_dir, &["cpu"]);
+            if cgroup_uclamp_on {
+                write_uclamp_pair_safe(&u_dir, "20.00", "max");
+            }
+            let Ok(pid_entries) = fs::read_dir(&u_dir) else {
+                continue;
+            };
+            for pe in pid_entries.flatten() {
+                let p_name = pe.file_name();
+                if !p_name.to_string_lossy().starts_with("pid_") {
+                    continue;
+                }
+                let p_dir = pe.path();
+                let Some(hpid) = read_first_pid_in_cgroup(&p_dir.join("cgroup.procs")) else {
+                    continue;
+                };
+                let Some(adj) = read_i64(Path::new(&format!("/proc/{hpid}/oom_score_adj"))) else {
+                    continue;
+                };
+                let entry = cache.entry(p_dir.clone()).or_insert_with(|| WaydroidLeafCacheEntry {
+                    host_pid: hpid,
+                    proc_name: read_proc_first_arg(hpid),
+                    applied_tier: None,
+                    seen_gen: cur_gen,
+                });
+                if entry.host_pid != hpid {
+                    entry.host_pid = hpid;
+                    entry.proc_name = read_proc_first_arg(hpid);
+                    entry.applied_tier = None;
+                }
+                entry.seen_gen = cur_gen;
+
+                let tier = classify_waydroid_leaf(adj as i32, &entry.proc_name);
+                if entry.applied_tier != Some(tier) {
+                    let (weight, umin, umax) = tier.params();
+                    let w_path = p_dir.join("cpu.weight");
+                    if w_path.exists() {
+                        write_if_diff(&w_path, &weight.to_string());
+                    }
+                    if cgroup_uclamp_on {
+                        write_uclamp_pair_safe(&p_dir, umin, umax);
+                    }
+                    entry.applied_tier = Some(tier);
                 }
             }
-            if clear_uclamp {
-                clear_tid_uclamp_min(tid);
-            }
         }
+    }
+    cache.retain(|_, v| v.seen_gen == cur_gen);
+}
+
+/// Classify static SM8650 GICv3 & DesignWare PCIe MSI interrupt routing so `CPU0` is no longer
+/// piled up with every `aff=0-7 -> effective=0` interrupt (`59.5%` shallow WFI, `83.5% @ >= 557 MHz`):
+/// - `2-6` (A720 desktop island): `gpu-irq`, `hfi`, `gmu`, `iris` VPU, `a90000.spi` (`NVT-ts-spi`
+///   touchscreen SPI master), and `dwc3` (`10 Gbps` SuperSpeed Plus USB-C controller — `0` IRQs/s
+///   when idle/unplugged, `40k+` IRQs/s at `6+ Gbps` which saturates A520 `CPU1` at `~148 MB/s`).
+/// - `1` (A520 sibling core): `DW-PCI-MSI*` `ath12k` Wi-Fi (`ce0..ce5`, `DP_EXT_IRQ`, `mhi`, `bhi`),
+///   `qcom_pcie_global_irq0`, `ipcc_0` (parent of `glink-smem` + `smp2p-adsp`),
+///   `soundwire`/`swr_wake_irq`, and `qcom_geni_serial_uart2` (BT).
+/// - `0` (A520 primary housekeeping core): `qcom_geni_serial_uart1` (Pogo keyboard MCU), `ufshcd`
+///   UFS storage, and `gpi-dma`/`bam_dma`.
+///
+/// Never touches SGIs/PPIs (`hwirq < 32`), `arch_mem_timer` (`hwirq = 38`, dynamically steered by
+/// kernel tick broadcast), or per-cluster `dcvsh-irq-*`.
+pub fn target_static_irq_cpus(chip: &str, hwirq: Option<u64>, actions: &str) -> Option<&'static str> {
+    let chip = chip.trim();
+    let act = actions.trim();
+    if chip.starts_with("DW-PCI-MSI") {
+        if act.starts_with("ce") || matches!(act, "DP_EXT_IRQ" | "mhi" | "bhi") {
+            return Some("1");
+        }
+        return None;
+    }
+    if chip != "GICv3" {
+        return None;
+    }
+    if let Some(hw) = hwirq {
+        if hw < 32 || hw == 38 {
+            return None;
+        }
+        if hw == 115 {
+            return Some("2-6");
+        }
+        if (173..=180).contains(&hw) {
+            return Some("1");
+        }
+    }
+    if act.is_empty() || act == "(null)" {
+        return None;
+    }
+    match act {
+        "gpu-irq" | "hfi" | "gmu" | "iris" | "a90000.spi" | "dwc3" => Some("2-6"),
+        "ipcc_0"
+        | "qcom_pcie_global_irq0"
+        | "soundwire"
+        | "swr_wake_irq"
+        | "qcom_geni_serial_uart2" => Some("1"),
+        "qcom_geni_serial_uart1" | "ufshcd" | "gpi-dma" | "bam_dma" => Some("0"),
+        _ => None,
     }
 }
 
-/// Verify process executable path against trusted system install directories so an arbitrary
-/// unprivileged process cannot spoof `prctl(PR_SET_NAME, "pipewire")` to steal `nice = -8`.
-fn verify_l0_exe(proc_dir: &Path, target_name: &str) -> bool {
-    let Ok(exe) = fs::read_link(proc_dir.join("exe")) else {
-        return false;
+fn apply_static_irq_affinity() {
+    let Ok(entries) = fs::read_dir("/sys/kernel/irq") else {
+        return;
     };
-    let s = exe.to_string_lossy();
-    let s = s.strip_suffix(" (deleted)").unwrap_or(&s);
-    match target_name {
-        "pipewire" => s == "/usr/bin/pipewire",
-        "pipewire-pulse" => s == "/usr/bin/pipewire-pulse" || s == "/usr/bin/pipewire",
-        "niri" => s == "/usr/local/bin/niri" || s == "/usr/bin/niri",
-        "tb520fu-shell" => s == "/usr/local/bin/tb520fu-shell",
-        "tb520fu-osk" => s == "/usr/local/bin/tb520fu-osk",
-        "RDD Process" => {
-            s.starts_with("/usr/lib/firefox")
-                || s.starts_with("/usr/lib/mozilla")
-                || s == "/usr/bin/firefox-esr"
-        }
-        _ => false,
-    }
-}
-
-/// Elevate CFS `nice` priority of L0 desktop daemons on the `2-7` island and neutralize Gecko's
-/// hardcoded `nice=14` background penalty on Firefox's `RDD Process` hardware video decoder.
-/// Because `2-7` physically excludes `A520`, per-thread `uclamp_min` is reset to `0` so `Gold+`
-/// (`cpu5-6`) can idle right at `499 MHz` on light frames.
-fn elevate_l0_processes(nice_pids: &mut HashMap<i32, i32>, task_uclamp_on: bool) -> bool {
-    const TARGETS: [(&str, i32, bool); 6] = [
-        ("pipewire", -8, true),
-        ("pipewire-pulse", -8, true),
-        ("niri", -6, true),
-        ("tb520fu-shell", -4, true),
-        ("tb520fu-osk", -4, true),
-        ("RDD Process", 0, false),
-    ];
-
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return false;
-    };
-    let mut found: Vec<(i32, i32, bool)> = Vec::new();
-    let mut saw_rdd = false;
     for e in entries.flatten() {
-        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else {
+        let irq_name = e.file_name();
+        let irq_str = irq_name.to_string_lossy();
+        if !irq_str.chars().all(|c| c.is_ascii_digit()) || irq_str.is_empty() {
             continue;
-        };
-        let pdir = e.path();
-        let Ok(comm) = fs::read_to_string(pdir.join("comm")) else {
-            continue;
-        };
-        let comm_trim = comm.trim();
-        for &(target_name, target_nice, skip_bg) in &TARGETS {
-            if comm_trim == target_name && verify_l0_exe(&pdir, target_name) {
-                if !skip_bg {
-                    saw_rdd = true;
-                }
-                found.push((pid, target_nice, skip_bg));
+        }
+        let dir = e.path();
+        let chip = fs::read_to_string(dir.join("chip_name")).unwrap_or_default();
+        let hwirq = read_u64(&dir.join("hwirq"));
+        let actions = fs::read_to_string(dir.join("actions")).unwrap_or_default();
+        if let Some(target_cpus) = target_static_irq_cpus(&chip, hwirq, &actions) {
+            let aff_path = PathBuf::from(format!("/proc/irq/{irq_str}/smp_affinity_list"));
+            if aff_path.exists() {
+                write_if_diff(&aff_path, target_cpus);
             }
         }
     }
+    // Spread 10Gbps `usb0` (cdc_ncm) NET_RX softirq across A720 sibling cores CPU 3,4 (0x18)
+    // alongside dwc3 hard IRQ on CPU 2 (unlocks ~785 MB/s vs ~148 MB/s on A520 CPU 1).
+    let usb0_rps = Path::new("/sys/class/net/usb0/queues/rx-0/rps_cpus");
+    if usb0_rps.exists() {
+        write_if_diff(usb0_rps, "18");
+    }
+}
 
-    nice_pids.retain(|&pid, _| found.iter().any(|&(p, _, _)| p == pid));
-    for (pid, target_nice, skip_bg) in found {
-        // Re-clamp `RDD Process` on each tick so dynamically spawned `MediaPDecoder` pool threads
-        // also inherit `nice <= 0`; L0 daemons are cached once per PID.
-        let cached = nice_pids.get(&pid).copied() == Some(target_nice);
-        if !skip_bg || !cached {
-            clamp_pid_tasks_max_nice(pid, target_nice, skip_bg, task_uclamp_on && !cached);
-            nice_pids.insert(pid, target_nice);
+/// True when the battery is experiencing sustained net discharge (`>= 50 mA` out of the pack
+/// while not in charge-limit bypass, charging, or full), covering both pure battery mode and
+/// weak/unpowered USB ports that still drain the battery while DPMS is off.
+#[inline]
+pub fn is_net_battery_discharging(bypass_active: bool, status: &str, current_now_ua: i64) -> bool {
+    if bypass_active {
+        return false;
+    }
+    let st = status.trim().to_ascii_lowercase();
+    if st == "charging" || st == "full" {
+        return false;
+    }
+    if st == "discharging" {
+        current_now_ua.unsigned_abs() >= 50_000
+    } else {
+        current_now_ua <= -50_000
+    }
+}
+
+fn probe_net_battery_discharging(bypass_active: bool) -> bool {
+    if bypass_active {
+        return false;
+    }
+    let bat = Path::new("/sys/class/power_supply/qcom-battmgr-bat");
+    let status = fs::read_to_string(bat.join("status")).unwrap_or_default();
+    let cur_ua = read_i64(&bat.join("current_now")).unwrap_or(0);
+    is_net_battery_discharging(bypass_active, &status, cur_ua)
+}
+
+fn is_alsa_playback_running() -> bool {
+    let Ok(cards) = fs::read_dir("/proc/asound") else {
+        return false;
+    };
+    for ce in cards.flatten() {
+        let cname = ce.file_name();
+        if !cname.to_string_lossy().starts_with("card") {
+            continue;
+        }
+        let Ok(pcms) = fs::read_dir(ce.path()) else {
+            continue;
+        };
+        for pe in pcms.flatten() {
+            let pname = pe.file_name();
+            let ps = pname.to_string_lossy();
+            if !(ps.starts_with("pcm") && ps.ends_with('p')) {
+                continue;
+            }
+            let status_path = pe.path().join("sub0/status");
+            if let Ok(txt) = fs::read_to_string(status_path) {
+                if txt.lines().next().is_some_and(|l| l.contains("RUNNING")) {
+                    return true;
+                }
+            }
         }
     }
-    saw_rdd
+    false
 }
 
 // ---------------- Standard D-Bus `PowerProfiles` Server (UPower + legacy hadess) ----------------
@@ -2842,14 +3340,70 @@ mod tests {
 
     #[test]
     fn thermal_hysteresis_avoids_chatter() {
-        assert!(!evaluate_thermal_degraded(false, 42_000, false));
-        assert!(!evaluate_thermal_degraded(false, 43_400, false));
-        // Trips at 43.5°C or hardware cooling cur_state > 0
-        assert!(evaluate_thermal_degraded(false, 43_500, false));
-        assert!(evaluate_thermal_degraded(false, 39_000, true));
-        // Stays latched at 43.0°C until dropping to <= 42.5°C
-        assert!(evaluate_thermal_degraded(true, 43_000, false));
-        assert!(!evaluate_thermal_degraded(true, 42_500, false));
+        assert_eq!(evaluate_thermal_level(ThermalLevel::Nominal, Some(41.9), false), ThermalLevel::Nominal);
+        assert_eq!(evaluate_thermal_level(ThermalLevel::Nominal, Some(42.0), false), ThermalLevel::Warm);
+        assert_eq!(evaluate_thermal_level(ThermalLevel::Warm, Some(43.4), false), ThermalLevel::Warm);
+        // Trips to Throttled at 43.5°C or hardware cooling cur_state > 0
+        assert_eq!(evaluate_thermal_level(ThermalLevel::Warm, Some(43.5), false), ThermalLevel::Throttled);
+        assert_eq!(evaluate_thermal_level(ThermalLevel::Nominal, Some(39.0), true), ThermalLevel::Throttled);
+        // Stays Throttled at 43.0°C until dropping to <= 42.5°C (steps down to Warm, then <= 41.2°C to Nominal)
+        assert_eq!(evaluate_thermal_level(ThermalLevel::Throttled, Some(43.0), false), ThermalLevel::Throttled);
+        assert_eq!(evaluate_thermal_level(ThermalLevel::Throttled, Some(42.5), false), ThermalLevel::Warm);
+        assert_eq!(evaluate_thermal_level(ThermalLevel::Warm, Some(41.2), false), ThermalLevel::Nominal);
+    }
+
+    #[test]
+    fn h04_04_ntc_window_fallback_fault_latch_and_invalid_extremes() {
+        let base = std::env::temp_dir().join(format!(
+            "tb520fu-h04-04-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let chassis = base.join("quiet");
+        let fallback = base.join("skin_msm");
+        let cpu = base.join("cpu");
+        let cooling = base.join("cooling");
+        fs::write(&chassis, "-40000\n").unwrap();
+        fs::write(&fallback, "46000\n").unwrap();
+        fs::write(&cpu, "48000\n").unwrap();
+        fs::write(&cooling, "0\n").unwrap();
+        let paths = ThermalPaths {
+            chassis_temps: vec![chassis.clone()],
+            board_fallback: Some(fallback.clone()),
+            cpu_temps: vec![cpu.clone()],
+            cooling_states: vec![cooling.clone()],
+        };
+        // `-40_000` open-circuit value is rejected and must not block the 46°C fallback.
+        assert_eq!(paths.sample(), (Some(46_000), Some(48_000), false));
+        // A valid chassis temperature wins over the fallback.
+        fs::write(&chassis, "45500\n").unwrap();
+        assert_eq!(paths.sample(), (Some(45_500), Some(48_000), false));
+        // Overflow/short/out-of-window values are rejected rather than locking throttle on.
+        fs::write(&chassis, "9223372036854775807\n").unwrap();
+        fs::write(&fallback, "120001\n").unwrap();
+        fs::write(&cpu, "-20001\n").unwrap();
+        assert_eq!(paths.sample(), (None, None, false));
+        // Inclusive valid window boundaries are accepted.
+        fs::write(&chassis, "-20000\n").unwrap();
+        assert_eq!(paths.sample(), (Some(-20_000), Some(-20_000), false));
+        fs::write(&chassis, "120000\n").unwrap();
+        assert_eq!(paths.sample(), (Some(120_000), Some(120_000), false));
+        // Hardware cooling cur_state is still observed even when all NTCs are invalid.
+        fs::write(&cooling, "1\n").unwrap();
+        assert!(paths.sample().2);
+
+        // All-skin-NTC failure (`None`) preserves the previous thermal level latch; OOB values are
+        // rejected by the sampler and active cooling still forces `Throttled`.
+        assert_eq!(evaluate_thermal_level(ThermalLevel::Nominal, None, false), ThermalLevel::Nominal);
+        assert_eq!(evaluate_thermal_level(ThermalLevel::Throttled, None, false), ThermalLevel::Throttled);
+        assert_eq!(evaluate_thermal_level(ThermalLevel::Nominal, None, true), ThermalLevel::Throttled);
+        assert_eq!(evaluate_thermal_level(ThermalLevel::Nominal, Some(43.5), false), ThermalLevel::Throttled);
+        assert_eq!(evaluate_thermal_level(ThermalLevel::Throttled, Some(41.0), false), ThermalLevel::Nominal);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2866,7 +3420,8 @@ mod tests {
             gpu_bounds_hz: DEFAULT_GPU_BOUNDS_HZ,
             skin_mc: 36_000,
             cpu_mc: 40_000,
-            thermal_throttled: false,
+            sac_skin: Sac305ThermalFilter::default(),
+            thermal_level: ThermalLevel::Nominal,
             eas_enabled: true,
             uclamp_enabled: true,
             bypass_active: true,
@@ -2894,14 +3449,26 @@ mod tests {
         assert_eq!(st.effective_profile(), PowerProfile::Performance);
 
         // Performance unlocks big-core max frequencies (3.30 GHz X4) while keeping A520 at 1.34 GHz sweet spot
-        let perf = tuning_for(PowerProfile::Performance, false, DEFAULT_GPU_BOUNDS_HZ);
+        let perf = policy(
+            PowerProfile::Performance,
+            ThermalLevel::Nominal,
+            PhysicalPosture::LaptopDocked,
+            false,
+            DEFAULT_GPU_BOUNDS_HZ,
+        );
         assert_eq!(perf.clusters[0].max_khz, 1_344_000);
         assert_eq!(perf.clusters[1].max_khz, 3_148_800);
         assert_eq!(perf.clusters[3].max_khz, 3_302_400);
         assert_eq!(perf.rt_uclamp_min_default, 256);
 
         // Balanced locks A520 at 1.34 GHz sweet spot and trims X4 ash zone at 3.11 GHz
-        let bal = tuning_for(PowerProfile::Balanced, false, DEFAULT_GPU_BOUNDS_HZ);
+        let bal = policy(
+            PowerProfile::Balanced,
+            ThermalLevel::Nominal,
+            PhysicalPosture::LaptopDocked,
+            false,
+            DEFAULT_GPU_BOUNDS_HZ,
+        );
         assert_eq!(bal.clusters[0].max_khz, 1_344_000);
         assert_eq!(bal.clusters[1].max_khz, 2_956_800);
         assert_eq!(bal.clusters[2].max_khz, 2_956_800);
@@ -2913,12 +3480,70 @@ mod tests {
         assert_eq!(bal.waydroid_fg_uclamp_min_pct, "15.00");
 
         // PowerSaver clamps A520 at 1.34 GHz (below DDR vote step)
-        let ps = tuning_for(PowerProfile::PowerSaver, false, DEFAULT_GPU_BOUNDS_HZ);
+        let ps = policy(
+            PowerProfile::PowerSaver,
+            ThermalLevel::Nominal,
+            PhysicalPosture::LaptopDocked,
+            false,
+            DEFAULT_GPU_BOUNDS_HZ,
+        );
         assert_eq!(ps.clusters[0].max_khz, 1_344_000);
         assert_eq!(ps.clusters[1].max_khz, 2_323_200);
         assert_eq!(ps.clusters[2].max_khz, 2_438_400);
         assert_eq!(ps.clusters[3].max_khz, 2_169_600);
         assert_eq!(ps.rt_uclamp_min_default, 0);
+    }
+
+    #[test]
+    fn waydroid_cage_policy_pulse_idle_bg_and_screen_off() {
+        let bal = policy(
+            PowerProfile::Balanced,
+            ThermalLevel::Nominal,
+            PhysicalPosture::LaptopDocked,
+            false,
+            DEFAULT_GPU_BOUNDS_HZ,
+        );
+
+        // Focused + touch pulse: full boost onto 2-7, uncapped uclamp.max
+        let fg_pulse = compute_waydroid_cage_policy(&bal, true, true, true, false, false);
+        assert_eq!(fg_pulse.weight, 100);
+        assert_eq!(fg_pulse.uclamp_min, "15.00");
+        assert_eq!(fg_pulse.uclamp_max, "max");
+
+        // Focused + recently active (<15s): drop uclamp.min to 0 while keeping uclamp.max uncapped
+        let fg_recent = compute_waydroid_cage_policy(&bal, true, true, false, false, false);
+        assert_eq!(fg_recent.weight, 100);
+        assert_eq!(fg_recent.uclamp_min, "0.00");
+        assert_eq!(fg_recent.uclamp_max, "max");
+
+        // Focused + static idle (>=45s, no media): cap uclamp.max at 78% to stay off X4 (cap=1024)
+        // while preserving full Cortex-A720 Gold headroom (cap=752..801)
+        let fg_idle = compute_waydroid_cage_policy(&bal, true, true, false, false, true);
+        assert_eq!(fg_idle.weight, 100);
+        assert_eq!(fg_idle.uclamp_min, "0.00");
+        assert_eq!(fg_idle.uclamp_max, "78.00");
+
+        // Focused + media active even when input-idle: keep uncapped for smooth playback
+        let fg_media = compute_waydroid_cage_policy(&bal, true, true, false, true, true);
+        assert_eq!(fg_media.uclamp_max, "max");
+
+        // Unfocused background (no media): herd onto 0-1 via uclamp.max <= 10%
+        let bg = compute_waydroid_cage_policy(&bal, true, false, false, false, false);
+        assert_eq!(bg.weight, bal.waydroid_bg_weight);
+        assert_eq!(bg.uclamp_min, "0.00");
+        assert_eq!(bg.uclamp_max, "10.00");
+
+        // Unfocused background + media: relaxed uclamp.max for audio playback
+        let bg_media = compute_waydroid_cage_policy(&bal, true, false, false, true, false);
+        assert_eq!(bg_media.uclamp_max, "20.00");
+
+        // Screen off: low weight + herded onto 0-1
+        let off = compute_waydroid_cage_policy(&bal, false, true, false, false, false);
+        assert_eq!(off.weight, 5);
+        assert_eq!(off.uclamp_max, "10.00");
+
+        let off_media = compute_waydroid_cage_policy(&bal, false, false, false, true, false);
+        assert_eq!(off_media.uclamp_max, "15.00");
     }
 
     #[test]
@@ -2928,6 +3553,7 @@ mod tests {
         assert!(!is_session_slice_desktop_unit("pipewire-pulse.service"));
         assert!(is_session_slice_desktop_unit("filter-chain.service"));
         assert!(is_session_slice_desktop_unit("tb520fu-shell.service"));
+        assert!(is_session_slice_desktop_unit("tb520fu-asr.service"));
         assert!(!is_session_slice_desktop_unit("wireplumber.service"));
         assert!(!is_session_slice_desktop_unit("xdg-desktop-portal.service"));
         assert!(!is_session_slice_desktop_unit("gvfs-daemon.service"));
@@ -2937,6 +3563,7 @@ mod tests {
         assert!(is_app_slice_housekeeping_unit("dconf.service"));
         assert!(is_app_slice_housekeeping_unit("gnome-keyring-daemon.service"));
         assert!(is_app_slice_housekeeping_unit("tb520fu-clipd.service"));
+        assert!(is_app_slice_housekeeping_unit("tb520fu-kdeconnect.service"));
         assert!(is_app_slice_housekeeping_unit("waydroid-zui.service"));
         assert!(is_app_slice_housekeeping_unit("lan-mouse.service"));
         assert!(is_app_slice_housekeeping_unit(
@@ -2946,6 +3573,7 @@ mod tests {
         assert_eq!(app_slice_unit_cpus("tb520fu-zui-wm.service", true), "2-7");
         assert_eq!(app_slice_unit_cpus("tb520fu-clipd.service", true), "0-1");
         assert_eq!(app_slice_unit_cpus("foot-server.service", false), "2-7");
+        assert_eq!(app_slice_unit_cpus("tb520fu-asr.service", false), "2-7");
     }
 
     #[test]
@@ -2954,7 +3582,13 @@ mod tests {
         let bounds = parse_gpu_freq_bounds(custom_opp).unwrap();
         assert_eq!(bounds, (155_000_000, 903_000_000));
 
-        let bal = tuning_for(PowerProfile::Balanced, false, bounds);
+        let bal = policy(
+            PowerProfile::Balanced,
+            ThermalLevel::Nominal,
+            PhysicalPosture::LaptopDocked,
+            false,
+            bounds,
+        );
         assert_eq!(bal.gpu_min_hz, 155_000_000);
         assert_eq!(bal.gpu_max_hz, 834_000_000);
         // Idle desktop: 155 MHz GPU + 499 MHz Gold/Gold+
@@ -2990,10 +3624,22 @@ mod tests {
         );
         assert_eq!(compute_effective_gpu_min_hz(&bal, false, true, 60), 310_000_000);
 
-        let perf = tuning_for(PowerProfile::Performance, false, bounds);
+        let perf = policy(
+            PowerProfile::Performance,
+            ThermalLevel::Nominal,
+            PhysicalPosture::LaptopDocked,
+            false,
+            bounds,
+        );
         assert_eq!(perf.gpu_max_hz, 903_000_000);
 
-        let ps = tuning_for(PowerProfile::PowerSaver, false, bounds);
+        let ps = policy(
+            PowerProfile::PowerSaver,
+            ThermalLevel::Nominal,
+            PhysicalPosture::LaptopDocked,
+            false,
+            bounds,
+        );
         assert_eq!(ps.gpu_min_hz, 155_000_000);
         assert_eq!(ps.gpu_max_hz, 578_000_000);
         assert_eq!(compute_effective_gpu_min_hz(&ps, false, true, 60), 310_000_000);
@@ -3014,12 +3660,12 @@ mod tests {
             compute_target_refresh_hz(PowerProfile::Performance, false, 9_000, false, 0.0, 5.0, 30),
             120
         );
-        // Sustained high-rate animation/composition (>=85 IRQs/s) keeps 120 Hz even without input
+        // Non-VPU webpage/bookshelf animations (even >=85..400 gpu-irq/s) after 15 s without input
+        // MUST drop to 30 Hz instead of trapping DSI-1 at 120 Hz forever!
         assert_eq!(
-            compute_target_refresh_hz(PowerProfile::Balanced, false, 20_000, false, 0.0, 120.0, 30),
-            120
+            compute_target_refresh_hz(PowerProfile::Balanced, false, 20_000, false, 0.0, 120.0, 120),
+            30
         );
-        // Lightweight <=30 fps wl_shm indicator (~56 IRQs/s) after 15 s idle drops to 30 Hz
         assert_eq!(
             compute_target_refresh_hz(PowerProfile::Balanced, false, 20_000, false, 0.0, 56.0, 120),
             30
@@ -3140,7 +3786,7 @@ mod tests {
         );
         assert!(!is_media_irq_rate_active(0.0, 22.0));
         assert!(is_media_irq_rate_active(24.0, 90.0));
-        assert!(is_media_irq_rate_active(0.0, 320.0));
+        assert!(!is_media_irq_rate_active(0.0, 320.0));
 
         let mut ticks = 0;
         ticks = advance_media_hold_ticks(ticks, true);
@@ -3167,7 +3813,8 @@ mod tests {
                 gpu_bounds_hz: DEFAULT_GPU_BOUNDS_HZ,
                 skin_mc: 36_000,
                 cpu_mc: 40_000,
-                thermal_throttled: false,
+                sac_skin: Sac305ThermalFilter::default(),
+                thermal_level: ThermalLevel::Nominal,
                 eas_enabled: true,
                 uclamp_enabled: true,
                 bypass_active: true,
@@ -3176,6 +3823,7 @@ mod tests {
             cvar: Condvar::new(),
             dbus_tx: Mutex::new(Some(tx)),
             last_input_ms: AtomicU64::new(0),
+            last_pulse_ms: AtomicU64::new(0),
             applied_refresh_hz: AtomicU32::new(120),
             high_refresh: AtomicBool::new(true),
             refresh_lock: Mutex::new(()),
@@ -3244,10 +3892,34 @@ mod tests {
     #[test]
     fn g31_tuning_table_invariants_and_custom_gpu_opp_bounds() {
         let custom_gpu = (155_000_000, 903_000_000);
-        let ps = tuning_for(PowerProfile::PowerSaver, false, custom_gpu);
-        let bal = tuning_for(PowerProfile::Balanced, false, custom_gpu);
-        let perf_bat = tuning_for(PowerProfile::Performance, false, custom_gpu);
-        let perf_byp = tuning_for(PowerProfile::Performance, true, custom_gpu);
+        let ps = policy(
+            PowerProfile::PowerSaver,
+            ThermalLevel::Nominal,
+            PhysicalPosture::LaptopDocked,
+            false,
+            custom_gpu,
+        );
+        let bal = policy(
+            PowerProfile::Balanced,
+            ThermalLevel::Nominal,
+            PhysicalPosture::LaptopDocked,
+            false,
+            custom_gpu,
+        );
+        let perf_bat = policy(
+            PowerProfile::Performance,
+            ThermalLevel::Nominal,
+            PhysicalPosture::LaptopDocked,
+            false,
+            custom_gpu,
+        );
+        let perf_byp = policy(
+            PowerProfile::Performance,
+            ThermalLevel::Nominal,
+            PhysicalPosture::LaptopDocked,
+            true,
+            custom_gpu,
+        );
 
         assert_eq!(ps.rt_uclamp_min_default, 0);
         assert_eq!(bal.rt_uclamp_min_default, 0);
@@ -3294,8 +3966,8 @@ bad_line_without_colon iris
         assert_eq!(t, 0);
         assert_eq!(advance_media_hold_ticks(0, false), 0);
         assert!(is_media_irq_rate_active(18.0, 0.0));
-        assert!(is_media_irq_rate_active(0.0, 240.0));
-        assert!(!is_media_irq_rate_active(17.9, 239.9));
+        assert!(!is_media_irq_rate_active(0.0, 240.0));
+        assert!(!is_media_irq_rate_active(17.9, 500.0));
     }
 
     #[test]
@@ -3333,8 +4005,8 @@ bad_line_without_colon iris
             30
         );
         assert_eq!(
-            compute_target_refresh_hz(PowerProfile::Balanced, false, 20_000, false, 0.0, 85.0, 30),
-            120
+            compute_target_refresh_hz(PowerProfile::Balanced, false, 20_000, false, 0.0, 260.0, 120),
+            30
         );
         assert_eq!(
             compute_target_refresh_hz(PowerProfile::Balanced, true, 60_000, false, 0.0, 0.0, 30),
@@ -3383,7 +4055,8 @@ bad_line_without_colon iris
                 gpu_bounds_hz: DEFAULT_GPU_BOUNDS_HZ,
                 skin_mc: 35_000,
                 cpu_mc: 38_000,
-                thermal_throttled: false,
+                sac_skin: Sac305ThermalFilter::default(),
+                thermal_level: ThermalLevel::Nominal,
                 eas_enabled: true,
                 uclamp_enabled: true,
                 bypass_active: false,
@@ -3392,6 +4065,7 @@ bad_line_without_colon iris
             cvar: Condvar::new(),
             dbus_tx: Mutex::new(None),
             last_input_ms: AtomicU64::new(0),
+            last_pulse_ms: AtomicU64::new(0),
             applied_refresh_hz: AtomicU32::new(120),
             high_refresh: AtomicBool::new(true),
             refresh_lock: Mutex::new(()),
@@ -3418,5 +4092,221 @@ bad_line_without_colon iris
         let snap = ctrl.snapshot();
         assert!(snap.holds.is_empty());
         assert_eq!(snap.effective_profile, PowerProfile::PowerSaver);
+    }
+
+    #[test]
+    fn waydroid_per_process_leaf_classifier_separates_top_app_from_push_and_parked() {
+        // Backbone display/input/system daemons
+        assert_eq!(
+            classify_waydroid_leaf(-1000, "/system/bin/surfaceflinger"),
+            WaydroidLeafTier::Backbone
+        );
+        assert_eq!(
+            classify_waydroid_leaf(-900, "system_server"),
+            WaydroidLeafTier::Backbone
+        );
+        assert_eq!(
+            classify_waydroid_leaf(-800, "com.android.systemui"),
+            WaydroidLeafTier::Backbone
+        );
+        assert_eq!(
+            classify_waydroid_leaf(201, "com.tb520fu.bridgeime"),
+            WaydroidLeafTier::Backbone
+        );
+
+        // Focused #1 TopApp vs #2 Side-by-Side Visible vs piggybacked :push subprocess
+        assert_eq!(
+            classify_waydroid_leaf(0, "com.qidian.QDReader"),
+            WaydroidLeafTier::TopApp
+        );
+        assert_eq!(
+            classify_waydroid_leaf(102, "com.dragon.read"),
+            WaydroidLeafTier::SecondaryVisible
+        );
+        assert_eq!(
+            classify_waydroid_leaf(102, "com.dragon.read:sandboxed_process0"),
+            WaydroidLeafTier::SecondaryVisible
+        );
+        assert_eq!(
+            classify_waydroid_leaf(102, "com.dragon.read:push"),
+            WaydroidLeafTier::BackgroundCached
+        );
+
+        // Off-screen parked #3..#5 windows, GMS persistent services, and vendor -800 helpers -> A520
+        assert_eq!(
+            classify_waydroid_leaf(103, "com.android.purebilibili"),
+            WaydroidLeafTier::PerceptibleBg
+        );
+        assert_eq!(
+            classify_waydroid_leaf(100, "com.google.android.gms"),
+            WaydroidLeafTier::PerceptibleBg
+        );
+        assert_eq!(
+            classify_waydroid_leaf(-800, "com.zui.ai.assistant"),
+            WaydroidLeafTier::PerceptibleBg
+        );
+
+        // Push daemons, adservices, and cached closed apps -> deep efficiency floor
+        assert_eq!(
+            classify_waydroid_leaf(100, "com.google.android.adservices.api"),
+            WaydroidLeafTier::BackgroundCached
+        );
+        assert_eq!(
+            classify_waydroid_leaf(905, "com.qidian.QDReader:pushcore"),
+            WaydroidLeafTier::BackgroundCached
+        );
+        assert_eq!(
+            classify_waydroid_leaf(915, "com.android.settings"),
+            WaydroidLeafTier::BackgroundCached
+        );
+        // Vendor -1000 HAL daemons outside the interactive display/input/audio whitelist go to
+        // PerceptibleBg (A520 `uclamp.max=12.00`), NOT Backbone (`uclamp.min=20.00`)!
+        assert_eq!(
+            classify_waydroid_leaf(-1000, "/vendor/bin/hw/vendor.qti.hardware.display.composer-service"),
+            WaydroidLeafTier::Backbone
+        );
+        assert_eq!(
+            classify_waydroid_leaf(-1000, "/vendor/bin/hw/android.hardware.biometrics.face@3.0-service.face"),
+            WaydroidLeafTier::PerceptibleBg
+        );
+        assert_eq!(
+            classify_waydroid_leaf(-1000, "/vendor/bin/hw/vendor.lenovo.hardware.hyperschedule-service"),
+            WaydroidLeafTier::PerceptibleBg
+        );
+        assert_eq!(
+            classify_waydroid_leaf(-1000, "/vendor/bin/hw/wpa_supplicant"),
+            WaydroidLeafTier::PerceptibleBg
+        );
+    }
+
+    #[test]
+    fn static_gicv3_irq_routing_and_net_discharge_safety_net() {
+        // PPIs (`arch_timer` hw=27) and `arch_mem_timer` (hw=38) stay untouched
+        assert_eq!(target_static_irq_cpus("GICv3", Some(27), "arch_timer"), None);
+        assert_eq!(target_static_irq_cpus("GICv3", Some(38), "arch_mem_timer"), None);
+        // Chained SM8650 `mdss` (hw=115) & direct GPU/VPU/Touch SPIs -> A720 `2-6`
+        assert_eq!(target_static_irq_cpus("GICv3", Some(115), "(null)"), Some("2-6"));
+        assert_eq!(target_static_irq_cpus("GICv3", Some(332), "gpu-irq"), Some("2-6"));
+        assert_eq!(target_static_irq_cpus("GICv3", Some(206), "iris"), Some("2-6"));
+        assert_eq!(target_static_irq_cpus("GICv3", Some(389), "a90000.spi"), Some("2-6"));
+        // DesignWare PCIe MSI (`ath12k` Wi-Fi) + USB + ADSP `ipcc_0` -> `1`
+        assert_eq!(
+            target_static_irq_cpus("DW-PCI-MSI-0000:01:00.0", Some(5), "ce2"),
+            Some("1")
+        );
+        assert_eq!(
+            target_static_irq_cpus("DW-PCI-MSI-0000:01:00.0", Some(10), "DP_EXT_IRQ"),
+            Some("1")
+        );
+        assert_eq!(target_static_irq_cpus("GICv3", Some(261), "ipcc_0"), Some("1"));
+        assert_eq!(target_static_irq_cpus("GICv3", Some(165), "dwc3"), Some("2-6"));
+        // Pogo UART (`888000.serial`) + UFS -> `0`
+        assert_eq!(
+            target_static_irq_cpus("GICv3", Some(493), "qcom_geni_serial_uart1"),
+            Some("0")
+        );
+        assert_eq!(target_static_irq_cpus("GICv3", Some(297), "ufshcd"), Some("0"));
+
+        // Net battery discharge detector
+        assert!(!is_net_battery_discharging(true, "Discharging", -200_000));
+        assert!(!is_net_battery_discharging(false, "Charging", 0));
+        assert!(!is_net_battery_discharging(false, "Full", 0));
+        assert!(!is_net_battery_discharging(false, "Discharging", -15_000));
+        assert!(is_net_battery_discharging(false, "Discharging", -110_000));
+        assert!(is_net_battery_discharging(false, "Not charging", -95_000));
+    }
+
+    #[test]
+    fn continuous_touch_drag_rearms_pulse_and_fg_reading_preserves_a720_headroom() {
+        let pen = Arc::new(PenTelemetry::default());
+        let stylus = Arc::new(StylusInputState::default());
+        let ctrl = SchedController {
+            inner: Mutex::new(InnerState {
+                base_profile: PowerProfile::Balanced,
+                battery_aware: true,
+                holds: Vec::new(),
+                next_cookie: 1,
+                pulse_until: None,
+                media_active: false,
+                waydroid_active: true,
+                charge_limit: 90,
+                gpu_bounds_hz: DEFAULT_GPU_BOUNDS_HZ,
+                skin_mc: 32_000,
+                cpu_mc: 36_000,
+                sac_skin: Sac305ThermalFilter::default(),
+                thermal_level: ThermalLevel::Nominal,
+                eas_enabled: true,
+                uclamp_enabled: true,
+                bypass_active: true,
+                dirty_hw: false,
+            }),
+            cvar: Condvar::new(),
+            dbus_tx: Mutex::new(None),
+            last_input_ms: AtomicU64::new(0),
+            last_pulse_ms: AtomicU64::new(0),
+            applied_refresh_hz: AtomicU32::new(120),
+            high_refresh: AtomicBool::new(false),
+            refresh_lock: Mutex::new(()),
+            pen,
+            stylus,
+            telem_hz_flips: AtomicU32::new(0),
+            telem_pulses: AtomicU32::new(0),
+            telem_cg_reapplies: AtomicU32::new(0),
+            pending_sleep_ev: AtomicU8::new(0),
+        };
+
+        // Simulate a 500 ms 250 Hz finger scroll (`dt = 4 ms` between evdev packets):
+        // previously `now - prev_input_ms` was always 4 ms (< 400 ms), firing only 1 pulse total!
+        for step in 0..=125 {
+            ctrl.record_input_at(1_000 + step * 4, true);
+        }
+        let pulses = ctrl.telem_pulses.load(Ordering::Relaxed);
+        assert!(
+            pulses >= 5,
+            "continuous 500ms touch scroll must re-extend interactive boost (got {pulses})"
+        );
+
+        let bal = policy(
+            PowerProfile::Balanced,
+            ThermalLevel::Nominal,
+            PhysicalPosture::LaptopDocked,
+            true,
+            DEFAULT_GPU_BOUNDS_HZ,
+        );
+        let idle_fg = compute_waydroid_cage_policy(&bal, true, true, false, false, true);
+        assert_eq!(idle_fg.weight, 100);
+        assert_eq!(idle_fg.uclamp_min, "0.00");
+        assert_eq!(idle_fg.uclamp_max, "78.00");
+        let bg = compute_waydroid_cage_policy(&bal, true, false, false, false, false);
+        assert_eq!(bg.uclamp_max, bal.waydroid_bg_uclamp_max_pct);
+
+        // V2 orthogonal dual-budget policy + SAC305 thermal level tests:
+        let mut sac = Sac305ThermalFilter::default();
+        let t_rise = sac.step(30.0);
+        assert!((t_rise - 30.0).abs() < 1e-6);
+        let t_hot = sac.step(44.0);
+        let t_cool = sac.step(30.0);
+        // Asymmetric SAC305 LPF: heating jump (`+9.52°C`) is ~1.8x faster than cooling drop.
+        assert!(t_hot - 30.0 > (t_hot - t_cool));
+
+        let lv_warm = evaluate_thermal_level(ThermalLevel::Nominal, Some(42.4), false);
+        assert_eq!(lv_warm, ThermalLevel::Warm);
+        let lv_hold = evaluate_thermal_level(lv_warm, Some(41.6), false);
+        assert_eq!(lv_hold, ThermalLevel::Warm);
+        let lv_cool = evaluate_thermal_level(lv_hold, Some(41.0), false);
+        assert_eq!(lv_cool, ThermalLevel::Nominal);
+        let lv_throt = evaluate_thermal_level(lv_cool, Some(43.8), false);
+        assert_eq!(lv_throt, ThermalLevel::Throttled);
+
+        let perf_throt = policy(
+            PowerProfile::Performance,
+            ThermalLevel::Throttled,
+            PhysicalPosture::FoldedTablet,
+            true,
+            DEFAULT_GPU_BOUNDS_HZ,
+        );
+        assert!(!perf_throt.cpu_boost);
+        assert_eq!(perf_throt.clusters[3].max_khz, 2_169_600);
+        assert_eq!(perf_throt.gpu_max_hz, 578_000_000);
     }
 }

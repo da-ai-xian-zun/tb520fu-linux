@@ -5,7 +5,6 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use libloading::Library;
 use serde::{Deserialize, Serialize};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
@@ -346,146 +345,77 @@ pub async fn set_static_hostname(sys_bus: &zbus::Connection, name: &str) -> bool
         .is_ok_and(|s| s.success())
 }
 
-// ---------------- PAM Password Verification & Change ----------------
+// ---------------- Upstream `unix_chkpwd` Password Verification & `passwd` Change ----------------
 
-const PAM_SUCCESS: libc::c_int = 0;
-const PAM_CONV_ERR: libc::c_int = 19;
-const PAM_PROMPT_ECHO_OFF: libc::c_int = 1;
-
-fn zeroize_bytes(buf: &mut [u8]) {
+pub fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         unsafe { std::ptr::write_volatile(b, 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-#[repr(C)]
-struct PamHandle {
-    _priv: [u8; 0],
-}
-
-#[repr(C)]
-struct PamMessage {
-    msg_style: libc::c_int,
-    msg: *const libc::c_char,
-}
-
-#[repr(C)]
-struct PamResponse {
-    resp: *mut libc::c_char,
-    resp_retcode: libc::c_int,
-}
-
-type PamConvFn = unsafe extern "C" fn(
-    num_msg: libc::c_int,
-    msg: *mut *const PamMessage,
-    resp: *mut *mut PamResponse,
-    appdata_ptr: *mut libc::c_void,
-) -> libc::c_int;
-
-#[repr(C)]
-struct PamConv {
-    conv: PamConvFn,
-    appdata_ptr: *mut libc::c_void,
-}
-
-unsafe extern "C" fn pam_conv_cb(
-    num_msg: libc::c_int,
-    msg: *mut *const PamMessage,
-    resp: *mut *mut PamResponse,
-    appdata_ptr: *mut libc::c_void,
-) -> libc::c_int {
-    if num_msg <= 0 || msg.is_null() || resp.is_null() || appdata_ptr.is_null() {
-        return PAM_CONV_ERR;
-    }
-    let pw_cstr = &*(appdata_ptr as *const CString);
-    let arr = libc::calloc(num_msg as usize, std::mem::size_of::<PamResponse>()) as *mut PamResponse;
-    if arr.is_null() {
-        return PAM_CONV_ERR;
-    }
-    for i in 0..(num_msg as usize) {
-        let m_ptr = *msg.add(i);
-        if m_ptr.is_null() {
-            continue;
-        }
-        let style = (*m_ptr).msg_style;
-        // Only answer silent (ECHO_OFF) prompts with the password; never echo secrets to visible prompts.
-        if style == PAM_PROMPT_ECHO_OFF {
-            let dup = libc::strdup(pw_cstr.as_ptr());
-            if dup.is_null() {
-                for j in 0..i {
-                    let prev = (*arr.add(j)).resp;
-                    if !prev.is_null() {
-                        let n = libc::strlen(prev);
-                        zeroize_bytes(std::slice::from_raw_parts_mut(prev as *mut u8, n));
-                        libc::free(prev as *mut libc::c_void);
-                    }
-                }
-                libc::free(arr as *mut libc::c_void);
-                return PAM_CONV_ERR;
-            }
-            (*arr.add(i)).resp = dup;
-            (*arr.add(i)).resp_retcode = 0;
+fn find_unix_chkpwd_binary() -> Option<&'static str> {
+    for candidate in [
+        "/usr/bin/unix_chkpwd",
+        "/usr/sbin/unix_chkpwd",
+        "/sbin/unix_chkpwd",
+    ] {
+        if Path::new(candidate).is_file() {
+            return Some(candidate);
         }
     }
-    *resp = arr;
-    PAM_SUCCESS
+    None
 }
 
-fn verify_pam_current_password(username: &str, password: &str) -> Result<(), String> {
-    let c_service = CString::new("login").map_err(|e| e.to_string())?;
-    let c_user = CString::new(username).map_err(|e| e.to_string())?;
-    let c_pw = CString::new(password).map_err(|_| "密码包含非法字符".to_string())?;
+/// Verify `username` + `password` for the calling user via Linux-PAM's official upstream
+/// `unix_chkpwd` helper (zero `dlopen("libpam.so.0")`, zero `unsafe` C conversation callbacks,
+/// and immune to `pam_faillock.so` session-lockout denial-of-service).
+pub fn verify_current_user_password_unix_chkpwd(
+    username: &str,
+    password: &str,
+) -> Result<(), String> {
+    if username.is_empty() || username.contains('\0') || username.contains(':') {
+        return Err("无效用户名".into());
+    }
+    if password.is_empty() || password.contains('\0') {
+        return Err("密码错误，请重试".into());
+    }
+    let bin = find_unix_chkpwd_binary()
+        .ok_or_else(|| "未找到系统认证组件 unix_chkpwd".to_string())?;
 
-    let result = unsafe {
-        let lib = Library::new("libpam.so.0").map_err(|e| format!("无法加载 libpam.so.0: {e}"))?;
-        let pam_start: libloading::Symbol<
-            unsafe extern "C" fn(
-                *const libc::c_char,
-                *const libc::c_char,
-                *const PamConv,
-                *mut *mut PamHandle,
-            ) -> libc::c_int,
-        > = lib.get(b"pam_start\0").map_err(|e| e.to_string())?;
-        let pam_authenticate: libloading::Symbol<
-            unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> libc::c_int,
-        > = lib.get(b"pam_authenticate\0").map_err(|e| e.to_string())?;
-        let pam_acct_mgmt: libloading::Symbol<
-            unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> libc::c_int,
-        > = lib.get(b"pam_acct_mgmt\0").map_err(|e| e.to_string())?;
-        let pam_end: libloading::Symbol<
-            unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> libc::c_int,
-        > = lib.get(b"pam_end\0").map_err(|e| e.to_string())?;
+    let mut child = Command::new(bin)
+        .args([username, "nonull"])
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动 unix_chkpwd 失败: {e}"))?;
 
-        let conv = PamConv {
-            conv: pam_conv_cb,
-            appdata_ptr: (&c_pw as *const CString) as *mut libc::c_void,
-        };
-        let mut pamh: *mut PamHandle = std::ptr::null_mut();
-        let rc_start = pam_start(c_service.as_ptr(), c_user.as_ptr(), &conv, &mut pamh);
-        if rc_start != PAM_SUCCESS || pamh.is_null() {
-            Err("PAM 初始化失败".into())
-        } else {
-            let rc_auth = pam_authenticate(pamh, 0);
-            let rc_final = if rc_auth == PAM_SUCCESS {
-                pam_acct_mgmt(pamh, 0)
-            } else {
-                rc_auth
-            };
-            let _ = pam_end(pamh, rc_final);
-            if rc_auth != PAM_SUCCESS {
-                Err("当前密码验证未通过".into())
-            } else if rc_final != PAM_SUCCESS {
-                Err("账户状态验证未通过（账户可能已锁定或过期）".into())
-            } else {
-                Ok(())
-            }
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut payload = Vec::with_capacity(password.len() + 1);
+        payload.extend_from_slice(password.as_bytes());
+        payload.push(0);
+        let write_res = stdin.write_all(&payload);
+        let _ = stdin.flush();
+        drop(stdin);
+        zeroize_bytes(&mut payload);
+        if let Err(e) = write_res {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("认证管道写入失败: {e}"));
         }
-    };
+    }
 
-    let mut pw_bytes = c_pw.into_bytes_with_nul();
-    zeroize_bytes(&mut pw_bytes);
-    result
+    let status = child
+        .wait()
+        .map_err(|e| format!("等待 unix_chkpwd 失败: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("密码错误，请重试".into())
+    }
 }
 
 pub fn change_user_password(current_pw: &str, new_pw: &str) -> Result<(), String> {
@@ -500,7 +430,8 @@ pub fn change_user_password(current_pw: &str, new_pw: &str) -> Result<(), String
     }
 
     let user = current_username();
-    verify_pam_current_password(&user, current_pw)?;
+    verify_current_user_password_unix_chkpwd(&user, current_pw)
+        .map_err(|_| "当前密码验证未通过".to_string())?;
 
     // Strictly use standard `passwd` (enforcing PAM policy) — never fall back to `sudo -n chpasswd`.
     let mut child = Command::new("/usr/bin/passwd")
@@ -522,8 +453,7 @@ pub fn change_user_password(current_pw: &str, new_pw: &str) -> Result<(), String
         let detail = String::from_utf8_lossy(&out.stderr)
             .lines()
             .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("Current password") && !l.starts_with("New password") && !l.starts_with("Retype"))
-            .last()
+            .rfind(|l| !l.is_empty() && !l.starts_with("Current password") && !l.starts_with("New password") && !l.starts_with("Retype"))
             .unwrap_or("")
             .to_string();
         if detail.is_empty() {

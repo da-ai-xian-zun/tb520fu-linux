@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_BLOB_BYTES: u64 = 25 * 1024 * 1024; // 25 MiB for PNG/JPEG/text
 pub const MAX_TEXT_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB for plain text
-pub const MAX_HEADER_BYTES: usize = 256 * 1024; // 256 KiB JSON header cap
 pub const MAX_MANIFEST_FILES: usize = 500;
 pub const MAX_MANIFEST_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 
@@ -31,260 +30,18 @@ pub struct FileManifest {
     pub total_bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct OutputGeom {
-    pub name: String,
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LayoutInfo {
-    /// Local `lan-mouse` client 0 edge position ("left"|"right"|"top"|"bottom").
-    pub position: String,
-    /// Local output filter ("" = all outer edges, or e.g. "eDP-1" / "DP-1").
-    pub output_filter: String,
-    /// Connected Wayland outputs reported by local `lan-mouse`.
-    pub outputs: Vec<OutputGeom>,
-}
-
-/// Protocol v2 request messages sent AFTER a completed mutual HMAC-SHA256 handshake.
-/// Shared secret `auth` is never transmitted in request JSON.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-pub enum Req {
-    /// Push text or image bytes (followed immediately by `len` raw bytes on the TCP stream).
-    PushBlob {
-        mime: String,
-        digest: String,
-        len: u64,
-    },
-    /// Push a lazy file manifest (file bytes are only pulled on `FetchFile` when pasted).
-    PushFiles {
-        digest: String,
-        manifest: FileManifest,
-    },
-    /// Pull one file's raw bytes from an exported manifest batch.
-    FetchFile {
-        token: String,
-        rel_path: String,
-    },
-    /// Query local `lan-mouse` layout (position, output filter, connected Wayland outputs).
-    GetLayout,
-    /// Apply local `lan-mouse` edge position and optional output filter (`""` = all outer edges).
-    SetLayout {
-        position: String,
-        #[serde(default)]
-        output_filter: Option<String>,
-    },
-}
-
-/// Legacy v1 wire request carrying plaintext `auth` per request.
-/// Accepted ONLY by the server when `--accept-v1` is explicitly enabled during a rolling upgrade.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-pub enum ReqV1 {
-    PushBlob {
-        auth: String,
-        mime: String,
-        digest: String,
-        len: u64,
-    },
-    PushFiles {
-        auth: String,
-        digest: String,
-        manifest: FileManifest,
-    },
-    FetchFile {
-        auth: String,
-        token: String,
-        rel_path: String,
-    },
-    GetLayout {
-        auth: String,
-    },
-    SetLayout {
-        auth: String,
-        position: String,
-        #[serde(default)]
-        output_filter: Option<String>,
-    },
-}
-
-impl ReqV1 {
-    pub fn into_parts(self) -> (String, Req) {
-        match self {
-            Self::PushBlob {
-                auth,
-                mime,
-                digest,
-                len,
-            } => (auth, Req::PushBlob { mime, digest, len }),
-            Self::PushFiles {
-                auth,
-                digest,
-                manifest,
-            } => (auth, Req::PushFiles { digest, manifest }),
-            Self::FetchFile {
-                auth,
-                token,
-                rel_path,
-            } => (auth, Req::FetchFile { token, rel_path }),
-            Self::GetLayout { auth } => (auth, Req::GetLayout),
-            Self::SetLayout {
-                auth,
-                position,
-                output_filter,
-            } => (
-                auth,
-                Req::SetLayout {
-                    position,
-                    output_filter,
-                },
-            ),
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Resp {
-    pub ok: bool,
-    #[serde(default)]
-    pub len: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub layout: Option<LayoutInfo>,
-}
-
-impl Resp {
-    pub fn ok(len: u64) -> Self {
-        Self {
-            ok: true,
-            len,
-            error: None,
-            layout: None,
-        }
-    }
-
-    pub fn ok_layout(layout: LayoutInfo) -> Self {
-        Self {
-            ok: true,
-            len: 0,
-            error: None,
-            layout: Some(layout),
-        }
-    }
-
-    pub fn err(msg: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            len: 0,
-            error: Some(msg.into()),
-            layout: None,
-        }
-    }
-}
-
-/// Pure-Rust SHA-256 hex digest (zero external crypto crates).
+/// Audited SHA-256 hex digest via `ring::digest::SHA256` (Zero DIY crypto; closes `V2`).
 pub fn sha256_hex(chunks: &[&[u8]]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let mut block = [0u8; 64];
-    let mut block_len = 0usize;
-    let mut total_len = 0u64;
-
-    let compress = |h: &mut [u32; 8], blk: &[u8; 64]| {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([blk[4 * i], blk[4 * i + 1], blk[4 * i + 2], blk[4 * i + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    };
-
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     for chunk in chunks {
-        total_len += chunk.len() as u64;
-        let mut idx = 0;
-        while idx < chunk.len() {
-            let take = (64 - block_len).min(chunk.len() - idx);
-            block[block_len..block_len + take].copy_from_slice(&chunk[idx..idx + take]);
-            block_len += take;
-            idx += take;
-            if block_len == 64 {
-                compress(&mut h, &block);
-                block_len = 0;
-            }
-        }
+        ctx.update(chunk);
     }
-
-    block[block_len] = 0x80;
-    block_len += 1;
-    if block_len > 56 {
-        block[block_len..64].fill(0);
-        compress(&mut h, &block);
-        block_len = 0;
-    }
-    block[block_len..56].fill(0);
-    block[56..64].copy_from_slice(&(total_len * 8).to_be_bytes());
-    compress(&mut h, &block);
-
+    let digest = ctx.finish();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{word:08x}");
+    for &b in digest.as_ref() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
 }
@@ -303,6 +60,53 @@ pub fn manifest_digest(manifest: &FileManifest) -> String {
         buf.push(u8::from(e.is_dir));
     }
     sha256_hex(&[&buf])
+}
+
+/// Strict single-component batch token check (`[A-Za-z0-9_-]{1,64}`) blocking path traversal
+/// (`../`, `/`, `\`, `.`) when joining `inbox_root.join(&manifest.token)`.
+pub fn is_safe_batch_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 64
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Validate an untrusted incoming `FileManifest` before storing, offering, or materializing it.
+pub fn validate_incoming_manifest(m: &FileManifest) -> Result<(), &'static str> {
+    if !is_safe_batch_token(&m.token) {
+        return Err("invalid or multi-component batch token");
+    }
+    if m.roots.is_empty() || m.roots.len() > MAX_MANIFEST_FILES {
+        return Err("invalid manifest roots count");
+    }
+    for r in &m.roots {
+        if sanitize_rel_path(r).is_none() {
+            return Err("unsafe root rel_path");
+        }
+    }
+    if m.entries.is_empty() || m.entries.len() > MAX_MANIFEST_FILES {
+        return Err("invalid manifest entries count");
+    }
+    if m.total_bytes > MAX_MANIFEST_TOTAL_BYTES {
+        return Err("manifest total_bytes exceeds limit");
+    }
+    let mut sum = 0u64;
+    for e in &m.entries {
+        if sanitize_rel_path(&e.rel_path).is_none() {
+            return Err("unsafe entry rel_path");
+        }
+        if e.is_dir && e.size != 0 {
+            return Err("directory entry must have zero byte size");
+        }
+        sum = sum
+            .checked_add(e.size)
+            .ok_or("manifest entry size overflow")?;
+        if sum > MAX_MANIFEST_TOTAL_BYTES || sum > m.total_bytes {
+            return Err("manifest entry sizes exceed declared total or cap");
+        }
+    }
+    Ok(())
 }
 
 /// Sanitize a relative path so it cannot escape its batch directory.
@@ -563,19 +367,37 @@ mod tests {
     }
 
     #[test]
-    fn v2_req_omits_auth_while_preserving_batch_token() {
-        let req = Req::FetchFile {
-            token: "190ab-1".into(),
-            rel_path: "doc.txt".into(),
-        };
-        let json = serde_json::to_string(&req).unwrap();
-        assert!(!json.contains("\"auth\""));
-        assert!(json.contains("\"token\":\"190ab-1\""));
-        let decoded: Req = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, req);
+    fn h01_09_validate_incoming_manifest_rejects_traversal_tokens_and_size_overflow() {
+        assert!(is_safe_batch_token("190ab-1_ok"));
+        assert!(!is_safe_batch_token(""));
+        assert!(!is_safe_batch_token("../escaped"));
+        assert!(!is_safe_batch_token("sub/dir"));
+        assert!(!is_safe_batch_token(".hidden"));
+        assert!(!is_safe_batch_token(&"a".repeat(65)));
 
-        // Legacy v1 decoder must reject auth-less v2 JSON so `--accept-v1` cannot bypass auth.
-        assert!(serde_json::from_str::<ReqV1>(&json).is_err());
+        let good = FileManifest {
+            token: "batch_2026-01".into(),
+            roots: vec!["notes.txt".into()],
+            entries: vec![FileEntry {
+                rel_path: "notes.txt".into(),
+                size: 12,
+                is_dir: false,
+            }],
+            total_bytes: 12,
+        };
+        assert!(validate_incoming_manifest(&good).is_ok());
+
+        let mut bad_tok = good.clone();
+        bad_tok.token = "../../.ssh".into();
+        assert!(validate_incoming_manifest(&bad_tok).is_err());
+
+        let mut bad_path = good.clone();
+        bad_path.entries[0].rel_path = "../authorized_keys".into();
+        assert!(validate_incoming_manifest(&bad_path).is_err());
+
+        let mut bad_size = good.clone();
+        bad_size.entries[0].size = 100;
+        assert!(validate_incoming_manifest(&bad_size).is_err());
     }
 }
 

@@ -234,7 +234,14 @@ pub use tb520fu_sys::niri_cfg::{find_niri_socket as find_socket_path, send_niri_
 enum NiriAsyncCmd {
     Json(String),
     FlushResize,
+    RotateDsi { wire: String, delay_ms: u16 },
 }
+
+/// Freeze-hold window (`ms`) passed to Niri's native `DoScreenTransition` before rotating `DSI-1`.
+/// Niri snapshots the pre-rotation framebuffer, holds `alpha = 1.0` for `delay_ms` while layer-shell
+/// surfaces (`wallpaper`, `bar`), Niri columns, and `tb520fu-zui-wm` foreground Android tasks settle
+/// to their post-rotation dimensions, then GPU-crossfades smoothly over 500ms.
+pub const DSI_ROTATION_TRANSITION_DELAY_MS: u16 = 560;
 
 #[derive(Default)]
 struct CoalescedResize {
@@ -282,10 +289,10 @@ fn sanitize_pct(pct: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
     if pct.is_finite() { pct.clamp(lo, hi) } else { fallback }
 }
 
-fn try_persistent_niri(
+fn try_persistent_niri_with_reply(
     conn: &mut Option<(UnixStream, BufReader<UnixStream>)>,
     json_line: &str,
-) {
+) -> Option<String> {
     let mut line = json_line.trim().to_string();
     line.push('\n');
 
@@ -293,31 +300,50 @@ fn try_persistent_niri(
         if s.write_all(line.as_bytes()).is_ok() && s.flush().is_ok() {
             let mut reply = String::new();
             if read_bounded_niri_line(r, &mut reply, MAX_NIRI_LINE_BYTES).is_ok_and(|n| n > 0) {
-                return;
+                return Some(reply);
             }
         }
     }
     *conn = None;
 
-    let Some(sock) = find_socket_path() else {
-        return;
-    };
-    let Ok(mut s) = UnixStream::connect(sock) else {
-        return;
-    };
+    let sock = find_socket_path()?;
+    let mut s = UnixStream::connect(sock).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
     let Ok(s_clone) = s.try_clone() else {
         let _ = s.write_all(line.as_bytes());
-        return;
+        return None;
     };
     let mut r = BufReader::new(s_clone);
     if s.write_all(line.as_bytes()).is_ok() && s.flush().is_ok() {
         let mut reply = String::new();
         if read_bounded_niri_line(&mut r, &mut reply, MAX_NIRI_LINE_BYTES).is_ok_and(|n| n > 0) {
             *conn = Some((s, r));
+            return Some(reply);
         }
     }
+    None
+}
+
+fn try_persistent_niri(
+    conn: &mut Option<(UnixStream, BufReader<UnixStream>)>,
+    json_line: &str,
+) {
+    let _ = try_persistent_niri_with_reply(conn, json_line);
+}
+
+fn query_dsi_current_transform(
+    conn: &mut Option<(UnixStream, BufReader<UnixStream>)>,
+) -> Option<String> {
+    let reply = try_persistent_niri_with_reply(conn, "\"Outputs\"")?;
+    let v: Value = serde_json::from_str(&reply).ok()?;
+    v.get("Ok")?
+        .get("Outputs")?
+        .get("DSI-1")?
+        .get("logical")?
+        .get("transform")?
+        .as_str()
+        .map(|s| s.to_string())
 }
 
 fn niri_cmd_sender() -> &'static mpsc::Sender<NiriAsyncCmd> {
@@ -331,6 +357,16 @@ fn niri_cmd_sender() -> &'static mpsc::Sender<NiriAsyncCmd> {
                     match cmd {
                         NiriAsyncCmd::Json(req) => {
                             try_persistent_niri(&mut conn, &req);
+                        }
+                        NiriAsyncCmd::RotateDsi { wire, delay_ms } => {
+                            if query_dsi_current_transform(&mut conn).as_deref() == Some(wire.as_str()) {
+                                continue;
+                            }
+                            if let Some(out_js) = build_dsi_transform_json(&wire) {
+                                let trans_js = build_screen_transition_json(delay_ms);
+                                try_persistent_niri(&mut conn, &trans_js);
+                                try_persistent_niri(&mut conn, &out_js);
+                            }
                         }
                         NiriAsyncCmd::FlushResize => {
                             let (cw, wh) = if let Some(m) = COALESCE_RESIZE.get() {
@@ -437,18 +473,10 @@ pub fn set_window_height_pct(win_id: Option<u64>, pct: f64) {
     }
 }
 
-pub fn consume_or_expel_left(win_id: Option<u64>) {
-    let id_json = win_id.map(|i| i.to_string()).unwrap_or_else(|| "null".into());
-    enqueue_niri_json(format!(
-        "{{\"Action\":{{\"ConsumeOrExpelWindowLeft\":{{\"id\":{id_json}}}}}}}"
-    ));
-}
-
-pub fn consume_or_expel_right(win_id: Option<u64>) {
-    let id_json = win_id.map(|i| i.to_string()).unwrap_or_else(|| "null".into());
-    enqueue_niri_json(format!(
-        "{{\"Action\":{{\"ConsumeOrExpelWindowRight\":{{\"id\":{id_json}}}}}}}"
-    ));
+/// Double-tap gutter reset: restore balanced `50%` column width.
+pub fn reset_50_50_scaled(aspect_locked: bool, sw: f64, sh: f64) {
+    let pct = tb520fu_sys::config::effective_preset_pct_with_gaps(50, aspect_locked, sw, sh, 0, true);
+    set_column_width_pct(pct);
 }
 
 pub fn set_window_width_pct(win_id: Option<u64>, pct: f64) {
@@ -503,13 +531,6 @@ pub fn apply_split_preset_for_window(snap: &NiriSnapshot, win_id: u64, pct: f64)
     set_window_width_pct(Some(win_id), sanitize_pct(pct, 20.0, 100.0, 50.0));
 }
 
-/// Double-tap gutter reset: restore balanced `50%` column width and `50%` stack height.
-pub fn reset_50_50_scaled(aspect_locked: bool, sw: f64, sh: f64) {
-    let pct = tb520fu_sys::config::effective_preset_pct(50, aspect_locked, sw, sh);
-    set_column_width_pct(pct);
-    set_window_height_pct(None, 50.0);
-}
-
 #[allow(dead_code)]
 pub fn reset_50_50() {
     reset_50_50_scaled(true, 1472.0, 920.0);
@@ -532,7 +553,6 @@ pub fn spawn_app_with_mode(argv: Vec<String>, mode: LaunchMode, niri: &NiriSnaps
         return;
     }
     let (_, trailing_idx) = niri.workspace_dots("DSI-1");
-    let has_focused = niri.focused_window().is_some();
     std::thread::spawn(move || match mode {
         LaunchMode::NewCol => {
             spawn_command(&argv);
@@ -542,28 +562,42 @@ pub fn spawn_app_with_mode(argv: Vec<String>, mode: LaunchMode, niri: &NiriSnaps
             std::thread::sleep(Duration::from_millis(60));
             spawn_command(&argv);
         }
-        LaunchMode::Stack => {
-            spawn_command(&argv);
-            if has_focused {
-                std::thread::sleep(Duration::from_millis(260));
-                consume_or_expel_left(None);
-            }
-        }
     });
 }
 
-/// Rotate `DSI-1` (`"Normal"`, `"_90"`, `"_180"`, `"_270"`).
-pub(crate) fn build_dsi_transform_json(transform_variant: &str) -> Option<String> {
-    if !matches!(transform_variant, "Normal" | "_90" | "_180" | "_270" | "Flipped" | "Flipped90" | "Flipped180" | "Flipped270") {
-        return None;
+pub(crate) fn normalize_dsi_transform_wire(transform_variant: &str) -> Option<&'static str> {
+    match transform_variant {
+        "Normal" | "normal" => Some("Normal"),
+        "90" | "_90" => Some("90"),
+        "180" | "_180" => Some("180"),
+        "270" | "_270" => Some("270"),
+        "Flipped" | "flipped" => Some("Flipped"),
+        "Flipped90" | "flipped-90" => Some("Flipped90"),
+        "Flipped180" | "flipped-180" => Some("Flipped180"),
+        "Flipped270" | "flipped-270" => Some("Flipped270"),
+        _ => None,
     }
-    let tv = serde_json::to_string(transform_variant).ok()?;
+}
+
+pub(crate) fn build_screen_transition_json(delay_ms: u16) -> String {
+    format!("{{\"Action\":{{\"DoScreenTransition\":{{\"delay_ms\":{delay_ms}}}}}}}")
+}
+
+/// Rotate `DSI-1` using Niri's exact serde wire variant names
+/// (`"Normal"`, `"90"`, `"180"`, `"270"`, `"Flipped"`, `"Flipped90"`, `"Flipped180"`, `"Flipped270"`).
+pub(crate) fn build_dsi_transform_json(transform_variant: &str) -> Option<String> {
+    let wire = normalize_dsi_transform_wire(transform_variant)?;
+    let tv = serde_json::to_string(wire).ok()?;
     Some(format!("{{\"Output\":{{\"output\":\"DSI-1\",\"action\":{{\"Transform\":{{\"transform\":{tv}}}}}}}}}"))
 }
 
 pub fn set_dsi_transform(transform_variant: &str) {
-    if let Some(js) = build_dsi_transform_json(transform_variant) {
-        enqueue_niri_json(js);
+    if let Some(wire) = normalize_dsi_transform_wire(transform_variant) {
+        crate::sys_state::request_gpu_boost(950);
+        let _ = niri_cmd_sender().send(NiriAsyncCmd::RotateDsi {
+            wire: wire.to_string(),
+            delay_ms: DSI_ROTATION_TRANSITION_DELAY_MS,
+        });
     }
 }
 
@@ -626,11 +660,98 @@ pub fn power_on_monitors() {
     enqueue_niri_json("{\"Action\":{\"PowerOnMonitors\":{}}}".into());
 }
 
-/// Portrait Policy A: expand active columns to full width in portrait, restore `50%` split on landscape return.
-pub fn apply_portrait_policy(is_portrait: bool, aspect_locked: bool, sw: f64, sh: f64) {
+/// Select one representative tiled window ID per Niri column so portrait/landscape policy
+/// resizes every open column (not only the currently focused column) while skipping floating
+/// windows and avoiding duplicate `SetWindowWidth` calls on vertically stacked columns.
+pub fn portrait_policy_target_window_ids(snap: &NiriSnapshot) -> Vec<u64> {
+    let mut ids: Vec<u64> = Vec::new();
+    let mut seen_cols: Vec<(u64, usize, usize)> = Vec::new(); // (ws_id, col_idx, out_idx)
+    for w in &snap.windows {
+        if w.is_floating {
+            continue;
+        }
+        if let (Some(ws_id), Some(col_idx)) = (w.workspace_id, w.col_index) {
+            if let Some(&(_, _, pos)) = seen_cols
+                .iter()
+                .find(|&&(ws, col, _)| ws == ws_id && col == col_idx)
+            {
+                if w.is_focused {
+                    ids[pos] = w.id;
+                }
+                continue;
+            }
+            let pos = ids.len();
+            ids.push(w.id);
+            seen_cols.push((ws_id, col_idx, pos));
+        } else {
+            ids.push(w.id);
+        }
+    }
+    ids
+}
+
+/// Portrait Policy A: expand all tiled columns to full width in portrait, restore `50%` split on landscape return.
+pub fn apply_portrait_policy(
+    snap: &NiriSnapshot,
+    is_portrait: bool,
+    aspect_locked: bool,
+    sw: f64,
+    sh: f64,
+) {
     let base = if is_portrait { 100 } else { 50 };
-    let pct = tb520fu_sys::config::effective_preset_pct(base, aspect_locked, sw, sh);
-    set_column_width_pct(pct);
+    let pct =
+        tb520fu_sys::config::effective_preset_pct_with_gaps(base, aspect_locked, sw, sh, 2, true);
+    let ids = portrait_policy_target_window_ids(snap);
+    if ids.is_empty() {
+        set_column_width_pct(pct);
+    } else {
+        for id in ids {
+            set_window_width_pct(Some(id), pct);
+        }
+    }
+}
+
+/// Find newly opened tiled windows in portrait mode whose initial width is narrower than
+/// the full-width threshold (`< 85%` of logical portrait width).
+pub fn portrait_new_window_ids_to_expand(
+    prev: &NiriSnapshot,
+    next: &NiriSnapshot,
+    is_portrait: bool,
+    sw: f64,
+) -> Vec<u64> {
+    if !is_portrait || sw <= 0.0 {
+        return Vec::new();
+    }
+    let threshold = sw * 0.85;
+    next.windows
+        .iter()
+        .filter(|w| {
+            !w.is_floating
+                && w.tile_width < threshold
+                && !prev.windows.iter().any(|old| old.id == w.id)
+        })
+        .map(|w| w.id)
+        .collect()
+}
+
+/// Expand newly opened tiled windows to full column width when in portrait orientation.
+pub fn expand_new_portrait_windows(
+    prev: &NiriSnapshot,
+    next: &NiriSnapshot,
+    is_portrait: bool,
+    aspect_locked: bool,
+    sw: f64,
+    sh: f64,
+) {
+    let ids = portrait_new_window_ids_to_expand(prev, next, is_portrait, sw);
+    if ids.is_empty() {
+        return;
+    }
+    let pct =
+        tb520fu_sys::config::effective_preset_pct_with_gaps(100, aspect_locked, sw, sh, 2, true);
+    for id in ids {
+        set_window_width_pct(Some(id), pct);
+    }
 }
 
 pub fn query_external_dp() -> Option<ExternalOutput> {
@@ -1141,5 +1262,82 @@ mod tests {
         };
         let (dots, trailing) = snap.workspace_dots("DSI-1");
         assert_eq!((trailing, dots.last().copied()), (301, Some((301, false, true))));
+    }
+
+    #[test]
+    fn portrait_new_window_expands_only_new_narrow_tiled_windows() {
+        let mk = |id: u64, w: f64, floating: bool| WindowInfo {
+            id,
+            title: format!("w{id}"),
+            app_id: "test".into(),
+            workspace_id: Some(1),
+            is_focused: true,
+            is_floating: floating,
+            col_index: Some(1),
+            row_index: Some(1),
+            tile_pos: None,
+            tile_width: w,
+            tile_height: 1400.0,
+        };
+        let prev = NiriSnapshot {
+            windows: vec![mk(1, 419.0, false)],
+            ..Default::default()
+        };
+        let next = NiriSnapshot {
+            windows: vec![
+                mk(1, 419.0, false), // existing narrow window: respect user resize
+                mk(2, 419.0, false), // new narrow tiled window: expand
+                mk(3, 882.0, false), // new already-wide window: skip
+                mk(4, 400.0, true),  // new floating window: skip
+            ],
+            ..Default::default()
+        };
+        assert_eq!(portrait_new_window_ids_to_expand(&prev, &next, true, 920.0), vec![2]);
+        assert!(portrait_new_window_ids_to_expand(&prev, &next, false, 1472.0).is_empty());
+    }
+
+    #[test]
+    fn portrait_policy_targets_all_tiled_columns_and_skips_floating_and_stack_duplicates() {
+        let mk = |id: u64, ws: Option<u64>, col: Option<usize>, focused: bool, floating: bool| WindowInfo {
+            id,
+            title: format!("w{id}"),
+            app_id: "test".into(),
+            workspace_id: ws,
+            is_focused: focused,
+            is_floating: floating,
+            col_index: col,
+            row_index: Some(1),
+            tile_pos: None,
+            tile_width: 681.0,
+            tile_height: 860.0,
+        };
+        let snap = NiriSnapshot {
+            windows: vec![
+                mk(251, Some(1), Some(1), false, false), // unfocused column 1 (e.g. QDReader)
+                mk(252, Some(1), Some(2), false, false), // stack top in column 2
+                mk(253, Some(1), Some(2), true, false),  // focused stack bottom in column 2 -> preferred rep
+                mk(254, Some(1), None, false, true),     // floating window -> skipped
+                mk(255, Some(2), Some(1), false, false), // column 1 on workspace 2 -> included
+            ],
+            ..Default::default()
+        };
+        assert_eq!(portrait_policy_target_window_ids(&snap), vec![251, 253, 255]);
+        assert_eq!(
+            build_dsi_transform_json("90").as_deref(),
+            Some("{\"Output\":{\"output\":\"DSI-1\",\"action\":{\"Transform\":{\"transform\":\"90\"}}}}")
+        );
+        assert_eq!(
+            build_dsi_transform_json("_270").as_deref(),
+            Some("{\"Output\":{\"output\":\"DSI-1\",\"action\":{\"Transform\":{\"transform\":\"270\"}}}}")
+        );
+        assert_eq!(
+            build_dsi_transform_json("normal").as_deref(),
+            Some("{\"Output\":{\"output\":\"DSI-1\",\"action\":{\"Transform\":{\"transform\":\"Normal\"}}}}")
+        );
+        assert_eq!(
+            build_screen_transition_json(DSI_ROTATION_TRANSITION_DELAY_MS),
+            "{\"Action\":{\"DoScreenTransition\":{\"delay_ms\":560}}}"
+        );
+        assert!(build_dsi_transform_json("invalid").is_none());
     }
 }

@@ -23,6 +23,9 @@ use serde::Serialize;
 
 pub const DEFAULT_TELEMETRY_DIR: &str = "/var/log/tb520fu";
 pub const TELEMETRY_SCHEMA_VERSION: u8 = 1;
+/// Minimum valid post-NTP Unix timestamp (`2023-11-14T22:13:20Z`), preventing early-boot
+/// pre-NTP `1970-02-*` Qualcomm RTC epoch records from polluting daily JSONL files.
+pub const MIN_VALID_UNIX_TS: i64 = 1_700_000_000;
 
 const TICK_INTERVAL_MS: u64 = 30_000;
 const FLUSH_BATCH_LINES: usize = 10;
@@ -365,6 +368,9 @@ impl TelemetryLogger {
     }
 
     fn push_record(&mut self, ts: i64, rec: &TelemetryRecord<'_>, force_flush: bool) {
+        if ts < MIN_VALID_UNIX_TS {
+            return;
+        }
         let Ok(line) = serde_json::to_string(rec) else {
             return;
         };
@@ -1121,5 +1127,54 @@ Total transition : 24
         let parsed = parse_proc_stat_cpus(&huge_stat);
         assert_eq!(parsed[0].1, u64::MAX);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_ntp_epoch_timestamps_are_dropped_before_disk_flush() {
+        let dir = std::env::temp_dir().join(format!(
+            "tb520fu-telem-prentp-{}-{}",
+            std::process::id(),
+            boottime_ms()
+        ));
+        let mut logger = TelemetryLogger::with_dir(dir.clone());
+        let pre_ntp_ts = 3_979_615i64; // 1970-02-16
+        let rec = TelemetryRecord {
+            v: TELEMETRY_SCHEMA_VERSION,
+            ts: pre_ntp_ts,
+            dt: 0,
+            ev: "boot",
+            scr: 1,
+            prof: "balanced",
+            hz: 120,
+            hz_flips: 0,
+            pulses: 0,
+            cg_re: 0,
+            med: 0,
+            wd: 0,
+            pen: 0,
+            idle_s: 0,
+            soc: 80,
+            chg: "discharging",
+            bypass: 0,
+            bat_mw: 1800,
+            usb_mw: 0,
+            chg_uah: 0,
+            bl: 512,
+            skin_c: 26.0,
+            cpu_c: 31.0,
+            gpu_irq: 0.0,
+            iris_irq: 0.0,
+            gpu_on: 0,
+            gpu_mhz: 0,
+            c_busy: [0; 4],
+            c_deep: [0; 4],
+            c_mhz: [0; 4],
+            x4_hi: 0,
+            reason: None,
+            top: Vec::new(),
+        };
+        logger.push_record(pre_ntp_ts, &rec, true);
+        assert!(logger.buf.is_empty());
+        assert!(!dir.exists());
     }
 }

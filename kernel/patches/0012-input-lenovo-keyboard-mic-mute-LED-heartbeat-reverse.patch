@@ -1,0 +1,298 @@
+From 48e6d5f77feecfa363dd24a8fc2859fd0da05536 Mon Sep 17 00:00:00 2001
+From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 19:00:00 +0000
+Subject: [PATCH 12/16] input: lenovo-keyboard: mic-mute LED heartbeat, reverse
+ posture hall gating and folded input suppression
+
+---
+ .../misc/lenovo-keyboard/lenovo_keyboard.c    | 152 ++++++++++++++----
+ 1 file changed, 122 insertions(+), 30 deletions(-)
+
+diff --git a/drivers/input/misc/lenovo-keyboard/lenovo_keyboard.c b/drivers/input/misc/lenovo-keyboard/lenovo_keyboard.c
+index ad6473dbb..f48d30660 100644
+--- a/drivers/input/misc/lenovo-keyboard/lenovo_keyboard.c
++++ b/drivers/input/misc/lenovo-keyboard/lenovo_keyboard.c
+@@ -84,6 +84,11 @@ module_param_named(raw, dbg_raw, bool, 0644);
+ 
+ static bool fn_media_keys = true;
+ module_param(fn_media_keys, bool, 0644);
++
++static bool suppress_folded_input = true;
++module_param(suppress_folded_input, bool, 0644);
++MODULE_PARM_DESC(suppress_folded_input,
++		 "Drop keyboard and touchpad input while the MCU reports the folded-back posture");
+ MODULE_PARM_DESC(fn_media_keys,
+ 		 "Map Lenovo Fn hotkeys directly to standard Linux media/desktop keys (default: true)");
+ 
+@@ -220,6 +225,7 @@ struct lenovo_kb_dev {
+ 	bool tp_enabled;
+ 	bool tp_autosleep;
+ 	bool folded;
++	bool lid_closed;
+ 	bool soft_off;
+ 	bool wake_armed;
+ 	u8 kb_version[8];
+@@ -282,9 +288,9 @@ static size_t lenovo_ppp_encode(const u8 *in, size_t len, u8 *out, size_t out_ma
+ 		return 0;
+ 
+ 	/*
+-	 * Match the vendor driver's frame exactly: two leading flag bytes, and
+-	 * only the flag and escape bytes are escaped. Escaping other bytes
+-	 * (< 0x20) is suspected to make the MCU drop the frame.
++	 * Match the vendor PPPFrameEncode() byte for byte: two leading flag
++	 * bytes, and only 0x7e / 0x7d are escaped. The stock UART captures
++	 * contain literal bytes below 0x20, so extra escaping breaks frames.
+ 	 */
+ 	out[pos++] = PPP_FLAG_BYTE;
+ 	out[pos++] = PPP_FLAG_BYTE;
+@@ -305,6 +311,8 @@ static size_t lenovo_ppp_encode(const u8 *in, size_t len, u8 *out, size_t out_ma
+ 		}
+ 	}
+ 
++	if (pos + 1 > out_max)
++		return 0;
+ 	out[pos++] = PPP_FLAG_BYTE;
+ 	return pos;
+ }
+@@ -316,7 +324,7 @@ static size_t lenovo_ppp_encode(const u8 *in, size_t len, u8 *out, size_t out_ma
+  * Frame layout before PPP encoding:
+  *   raw[0]         = random seed (0x00..0x7f)
+  *   raw[1..len]    = cmd[0..len-1]
+- *   raw[len + 1]   = two's complement checksum of cmd[0..len-1]
++ *   raw[len + 1]   = checksum: modular sum of the stuffed bytes (see calc)
+  *   Then raw[1..len+1] is XOR-scrambled with raw[0] via lenovo_scram().
+  */
+ static int lenovo_kb_send_cmd(struct lenovo_kb_dev *kb, const u8 *cmd, size_t len)
+@@ -367,28 +375,37 @@ static int lenovo_kb_send_cmd(struct lenovo_kb_dev *kb, const u8 *cmd, size_t le
+ static int lenovo_kb_set_caps_led(struct lenovo_kb_dev *kb, bool on)
+ {
+ 	const u8 cmd[] = { 0x6a, 0x03, 0x27, 0x01, on ? 1 : 0 };
++	int ret;
+ 
+ 	kb->caps_led = on;
+-	kb->sent_caps = on;
+-	return lenovo_kb_send_cmd(kb, cmd, sizeof(cmd));
++	ret = lenovo_kb_send_cmd(kb, cmd, sizeof(cmd));
++	if (!ret)
++		kb->sent_caps = on;
++	return ret;
+ }
+ 
+ static int lenovo_kb_set_mute_led(struct lenovo_kb_dev *kb, bool on)
+ {
+ 	const u8 cmd[] = { 0x6a, 0x03, 0x28, 0x01, on ? 1 : 0 };
++	int ret;
+ 
+ 	kb->mute_led = on;
+-	kb->sent_mute = on;
+-	return lenovo_kb_send_cmd(kb, cmd, sizeof(cmd));
++	ret = lenovo_kb_send_cmd(kb, cmd, sizeof(cmd));
++	if (!ret)
++		kb->sent_mute = on;
++	return ret;
+ }
+ 
+ static int lenovo_kb_set_micmute_led(struct lenovo_kb_dev *kb, bool on)
+ {
+ 	const u8 cmd[] = { 0x6a, 0x03, 0x29, 0x01, on ? 1 : 0 };
++	int ret;
+ 
+ 	kb->micmute_led = on;
+-	kb->sent_micmute = on;
+-	return lenovo_kb_send_cmd(kb, cmd, sizeof(cmd));
++	ret = lenovo_kb_send_cmd(kb, cmd, sizeof(cmd));
++	if (!ret)
++		kb->sent_micmute = on;
++	return ret;
+ }
+ 
+ static int lenovo_kb_restore_leds(struct lenovo_kb_dev *kb)
+@@ -400,11 +417,15 @@ static int lenovo_kb_restore_leds(struct lenovo_kb_dev *kb)
+ 		kb->mute_led ? 1 : 0,
+ 		kb->micmute_led ? 1 : 0
+ 	};
++	int ret;
+ 
+-	kb->sent_caps = kb->caps_led;
+-	kb->sent_mute = kb->mute_led;
+-	kb->sent_micmute = kb->micmute_led;
+-	return lenovo_kb_send_cmd(kb, cmd, sizeof(cmd));
++	ret = lenovo_kb_send_cmd(kb, cmd, sizeof(cmd));
++	if (!ret) {
++		kb->sent_caps = kb->caps_led;
++		kb->sent_mute = kb->mute_led;
++		kb->sent_micmute = kb->micmute_led;
++	}
++	return ret;
+ }
+ 
+ static int lenovo_kb_set_tp_enable(struct lenovo_kb_dev *kb, bool on)
+@@ -656,18 +677,27 @@ static void lenovo_kb_report_touchpad(struct lenovo_kb_dev *kb,
+ }
+ 
+ /*
+- * Tablet mode: no keyboard attached, or the keyboard is folded behind the
+- * tablet. The keyboard also reports "folded" just before the lid closes;
+- * that is harmless, SW_LID follows and the keyboard reports the typing
+- * posture again when it is woken after the lid opens.
++ * Tablet mode: no keyboard attached, or the keyboard is folded back behind
++ * the tablet with the cover open. The MCU sends the same "reverse" report
++ * (15 03 02 01 00) when the keyboard is folded 360 degrees behind the tablet
++ * and right before the lid closes; the direct cover hall (lid-gpio) separates
++ * "held as a tablet" from "lid closed".
+  */
++static bool lenovo_kb_in_tablet_mode(const struct lenovo_kb_dev *kb)
++{
++	if (!kb->connected)
++		return true;
++
++	return kb->folded && !kb->lid_closed;
++}
++
+ static void lenovo_kb_report_tablet_mode(struct lenovo_kb_dev *kb)
+ {
+ 	if (!kb->lid_input)
+ 		return;
+ 
+ 	input_report_switch(kb->lid_input, SW_TABLET_MODE,
+-			    !kb->connected || kb->folded);
++			    lenovo_kb_in_tablet_mode(kb));
+ 	input_sync(kb->lid_input);
+ }
+ 
+@@ -731,6 +761,21 @@ static void lenovo_kb_handle_frame(struct lenovo_kb_dev *kb, u8 *frame, size_t l
+ 
+ 	lenovo_disscram(seed, payload, payload_len);
+ 
++	/*
++	 * When the keyboard is folded 360 degrees behind the tablet its keys
++	 * and touchpad face away from the user; any report seen in that
++	 * posture is an accidental back-side touch and must not leak out.
++	 */
++	if (suppress_folded_input && kb->folded) {
++		if (payload[0] == REPORT_KEYBOARD ||
++		    payload[0] == REPORT_CUSTOM_KEY ||
++		    payload[0] == REPORT_TOUCHPAD) {
++			dev_dbg(kb->dev, "dropping folded input report 0x%02x\n",
++				payload[0]);
++			return;
++		}
++	}
++
+ 	switch (payload[0]) {
+ 	case REPORT_KEYBOARD:
+ 		/* payload[1] is a length byte; the HID boot report follows it. */
+@@ -751,28 +796,39 @@ static void lenovo_kb_handle_frame(struct lenovo_kb_dev *kb, u8 *frame, size_t l
+ 
+ 	case REPORT_POSTURE:
+ 		/*
+-		 * The vendor driver turns this into KEYBOARD_REVERSE (0x28f)
+-		 * and KEYBOARD_RESTORE (0x28e). It is the keyboard's posture,
+-		 * not a touchpad switch.
++		 * MCU report 15 03 02 01 <posture>. The vendor driver turns it
++		 * into Android key codes 0x28f KEYBOARD_REVERSE (posture 0) and
++		 * 0x28e KEYBOARD_RESTORE (posture 1). Mainline translates it to
++		 * SW_TABLET_MODE, gated by the cover hall so that a closed lid
++		 * is not reported as tablet mode.
+ 		 */
+ 		if (payload_len >= 5) {
+-			kb->folded = !payload[4];
+-			dev_dbg(kb->dev, "posture: %s\n",
+-				kb->folded ? "folded back" : "typing");
+-			lenovo_kb_report_tablet_mode(kb);
++			bool folded = !payload[4];
++
++			if (kb->folded != folded) {
++				kb->folded = folded;
++				dev_dbg(kb->dev, "posture: %s\n",
++					folded ? "folded back" : "typing");
++				if (folded)
++					lenovo_kb_release_all(kb);
++				lenovo_kb_report_tablet_mode(kb);
++			}
+ 		}
+ 		break;
+ 
+ 	case REPORT_ATTACH_INIT:
+ 		/*
+ 		 * Sent about once a second, not only at power-on. The last byte
+-		 * mirrors the LEDs (bit 0 caps, bit 2 mute), so restore only when
+-		 * the MCU has lost them instead of flooding the one-wire bus.
++		 * mirrors the LEDs (bit 0 caps, bit 2 mute, bit 3 mic-mute),
++		 * so restore only when the MCU has lost them instead of
++		 * flooding the one-wire bus.
+ 		 */
+ 		if (payload_len >= 6) {
+-			u8 want = (kb->caps_led ? 0x01 : 0) | (kb->mute_led ? 0x04 : 0);
++			u8 want = (kb->caps_led ? 0x01 : 0) |
++				  (kb->mute_led ? 0x04 : 0) |
++				  (kb->micmute_led ? 0x08 : 0);
+ 
+-			if ((payload[5] & 0x05) == want)
++			if ((payload[5] & 0x0d) == want)
+ 				break;
+ 		}
+ 		/* Do not talk to a keyboard that was just put to sleep. */
+@@ -1030,8 +1086,10 @@ static irqreturn_t lenovo_kb_lid_irq(int irq, void *data)
+ 
+ 	/* Raw value 0 on GPIO 200 means magnetic cover is closed */
+ 	lid_closed = (gpiod_get_raw_value_cansleep(kb->lid_gpio) == 0);
++	kb->lid_closed = lid_closed;
+ 	input_report_switch(kb->lid_input, SW_LID, lid_closed);
+ 	input_sync(kb->lid_input);
++	lenovo_kb_report_tablet_mode(kb);
+ 	pm_wakeup_event(kb->dev, 500);
+ 	return IRQ_HANDLED;
+ }
+@@ -1169,7 +1227,38 @@ static ssize_t soft_power_store(struct device *dev,
+ }
+ static DEVICE_ATTR_RW(soft_power);
+ 
++static ssize_t posture_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	struct lenovo_kb_dev *kb = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", kb->folded ? 1 : 0);
++}
++static DEVICE_ATTR_RO(posture);
++
++static ssize_t lid_closed_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct lenovo_kb_dev *kb = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", kb->lid_closed ? 1 : 0);
++}
++static DEVICE_ATTR_RO(lid_closed);
++
++static ssize_t tablet_mode_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct lenovo_kb_dev *kb = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n",
++			  lenovo_kb_in_tablet_mode(kb) ? 1 : 0);
++}
++static DEVICE_ATTR_RO(tablet_mode);
++
+ static struct attribute *lenovo_kb_attrs[] = {
++	&dev_attr_posture.attr,
++	&dev_attr_lid_closed.attr,
++	&dev_attr_tablet_mode.attr,
+ 	&dev_attr_touchpad_enable.attr,
+ 	&dev_attr_soft_power.attr,
+ 	&dev_attr_caps_led.attr,
+@@ -1325,6 +1414,9 @@ static int lenovo_kb_probe(struct serdev_device *serdev)
+ 	if (IS_ERR(kb->lid_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(kb->lid_gpio),
+ 				     "failed to get lid-gpios\n");
++	if (kb->lid_gpio)
++		kb->lid_closed =
++			(gpiod_get_raw_value_cansleep(kb->lid_gpio) == 0);
+ 
+ 	ret = lenovo_kb_setup_inputs(kb);
+ 	if (ret)
+-- 
+2.98.0
+

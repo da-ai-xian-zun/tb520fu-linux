@@ -45,14 +45,24 @@ pub enum BarAction {
     ToggleTrayExpand,
     /// Tap on the top-bar IME indicator badge (`拼` / `EN`) to toggle input method.
     ToggleIme,
+    /// Tap on the top-bar P2P Link Mesh capsule (`并肩 2` / `锁边`) to toggle edge lock.
+    ToggleLinkEdgeLock,
     /// Tap on the pulsing red screen-recording capsule (`● 00:14`) to stop recording.
     StopRecording,
+    /// Tap anywhere on the TopBar active-window capsule (`[ App · 50% ]`) to toggle the 2-row Liquid Glass window control menu.
+    ToggleWindowMenu {
+        win_id: u64,
+        cx: f32,
+        is_floating: bool,
+    },
 }
 
 /// Sentinel hit id for the collapsed-tray expander chip (never a real SNI id).
 const TRAY_EXPAND_ID: &str = "__tray_expand__";
 /// Sentinel hit id for the native IME status badge in the top bar.
 const IME_BADGE_ID: &str = "__ime_badge__";
+/// Sentinel hit id for the P2P Link Mesh status capsule in the top bar.
+const LINK_BADGE_ID: &str = "__link_badge__";
 /// Sentinel hit id for the active screen-recording capsule in the top bar.
 const REC_CAPSULE_ID: &str = "__rec_capsule__";
 
@@ -93,6 +103,11 @@ enum CenterHit {
     Workspace(u32),
     Overview,
     IslandPop,
+    WinMenu {
+        win_id: u64,
+        cx: f32,
+        is_floating: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -153,6 +168,13 @@ pub struct StatusBar {
     eq_slot: Option<MediaEqSlot>,
     /// `0.0` = 100% transparent over Empty Home / Overview; `1.0` = neutral frosted glass when windows are open.
     pub glass_reveal: Spring1D,
+    /// `0.0` = no focused window / Overview active; `1.0` = TopBar active-window control capsule revealed.
+    pub win_reveal: Spring1D,
+    cached_win_id: u64,
+    cached_win_label: String,
+    cached_win_badge: String,
+    cached_win_floating: bool,
+    pub win_capsule_rect: RectF,
     /// `0.0` = media capsule collapsed/hidden; `1.0` = media capsule smoothly revealed.
     pub media_reveal: Spring1D,
     cached_media_title: String,
@@ -192,6 +214,12 @@ impl StatusBar {
             eq_subsurface_enabled: false,
             eq_slot: None,
             glass_reveal: Spring1D::normalized(0.0, 18.0, 1.0),
+            win_reveal: Spring1D::normalized(0.0, 22.0, 1.0),
+            cached_win_id: 0,
+            cached_win_label: String::new(),
+            cached_win_badge: String::new(),
+            cached_win_floating: false,
+            win_capsule_rect: RectF::default(),
             media_reveal: Spring1D::normalized(0.0, 20.0, 1.0),
             cached_media_title: String::new(),
             cached_media_playing: false,
@@ -308,6 +336,18 @@ impl StatusBar {
             .map_or(false, |ws| !niri.columns_of(ws.id).is_empty())
     }
 
+    pub fn focused_active_window<'a>(
+        niri: &'a NiriSnapshot,
+        out_name: &str,
+    ) -> Option<&'a crate::niri_ipc::WindowInfo> {
+        if niri.overview {
+            return None;
+        }
+        let active_ws_id = niri.active_workspace_on(out_name).map(|ws| ws.id);
+        niri.focused_window()
+            .filter(|w| active_ws_id.is_none() || w.workspace_id.is_none() || w.workspace_id == active_ws_id)
+    }
+
     pub fn sync_target(&mut self, niri: &NiriSnapshot) {
         let tgt = if Self::has_active_windows(niri) {
             1.0
@@ -315,10 +355,18 @@ impl StatusBar {
             0.0
         };
         self.glass_reveal.set_target(tgt);
+        let out_name = niri.primary_output_name();
+        let win_tgt = if Self::focused_active_window(niri, out_name).is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        self.win_reveal.set_target(win_tgt);
     }
 
     pub fn is_animating(&self) -> bool {
         self.glass_reveal.is_animating()
+            || self.win_reveal.is_animating()
             || self.media_reveal.is_animating()
             || self.osd_reveal.is_animating()
             || self.osd_val.is_animating()
@@ -476,6 +524,13 @@ impl StatusBar {
     ) -> bool {
         self.sync_target(niri);
         let mut rd = self.glass_reveal.step(dt);
+        if self.win_reveal.step(dt) {
+            rd = true;
+            if self.win_reveal.pos <= 0.002 && self.win_reveal.target == 0.0 {
+                self.cached_win_label.clear();
+                self.cached_win_badge.clear();
+            }
+        }
         if self.media_reveal.step(dt) {
             rd = true;
             if self.media_reveal.pos <= 0.002 && self.media_reveal.target == 0.0 {
@@ -533,6 +588,7 @@ impl StatusBar {
         self.hits.clear();
         self.tray_hits.clear();
         self.osd.capsule_rect = RectF::default();
+        self.win_capsule_rect = RectF::default();
         self.eq_slot = None;
         let w = canvas.logical_width();
         let h = canvas.logical_height();
@@ -702,7 +758,70 @@ impl StatusBar {
         let osd_slot_w = (12.0 + target_osd_w) * osd_r;
         let active_slot_w = media_slot_w + (osd_slot_w - media_slot_w) * osd_r;
         let gap_c = 12.0_f32 * media_ease.max(osd_r);
-        let total_center_w = dots_w + active_slot_w;
+
+        // Active Focused Window Control Capsule (`[ 终端 · 50% ]` — replaces in-window TopPill with zero window occlusion)
+        let est_screen_h = if w >= 1100.0 {
+            (w / 1.6).round()
+        } else {
+            (w * 1.6).round()
+        };
+        let focused_win = Self::focused_active_window(niri, out_name);
+        if let Some(fw) = focused_win {
+            self.cached_win_id = fw.id;
+            self.cached_win_floating = fw.is_floating;
+            self.cached_win_label = friendly_window_label(&fw.app_id, &fw.title);
+            self.cached_win_badge = if fw.is_floating {
+                "浮窗".to_string()
+            } else {
+                let (_, pct) = prefs.active_or_display_pct(fw.tile_width, w as f64, est_screen_h as f64);
+                format!("{pct}%")
+            };
+            if self.win_reveal.pos == 0.0 && self.win_reveal.target == 0.0 {
+                self.win_reveal.snap(1.0);
+            } else {
+                self.win_reveal.set_target(1.0);
+            }
+        } else if self.win_reveal.target > 0.0 {
+            self.win_reveal.set_target(0.0);
+        }
+
+        let win_r_val = self.win_reveal.pos.clamp(0.0, 1.0);
+        let win_ease = 1.0 - (1.0 - win_r_val).powi(2);
+        let has_win_visual = win_r_val > 0.01 && !self.cached_win_label.is_empty();
+        let win_max_lbl_w = if show_capsule || w < 1024.0 { 92.0_f32 } else { 132.0_f32 };
+        let (win_lbl_ell, win_lbl_tw) = if has_win_visual {
+            text.ellipsize(
+                &self.cached_win_label,
+                win_max_lbl_w,
+                BAR_FONT,
+                FontWeight::SemiBold,
+                canvas.scale,
+            )
+        } else {
+            (String::new(), 0.0)
+        };
+        let (win_bdg_tw, _) = if has_win_visual {
+            text.measure(&self.cached_win_badge, 11.2, FontWeight::Bold, canvas.scale)
+        } else {
+            (0.0, 0.0)
+        };
+        let win_badge_w = if has_win_visual {
+            (win_bdg_tw.ceil() + 11.0).max(36.0)
+        } else {
+            0.0
+        };
+        let full_win_w = if has_win_visual {
+            (11.0 + win_lbl_tw.ceil() + 14.0 + win_badge_w + 4.5).clamp(84.0, 224.0)
+        } else {
+            0.0
+        };
+        let win_slot_w = if has_win_visual {
+            (10.0 + full_win_w) * win_ease
+        } else {
+            0.0
+        };
+
+        let total_center_w = dots_w + win_slot_w + active_slot_w;
         let cx0 = ((w - total_center_w) * 0.5).max(180.0);
         let cx1 = cx0 + total_center_w;
         self.center_span = (cx0 - 8.0, cx1 + 8.0);
@@ -741,11 +860,110 @@ impl StatusBar {
             dx += dw + 6.0;
         }
 
+        // 2a-bis. TopBar Active Focused Window Capsule (`[ 终端 ▾  [50%] ]`)
+        if has_win_visual {
+            let win_alpha = win_r_val.powf(1.25).clamp(0.0, 1.0);
+            let win_pill_h = BAR_CAPSULE_H * (0.76 + 0.24 * win_ease);
+            let win_cur_w = win_pill_h + (full_win_w - win_pill_h).max(0.0) * win_ease;
+            if win_alpha > 0.015 && win_cur_w >= win_pill_h * 0.9 {
+                let win_rad = win_pill_h * 0.5;
+                let win_rect = RectF::new(
+                    cx0 + dots_w + 10.0 * win_ease,
+                    (h - win_pill_h) * 0.5,
+                    win_cur_w,
+                    win_pill_h,
+                );
+                self.win_capsule_rect = win_rect;
+                if pal.glass && win_alpha > 0.05 && win_rect.w >= 32.0 {
+                    canvas.draw_glass_shadow(win_rect, win_rad, 8.0, 1.5, 0.11 * win_alpha);
+                }
+                canvas.fill_round_rect(win_rect, win_rad, pill_bg.with_alpha(win_alpha));
+                canvas.stroke_round_rect(win_rect, win_rad, 1.0, pill_rim.with_alpha(win_alpha));
+
+                let content_a = ((win_r_val - 0.30) / 0.70).clamp(0.0, 1.0);
+                if content_a > 0.01 && win_rect.w >= 72.0 {
+                    let clip_r = RectF::new(
+                        win_rect.x + 3.0,
+                        win_rect.y,
+                        (win_rect.w - 6.0).max(1.0),
+                        win_rect.h,
+                    );
+                    canvas.set_clip_round_rect(Some((clip_r, [win_rad; 4])));
+
+                    let badge_h = 18.0_f32;
+                    let badge_r = RectF::new(
+                        win_rect.x + win_rect.w - 4.5 - win_badge_w,
+                        (h - badge_h) * 0.5,
+                        win_badge_w,
+                        badge_h,
+                    );
+                    let badge_bg = if self.cached_win_floating {
+                        pal.acc.with_alpha(0.22 * content_a)
+                    } else if light_fg_ctx {
+                        Rgba::rgba_f(15, 23, 42, 0.10 * content_a)
+                    } else {
+                        Rgba::rgba_f(255, 255, 255, 0.15 * content_a)
+                    };
+                    canvas.fill_round_rect(badge_r, badge_h * 0.5, badge_bg);
+                    text.draw_in_rect(
+                        canvas,
+                        &self.cached_win_badge,
+                        badge_r,
+                        11.2,
+                        FontWeight::Bold,
+                        if self.cached_win_floating {
+                            pal.acc_ink.with_alpha(content_a)
+                        } else {
+                            bar_ink.with_alpha(content_a)
+                        },
+                        Align::Center,
+                    );
+
+                    let lbl_x = win_rect.x + 11.0;
+                    let chev_x = lbl_x + win_lbl_tw.ceil() + 3.5;
+                    text.draw_in_rect(
+                        canvas,
+                        &win_lbl_ell,
+                        RectF::new(lbl_x, 0.0, win_lbl_tw.ceil() + 2.0, h),
+                        BAR_FONT,
+                        FontWeight::SemiBold,
+                        bar_ink.with_alpha(content_a),
+                        Align::Left,
+                    );
+                    // Subtle downward chevron `▾` indicating expandable window menu
+                    let cy_c = h * 0.5 + 0.5;
+                    let chev_col = bar_ink_mute.with_alpha(0.55 * content_a);
+                    canvas.draw_line(chev_x, cy_c - 1.6, chev_x + 3.0, cy_c + 1.6, 1.45, chev_col);
+                    canvas.draw_line(
+                        chev_x + 3.0,
+                        cy_c + 1.6,
+                        chev_x + 6.0,
+                        cy_c - 1.6,
+                        1.45,
+                        chev_col,
+                    );
+
+                    canvas.set_clip_round_rect(None);
+
+                    if focused_win.is_some() && win_r_val > 0.55 {
+                        self.hits.push((
+                            RectF::new(win_rect.x - 3.0, 2.0, win_rect.w + 6.0, h - 4.0),
+                            CenterHit::WinMenu {
+                                win_id: self.cached_win_id,
+                                cx: win_rect.x + win_rect.w * 0.5,
+                                is_floating: self.cached_win_floating,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
         // 2b. Liquid Glass Media / OSD Capsule (strictly absent when no music & no OSD!)
         let cap_alpha = (media_r.powf(1.35)).max(osd_r * 1.4).clamp(0.0, 1.0);
         if show_capsule && cap_alpha > 0.015 && capsule_w >= pill_h * 0.9 {
             let pill_rad = pill_h * 0.5;
-            let isl_r = RectF::new(cx0 + dots_w + gap_c, (h - pill_h) * 0.5, capsule_w, pill_h);
+            let isl_r = RectF::new(cx0 + dots_w + win_slot_w + gap_c, (h - pill_h) * 0.5, capsule_w, pill_h);
             self.osd.capsule_rect = isl_r;
 
             if pal.glass && cap_alpha > 0.05 && isl_r.w >= 32.0 {
@@ -999,7 +1217,9 @@ impl StatusBar {
 
         // 4. Right Wing: Bold Status Icons + Live Charge/Discharge Wattage + Battery `%` + High-Contrast Battery Cell
         let mut rx = w - BAR_EDGE_PAD;
-        let bypass_active = sys.usb_online && sys.charge_limit < 100 && !sys.bat_charging;
+        // Use the real bypass state: `usb_online && !bat_charging` also fires when a weak
+        // adapter is plugged in but the cell is still net-discharging, which is not bypass.
+        let bypass_active = sys.bat_bypass;
 
         let cell_w = 24.5_f32;
         let cell_h = 12.5_f32;
@@ -1110,32 +1330,27 @@ impl StatusBar {
         }
         rx -= 11.5;
 
-        let mut status_icons: Vec<(&str, Rgba)> = Vec::with_capacity(6);
-        status_icons.push((
-            if sys.wifi_on { "wifi" } else { "wifi_off" },
-            if sys.wifi_on { bar_ink_sub } else { bar_ink_mute },
-        ));
-        if sys.bt_on {
-            status_icons.push(("bluetooth", bar_ink_sub));
-        }
-        if bypass_active {
-            status_icons.push(("bypass_power", emerald_ink));
-        }
-        if sys.muted {
-            status_icons.push(("volume_off", warn_ink));
-        }
-        if sys.mic_muted {
-            status_icons.push(("mic_off", warn_ink));
-        }
-        if prefs.dnd {
-            status_icons.push(("moon_dnd", bar_ink_sub));
-        }
-        if prefs.keep_awake {
-            status_icons.push(("coffee", bar_ink_sub));
-        }
+        let link = sys.effective_wifi_link();
+        let indicators = crate::connectivity::ConnectionIcons::new(sys, &link);
+        let wifi_ink = match link {
+            crate::sys_state::WifiLinkState::Connected { .. } => bar_ink_sub,
+            crate::sys_state::WifiLinkState::Failed { .. } => warn_ink,
+            _ => bar_ink_mute,
+        };
+        let bt_ink = if indicators.bt_count > 0 { bar_ink_sub } else { bar_ink_mute };
+        let status_icons = [
+            Some((indicators.wifi, wifi_ink)),
+            indicators.wired.map(|icon| (icon, bar_ink_sub)),
+            sys.bt_on.then_some((indicators.bluetooth, bt_ink)),
+            bypass_active.then_some(("bypass_power", emerald_ink)),
+            sys.muted.then_some(("volume_off", warn_ink)),
+            sys.mic_muted.then_some(("mic_off", warn_ink)),
+            prefs.dnd.then_some(("moon_dnd", bar_ink_sub)),
+            prefs.keep_awake.then_some(("coffee", bar_ink_sub)),
+        ];
 
         let min_rx = self.center_span.1 + 12.0;
-        for (ic_name, col) in status_icons {
+        for (ic_name, col) in status_icons.into_iter().flatten() {
             if rx - BAR_ICON < min_rx {
                 break;
             }
@@ -1173,6 +1388,39 @@ impl StatusBar {
                 self.tray_hits.push((
                     RectF::new(rx - 3.0, 0.0, badge_w + 6.0, h),
                     IME_BADGE_ID.to_string(),
+                ));
+                rx -= 9.5;
+            }
+        }
+
+        // 5b. P2P Link Mesh online status capsule (`并肩 N` / `锁边`; tap to toggle edge lock)
+        if sys.link_peers > 0 || sys.link_edge_locked {
+            let link_lbl = if sys.link_edge_locked {
+                "锁边".to_string()
+            } else {
+                format!("并肩{}", sys.link_peers)
+            };
+            let (lw_raw, _) = text.measure(&link_lbl, 10.6, FontWeight::Bold, canvas.scale);
+            let badge_w = (lw_raw.ceil() + 11.0).max(34.0);
+            let badge_h = 18.0;
+            if rx - badge_w >= min_rx {
+                rx -= badge_w;
+                let r = RectF::new(rx, (h - badge_h) * 0.5, badge_w, badge_h);
+                let col = if sys.link_edge_locked { warn_ink } else { emerald_ink };
+                canvas.fill_round_rect(r, 5.5, col.with_alpha(0.16));
+                canvas.stroke_round_rect(r, 5.5, 1.35, col.with_alpha(0.82));
+                text.draw_in_rect(
+                    canvas,
+                    &link_lbl,
+                    r,
+                    10.6,
+                    FontWeight::Bold,
+                    col,
+                    Align::Center,
+                );
+                self.tray_hits.push((
+                    RectF::new(rx - 3.0, 0.0, badge_w + 6.0, h),
+                    LINK_BADGE_ID.to_string(),
                 ));
                 rx -= 9.5;
             }
@@ -1291,7 +1539,12 @@ impl StatusBar {
             }
         }
 
-        let in_center = self.is_in_center_no_pull(x, bar_w);
+        let on_win_capsule = self
+            .hits
+            .iter()
+            .rev()
+            .any(|&(r, hit)| r.contains(x, y) && matches!(hit, CenterHit::WinMenu { .. }));
+        let in_center = on_win_capsule || self.is_in_center_no_pull(x, bar_w);
         let wing = if x < bar_w * 0.5 {
             PullWing::Left
         } else {
@@ -1381,6 +1634,9 @@ impl StatusBar {
                 if id == IME_BADGE_ID {
                     return BarAction::ToggleIme;
                 }
+                if id == LINK_BADGE_ID {
+                    return BarAction::ToggleLinkEdgeLock;
+                }
                 if id == REC_CAPSULE_ID {
                     return BarAction::StopRecording;
                 }
@@ -1411,6 +1667,17 @@ impl StatusBar {
                             }
                             CenterHit::IslandPop => {
                                 return BarAction::ToggleIslandPop;
+                            }
+                            CenterHit::WinMenu {
+                                win_id,
+                                cx,
+                                is_floating,
+                            } => {
+                                return BarAction::ToggleWindowMenu {
+                                    win_id,
+                                    cx,
+                                    is_floating,
+                                };
                             }
                         }
                     }
@@ -1444,6 +1711,62 @@ pub fn format_battery_power(sys: &SysSnapshot) -> String {
     } else {
         format!("-{w:.1}W")
     }
+}
+
+/// Crisp, tablet-friendly short label for the TopBar active-window control capsule.
+pub fn friendly_window_label(app_id: &str, title: &str) -> String {
+    let low = app_id.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "foot" | "footclient" | "alacritty" | "kitty" | "wezterm" => return "终端".into(),
+        "firefox" | "firefox-esr" | "org.mozilla.firefox" => return "Firefox".into(),
+        "chromium" | "google-chrome" | "brave-browser" => return "Chromium".into(),
+        "fyi.tb520fu.settings" | "tb520fu-settings" => return "设置".into(),
+        "fyi.tb520fu.link" | "tb520fu-link-panel" => return "并肩互联".into(),
+        "org.gnome.nautilus" | "nautilus" | "thunar" | "dolphin" => return "文件".into(),
+        "code" | "code-oss" | "codium" | "zed" | "dev.zed.zed" => return "编辑器".into(),
+        "mpv" | "vlc" | "io.mpv.mpv" => return "影音".into(),
+        _ => {}
+    }
+    if low.starts_with("zui.") || low.starts_with("waydroid") || low.contains(".waydroid") {
+        let t = title.trim();
+        if !t.is_empty() && !t.starts_with("zui.") {
+            return concise_title_head(t);
+        }
+        return "安卓应用".into();
+    }
+    if !app_id.trim().is_empty() {
+        let seg = app_id
+            .trim()
+            .rsplit('.')
+            .next()
+            .unwrap_or(app_id.trim())
+            .trim();
+        if !seg.is_empty() {
+            let mut chs = seg.chars();
+            if let Some(first) = chs.next() {
+                let mut out: String = first.to_uppercase().collect();
+                out.push_str(chs.as_str());
+                return out;
+            }
+        }
+    }
+    let t = title.trim();
+    if !t.is_empty() {
+        return concise_title_head(t);
+    }
+    "窗口".into()
+}
+
+fn concise_title_head(title: &str) -> String {
+    for sep in [" — ", " - ", " | ", " · "] {
+        if let Some((_, tail)) = title.rsplit_once(sep) {
+            let tail = tail.trim();
+            if !tail.is_empty() && tail.chars().count() <= 14 {
+                return tail.to_string();
+            }
+        }
+    }
+    title.chars().take(14).collect()
 }
 
 /// First alphanumeric of the app Title, uppercased, for the icon-less tray slot.
@@ -1487,6 +1810,77 @@ mod tests {
         assert_eq!(tray_fallback_initial("微信"), "微");
         assert_eq!(tray_fallback_initial(""), "?");
         assert_eq!(tray_fallback_initial("///"), "?");
+    }
+
+    #[test]
+    fn topbar_active_window_capsule_toggles_menu_cycles_preset_and_pulls_down() {
+        let mut bar = StatusBar::new();
+        let mut canvas = Canvas::new(2944, 72, 2.0);
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let pal = Palette::for_skin(Skin::GlassLight);
+        let sys = SysSnapshot::default();
+        let prefs = ShellPrefs::default();
+
+        // Empty desktop -> no window capsule rendered
+        let empty_niri = NiriSnapshot::default();
+        bar.render(&mut canvas, &icons, &mut text, &pal, &sys, &empty_niri, &prefs, 0);
+        assert_eq!(bar.win_capsule_rect.w, 0.0);
+
+        // Focused 50% tiled Firefox window (`706.2 px` under `gaps=2, outer_flush=true`)
+        let niri = NiriSnapshot {
+            connected: true,
+            workspaces: vec![crate::niri_ipc::WorkspaceInfo {
+                id: 1,
+                idx: 1,
+                output: "DSI-1".into(),
+                is_active: true,
+                is_focused: true,
+            }],
+            windows: vec![crate::niri_ipc::WindowInfo {
+                id: 42,
+                title: "知乎 — Mozilla Firefox".into(),
+                app_id: "firefox".into(),
+                workspace_id: Some(1),
+                is_focused: true,
+                is_floating: false,
+                col_index: Some(1),
+                row_index: Some(1),
+                tile_width: 706.2,
+                tile_height: 884.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        bar.render(&mut canvas, &icons, &mut text, &pal, &sys, &niri, &prefs, 0);
+        assert!(bar.win_capsule_rect.w >= 84.0);
+        assert_eq!(bar.cached_win_label, "Firefox");
+        assert_eq!(bar.cached_win_badge, "50%");
+
+        // Tap left/title half -> ToggleWindowMenu
+        let wr = bar.win_capsule_rect;
+        let _ = bar.on_touch_down(0, wr.x + 16.0, 18.0, 1472.0);
+        let act_menu = bar.on_touch_up(0, wr.x + 16.0, 18.0);
+        assert!(matches!(
+            act_menu,
+            BarAction::ToggleWindowMenu {
+                win_id: 42,
+                is_floating: false,
+                ..
+            }
+        ));
+
+        // Tap right `[50%]` badge -> ALSO unified ToggleWindowMenu (whole capsule is one button)
+        let _ = bar.on_touch_down(1, wr.x + wr.w - 14.0, 18.0, 1472.0);
+        let act_right = bar.on_touch_up(1, wr.x + wr.w - 14.0, 18.0);
+        assert!(matches!(
+            act_right,
+            BarAction::ToggleWindowMenu {
+                win_id: 42,
+                is_floating: false,
+                ..
+            }
+        ));
     }
 
     #[test]

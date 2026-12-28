@@ -3,6 +3,7 @@
 pub mod bridge;
 pub mod ctl;
 pub mod discovery;
+pub mod dualpath;
 pub mod packet;
 pub mod peer;
 pub mod tls;

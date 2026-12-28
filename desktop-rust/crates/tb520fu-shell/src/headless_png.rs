@@ -51,8 +51,22 @@ pub fn run_headless_png(out_path: &str, args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    if matches!(scene, "console-wifi-light" | "ime-popup-light") {
-        skin = Skin::GlassLight;
+    if matches!(scene, "widgets-showcase" | "widgets-showcase-light") {
+        let skin = if scene == "widgets-showcase-light" {
+            Skin::GlassLight
+        } else {
+            Skin::GlassDark
+        };
+        let mut canvas = Canvas::new(pw, ph, scale);
+        canvas.set_screen_context(0.0, 0.0, sw as f32, sh as f32);
+        showcase::draw(&mut canvas, &Palette::for_skin(skin));
+        return canvas.save_png(out_path);
+    }
+    match scene {
+        "console-wifi-light" | "ime-popup-light" | "stylus-tools-light" | "clip-popup-light"
+        | "annot-light" => skin = Skin::GlassLight,
+        "stylus-tools-dark" | "clip-popup-dark" | "annot-dark" => skin = Skin::GlassDark,
+        _ => {}
     }
 
     let pal = Palette::for_skin(skin);
@@ -70,6 +84,7 @@ pub fn run_headless_png(out_path: &str, args: &[String]) -> Result<(), String> {
         date_long: "11月14日 星期六".into(),
         bat_pct: 84,
         bat_charging: true,
+        bat_bypass: false,
         usb_online: true,
         bat_watts: 22.5,
         bat_temp_c: 31.4,
@@ -88,8 +103,13 @@ pub fn run_headless_png(out_path: &str, args: &[String]) -> Result<(), String> {
         muted: false,
         mic_muted: false,
         wifi_on: true,
+        wifi_link: crate::sys_state::WifiLinkState::Connected {
+            ssid: "YogaPad-5G".into(),
+            signal: 92,
+        },
         wifi_ssid: "YogaPad-5G".into(),
         wifi_signal: 92,
+        wired_link: crate::sys_state::WiredLinkState::Disconnected,
         wifi_list: vec![
             WifiNetwork {
                 ssid: "YogaPad-5G".into(),
@@ -152,6 +172,8 @@ pub fn run_headless_png(out_path: &str, args: &[String]) -> Result<(), String> {
         media_title: "Clair de Lune".into(),
         media_artist: "Claude Debussy".into(),
         screen_recording: false,
+        link_peers: 2,
+        link_edge_locked: false,
     };
 
     if scene == "console-empty" {
@@ -270,7 +292,7 @@ pub fn run_headless_png(out_path: &str, args: &[String]) -> Result<(), String> {
         let mut osk = OskState::new(sw, sh);
         let mut osk_ren = OskRenderer::new();
         let mut osk_sub = Canvas::new(64, 64, scale);
-        lock.enter_lock(&mut osk, false);
+        lock.enter_lock(&mut osk);
         lock.render(
             &mut desktop,
             &icons,
@@ -289,7 +311,7 @@ pub fn run_headless_png(out_path: &str, args: &[String]) -> Result<(), String> {
         let mut osk = OskState::new(sw, sh);
         let mut osk_ren = OskRenderer::new();
         let mut osk_sub = Canvas::new(64, 64, scale);
-        lock.enter_lock(&mut osk, false);
+        lock.enter_lock(&mut osk);
         lock.open_auth_stage(&mut osk, true);
         lock.auth_reveal.snap(1.0);
         osk.slide_y.snap(0.0);
@@ -307,48 +329,8 @@ pub fn run_headless_png(out_path: &str, args: &[String]) -> Result<(), String> {
         );
         return desktop.save_png(out_path);
     }
-    if scene == "standby" {
-        let mut lock = Lockscreen::new_session_lock(None);
-        let mut osk = OskState::new(sw, sh);
-        let mut osk_ren = OskRenderer::new();
-        let mut osk_sub = Canvas::new(64, 64, scale);
-        lock.enter_lock(&mut osk, true);
-        lock.render(
-            &mut desktop,
-            &icons,
-            &mut text,
-            &pal,
-            &sys,
-            &notifs,
-            &mut osk,
-            &mut osk_ren,
-            &mut osk_sub,
-        );
-        return desktop.save_png(out_path);
-    }
-    if scene == "standby-frame" {
-        let mut lock = Lockscreen::new_session_lock(None);
-        let mut osk = OskState::new(sw, sh);
-        let mut osk_ren = OskRenderer::new();
-        let mut osk_sub = Canvas::new(64, 64, scale);
-        lock.enter_lock(&mut osk, true);
-        lock.set_standby_page(1);
-        lock.page_spring.snap(1.0);
-        lock.render(
-            &mut desktop,
-            &icons,
-            &mut text,
-            &pal,
-            &sys,
-            &notifs,
-            &mut osk,
-            &mut osk_ren,
-            &mut osk_sub,
-        );
-        return desktop.save_png(out_path);
-    }
-    if scene == "annot" {
-        let mut tools = CompanionTools::new();
+    if matches!(scene, "annot" | "annot-dark" | "annot-light") {
+        let mut tools = CompanionTools::in_memory();
         tools.annot_open = true;
         tools.annot_items.push(AnnotItem::Pen(InkStroke {
             color: Rgba::hex(0xff453a),
@@ -360,6 +342,14 @@ pub fn run_headless_png(out_path: &str, args: &[String]) -> Result<(), String> {
                 StrokePt { x: 840.0, y: 250.0, pressure: 0.6 },
             ],
         }));
+        tools.annot_items.push(AnnotItem::Arrow {
+            x0: 710.0, y0: 480.0, x1: 842.0, y1: 282.0,
+            color: pal.acc, width: 5.0,
+        });
+        tools.annot_items.push(AnnotItem::Rect {
+            rect: RectF::new(352.0, 204.0, 550.0, 156.0),
+            color: pal.ink, width: 3.0,
+        });
         tools.render(&mut desktop, &icons, &mut text, &pal, &sys, &niri, &prefs);
         return desktop.save_png(out_path);
     }
@@ -441,8 +431,30 @@ pub fn run_headless_png(out_path: &str, args: &[String]) -> Result<(), String> {
     }
 
     // Companion Tools (Window Pill Menu + Media Popup / QuickNote)
-    let mut tools = CompanionTools::new();
-    if scene == "island-quicknote" {
+    let mut tools = CompanionTools::in_memory();
+    if matches!(scene, "stylus-tools" | "stylus-tools-light" | "stylus-tools-dark") {
+        prefs.pen_orb = true;
+        prefs.live_captions = true;
+        tools.orb_expanded = true;
+        tools.note_open = true;
+        tools.note_focused = true;
+        tools.note_text = "周末行程\n周六  09:30  美术馆\n周日  14:00  中心公园\n集合地点  ".into();
+        tools.note_ime_preedit = "bei men".into();
+        tools.caption_history.push_back("沿着河岸向北走，过桥之后右转。".into());
+        tools.caption_partial = "前方就是美术馆".into();
+    } else if matches!(scene, "clip-popup" | "clip-popup-light" | "clip-popup-dark") {
+        let history = &mut tools.clip_popup;
+        for line in ["新建画板", "周六 09:30", "雨后，窗外的树叶映着细碎的光。", "美术馆北门", "今日行程\n美术馆 · 中心公园"] {
+            history.push_text(line.into());
+        }
+        let mut preview = Canvas::new(320, 200, 1.0);
+        preview.clear(pal.mat);
+        preview.draw_wallpaper_background(RectF::new(0.0, 0.0, 320.0, 200.0), 1.0);
+        history.push_png_with_origin(preview.encode_png_bytes()?, true);
+        history.push_text_with_origin("周末摄影展 · 城市的光影".into(), true);
+        history.push_text("14:00  中心公园".into());
+        history.toggle();
+    } else if scene == "island-quicknote" {
         tools.island_open = true;
         tools.sync_island(&sys);
         tools.island_reveal.snap(1.0);
@@ -621,3 +633,287 @@ pub fn run_headless_png(out_path: &str, args: &[String]) -> Result<(), String> {
     desktop.save_png(out_path)
 }
 
+mod showcase {
+    use super::{Canvas, IconSet, Palette, RectF, TextEngine};
+    use tb520fu_ui::text::{Align, FontWeight};
+    use tb520fu_ui::widgets::{
+        draw_origin_pill_slider, ExpandableHeroCard, HitTable, InlineTextField, KineticScroll, ListRowItem,
+        PopoverCard, QuickTileOrb, RowLeading, RowTrailing, SegmentedTabs, TileState, ToggleSwitch, UiScope,
+        WidgetTextCache,
+    };
+
+    type Ui<'a> = UiScope<'a, u8>;
+
+    pub(super) fn draw(canvas: &mut Canvas, pal: &Palette) {
+        let screen = RectF::new(0.0, 0.0, canvas.logical_width(), canvas.logical_height());
+        canvas.clear(pal.mat);
+        canvas.draw_wallpaper_background(screen, 1.0);
+        canvas.fill_rect(screen, pal.mat.with_alpha(0.78));
+        let icons = IconSet::new();
+        let mut text = TextEngine::new();
+        let mut hits = HitTable::new();
+        let mut cache = WidgetTextCache::default();
+        let mut ui = UiScope::new(canvas, &icons, &mut text, pal, &mut hits, 1.0).with_text_cache(&mut cache);
+
+        let mut page = screen.pad(56.0, 44.0);
+        let mut top = page.cut_top(52.0, 28.0);
+        let search = top.cut_right(286.0, 32.0);
+        ui.inline_text_field(
+            search,
+            InlineTextField {
+                icon: Some("search"),
+                placeholder: "搜索",
+                value: "",
+                cursor: 0,
+                preedit: None,
+                focused: false,
+                hit: Some(1),
+                clear_hit: Some(2),
+            },
+        );
+        let title = top.cut_left(154.0, 16.0);
+        ui.text.draw_in_rect(ui.canvas, "控制中心", title, 34.0, FontWeight::Bold, pal.ink, Align::Left);
+        ui.text.draw_in_rect(ui.canvas, "14:36", top, 21.0, FontWeight::Medium, pal.ink3, Align::Left);
+
+        icon_strip(&mut ui, page.cut_bottom(102.0, 24.0));
+        quick_controls(&mut ui, page.grid_cell(3, 1, 0, 0, 24.0, 0.0));
+        connections(&mut ui, page.grid_cell(3, 1, 1, 0, 24.0, 0.0));
+        settings(&mut ui, page.grid_cell(3, 1, 2, 0, 24.0, 0.0));
+    }
+
+    fn icon_strip(ui: &mut Ui<'_>, bounds: RectF) {
+        let names = [
+            "wifi_idle",
+            "wifi_1",
+            "wifi_2",
+            "wifi_3",
+            "wifi_connecting",
+            "wifi_alert",
+            "ethernet",
+            "usb_tether",
+            "bluetooth_idle",
+            "bluetooth_connected",
+            "info",
+            "battery_charging",
+            "sliders",
+            "link_mesh",
+            "display",
+            "keyboard_pogo",
+        ];
+        ui.canvas.fill_glass_panel(bounds, 28.0, ui.pal, 1.0);
+        let rail = bounds.pad(20.0, 0.0);
+        for (i, name) in names.iter().enumerate() {
+            let cell = rail.grid_cell(names.len(), 1, i, 0, 0.0, 0.0);
+            let color = if *name == "wifi_alert" { ui.pal.danger } else { ui.pal.icon };
+            ui.icons.draw(ui.canvas, name, cell.align_box(28.0, 28.0, 0.5, 0.5), color, 2.0);
+        }
+    }
+
+    fn heading(ui: &mut Ui<'_>, rect: RectF, label: &str) {
+        ui.text.draw_in_rect(ui.canvas, label, rect, 18.0, FontWeight::Bold, ui.pal.ink, Align::Left);
+    }
+
+    fn quick_controls(ui: &mut Ui<'_>, bounds: RectF) {
+        let pal = ui.pal;
+        ui.canvas.fill_glass_panel(bounds, 28.0, pal, 1.0);
+        let mut body = bounds.pad(20.0, 20.0);
+        let title = body.cut_top(32.0, 18.0);
+        heading(ui, title, "快捷控制");
+        ui.icons.draw(ui.canvas, "sliders", title.align_box(23.0, 23.0, 1.0, 0.5), pal.icon2, 2.0);
+        let grid = body.cut_top(182.0, 24.0);
+        let tiles = [
+            (TileState::Active, "wifi_3", "无线局域网", "已连接", Some(10)),
+            (TileState::Connecting, "link_mesh", "互联", "连接中", Some(11)),
+            (TileState::Off, "moon_dnd", "勿扰", "已关闭", None),
+            (TileState::Disabled, "display", "投屏", "不可用", None),
+        ];
+        for (i, (state, icon, title, status, secondary_hit)) in tiles.into_iter().enumerate() {
+            let rect = grid.grid_cell(2, 2, i % 2, i / 2, 12.0, 12.0);
+            ui.quick_tile_orb(
+                rect,
+                QuickTileOrb {
+                    state,
+                    icon,
+                    title,
+                    status: Some(status),
+                    primary_hit: Some(4 + i as u8),
+                    secondary_hit,
+                },
+            );
+        }
+        for (icon, label, value, frac, hit) in
+            [("sun", "亮度", "68%", 0.68, 12), ("sound", "音量", "42%", 0.42, 13)]
+        {
+            let rect = body.cut_top(56.0, 12.0);
+            draw_origin_pill_slider(ui.canvas, ui.icons, ui.text, pal, rect, frac, icon, label, value, ui.u);
+            ui.register_hit(rect, hit);
+        }
+        let mut auto = body.cut_top(48.0, 20.0);
+        ui.toggle_switch(
+            auto.cut_right(48.0, 12.0),
+            ToggleSwitch { on: true, anim_t: 1.0, disabled: false, hit: Some(14) },
+        );
+        ui.text.draw_in_rect(ui.canvas, "自动亮度", auto, 15.0, FontWeight::SemiBold, pal.ink, Align::Left);
+        let tabs = body.cut_bottom(48.0, 8.0);
+        heading(ui, body, "电源模式");
+        ui.segmented_tabs(
+            tabs,
+            SegmentedTabs { segments: &[("节能", 15), ("均衡", 16), ("性能", 17)], active_pos: 1.0 },
+        );
+    }
+
+    fn connections(ui: &mut Ui<'_>, mut column: RectF) {
+        let wifi = column.cut_top(362.0, 20.0);
+        ui.expandable_hero_card(
+            wifi,
+            ExpandableHeroCard {
+                icon: "wifi_3",
+                title: "无线局域网",
+                status: "已连接",
+                expand_t: 1.0,
+                header_hit: Some(20),
+                switch: Some(ToggleSwitch { on: true, anim_t: 1.0, disabled: false, hit: Some(21) }),
+            },
+            |ui, body| {
+                let mut content = body.pad_edges(0.0, 8.0, 12.0, 8.0);
+                let mut connected = ListRowItem::new("Studio 5G", Some(22));
+                connected.leading = Some(RowLeading::Icon("wifi_3"));
+                connected.trailing = RowTrailing::Check { checked: true };
+                connected.pressed = true;
+                ui.list_row_item(content.cut_top(56.0, 10.0), connected);
+                let section = content.cut_top(36.0, 6.0).pad(14.0, 0.0);
+                ui.text.draw_in_rect(
+                    ui.canvas,
+                    "可用网络",
+                    section,
+                    13.5,
+                    FontWeight::Medium,
+                    ui.pal.ink3,
+                    Align::Left,
+                );
+                let networks = [
+                    ("客厅", "wifi_3"),
+                    ("书房", "wifi_2"),
+                    ("访客", "wifi_1"),
+                    ("走廊", "wifi_2"),
+                    ("花园", "wifi_1"),
+                ];
+                let row_h = content.h / 3.0;
+                let scroll = KineticScroll::new(row_h * networks.len() as f32, content.h, ui.u);
+                ui.with_clip(content, [0.0; 4], |ui| {
+                    for (i, (name, icon)) in networks.into_iter().enumerate() {
+                        let rect = RectF::new(
+                            content.x,
+                            content.y + i as f32 * row_h - scroll.offset(),
+                            content.w,
+                            row_h,
+                        );
+                        let mut row = ListRowItem::new(name, Some(23 + i as u8));
+                        row.leading = Some(RowLeading::Icon(icon));
+                        row.trailing = RowTrailing::Chevron { value: "" };
+                        ui.list_row_item(rect, row);
+                    }
+                    let track = content.align_box(3.0, content.h, 1.0, 0.5);
+                    if let Some(thumb) = scroll.thumb_rect(track, 24.0) {
+                        ui.canvas.fill_round_rect(thumb, 1.5, ui.pal.ink2.with_alpha(0.65));
+                    }
+                });
+            },
+        );
+
+        ui.expandable_hero_card(
+            column,
+            ExpandableHeroCard {
+                icon: "bluetooth_connected",
+                title: "蓝牙",
+                status: "2",
+                expand_t: 1.0,
+                header_hit: Some(30),
+                switch: None,
+            },
+            |ui, body| {
+                let mut rows = body.pad_edges(0.0, 8.0, 8.0, 8.0);
+                for (name, icon, battery, hit) in
+                    [("耳机", "headphones", "82%", 31), ("键盘", "keyboard_pogo", "64%", 32)]
+                {
+                    let mut row = ListRowItem::new(name, Some(hit));
+                    row.leading = Some(RowLeading::Icon(icon));
+                    row.trailing = RowTrailing::Text(battery);
+                    ui.list_row_item(rows.cut_top(56.0, 0.0), row);
+                }
+                let mut mouse = ListRowItem::new("鼠标", Some(33));
+                mouse.leading = Some(RowLeading::Icon("mouse"));
+                mouse.trailing = RowTrailing::PillButton { label: "连接", hit: 34 };
+                ui.list_row_item(rows, mouse);
+            },
+        );
+    }
+
+    fn settings(ui: &mut Ui<'_>, column: RectF) {
+        let mut anchor = RectF::default();
+        ui.expandable_hero_card(
+            column,
+            ExpandableHeroCard {
+                icon: "settings",
+                title: "系统设置",
+                status: "",
+                expand_t: 1.0,
+                header_hit: Some(40),
+                switch: None,
+            },
+            |ui, body| {
+                let mut rows = body.pad_edges(2.0, 8.0, 12.0, 8.0);
+                let input = rows.cut_top(50.0, 18.0).pad(8.0, 0.0);
+                ui.inline_text_field(
+                    input,
+                    InlineTextField {
+                        icon: Some("search"),
+                        placeholder: "搜索",
+                        value: "显示",
+                        cursor: "显示".len(),
+                        preedit: Some("qi"),
+                        focused: true,
+                        hit: Some(41),
+                        clear_hit: Some(42),
+                    },
+                );
+                let mut screen = ListRowItem::new("显示器", Some(43));
+                screen.leading = Some(RowLeading::Icon("display"));
+                screen.subtitle = Some("2944 × 1840");
+                screen.trailing = RowTrailing::Chevron { value: "" };
+                ui.list_row_item(rows.cut_top(68.0, 0.0), screen);
+                let mut dark = ListRowItem::new("深色模式", Some(44));
+                dark.leading = Some(RowLeading::Icon("theme"));
+                dark.trailing = RowTrailing::Switch {
+                    on: !ui.pal.light,
+                    anim_t: if ui.pal.light { 0.0 } else { 1.0 },
+                    toggle_hit: Some(45),
+                };
+                ui.list_row_item(rows.cut_top(64.0, 0.0), dark);
+                anchor = rows.cut_top(64.0, 0.0);
+                let mut hz = ListRowItem::new("刷新率", Some(46));
+                hz.leading = Some(RowLeading::Icon("refresh_hz"));
+                hz.trailing = RowTrailing::Chevron { value: "120 Hz" };
+                ui.list_row_item(anchor, hz);
+                for (title, icon, hit) in
+                    [("护眼模式", "eye", 47), ("屏幕旋转", "rotate", 48), ("字体", "sliders", 49)]
+                {
+                    let mut row = ListRowItem::new(title, Some(hit));
+                    row.leading = Some(RowLeading::Icon(icon));
+                    row.trailing = RowTrailing::Chevron { value: "" };
+                    ui.list_row_item(rows.cut_top(64.0, 0.0), row);
+                }
+                let mut status = ListRowItem::new("系统更新", Some(50));
+                status.leading = Some(RowLeading::Dot(ui.pal.ok));
+                status.trailing = RowTrailing::Text("已更新");
+                ui.list_row_item(rows, status);
+            },
+        );
+        let options = [("自动", 51), ("120 Hz", 52), ("60 Hz", 53)].map(|(name, id)| {
+            let mut row = ListRowItem::new(name, Some(id));
+            row.trailing = RowTrailing::Check { checked: id == 52 };
+            row
+        });
+        ui.popover_card(column, PopoverCard { anchor: anchor.pad(10.0, 0.0), width: 194.0, items: &options });
+    }
+}

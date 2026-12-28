@@ -116,8 +116,45 @@ fn run_ctl(args: &[String]) -> Result<(), String> {
             Some("on") => DaemonReq::SetTorch { enabled: true },
             Some("off") => DaemonReq::SetTorch { enabled: false },
             None | Some("toggle") => DaemonReq::ToggleTorch,
-            _ => return Err("usage: tb520fu-daemon ctl torch [on|off|toggle]".into()),
+            _ => return Err("usage: tb520fu-daemon ctl torch [on|off|toggle]\n       tb520fu-daemon ctl lamp <0..100> [kelvin]".into()),
         },
+        "lamp" => {
+            let pct: u8 = args
+                .get(1)
+                .and_then(|s| s.parse::<u8>().ok())
+                .filter(|p| *p <= 100)
+                .ok_or("usage: tb520fu-daemon ctl lamp <0..100> [1500..10000 K]")?;
+            let cct_k = match args.get(2) {
+                None => None,
+                Some(s) => Some(
+                    s.parse::<u16>()
+                        .ok()
+                        .filter(|k| (1500..=10000).contains(k))
+                        .ok_or("usage: tb520fu-daemon ctl lamp <0..100> [1500..10000 K]")?,
+                ),
+            };
+            DaemonReq::SetLamp {
+                brightness_pct: pct,
+                cct_k,
+            }
+        }
+        "preflash" => {
+            let preflash_ms = args
+                .get(1)
+                .and_then(|s| s.parse::<u16>().ok());
+            let main_ms = args.get(2).and_then(|s| s.parse::<u16>().ok());
+            let cct_k = args
+                .get(3)
+                .and_then(|s| s.parse::<u16>().ok())
+                .filter(|k| (1500..=10000).contains(k));
+            DaemonReq::Preflash {
+                preflash_ms,
+                main_ms,
+                cct_k,
+                brightness_pct: None,
+            }
+        }
+        "preflash-cancel" => DaemonReq::CancelPreflash,
         "charge-limit" => {
             let lim: u8 = match args.get(1) {
                 None => BYPASS_CHARGE_LIMIT_PCT,

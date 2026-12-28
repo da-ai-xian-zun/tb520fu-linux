@@ -287,7 +287,8 @@ fn read_skin_max_temp_c() -> Option<f64> {
     hottest
 }
 
-/// Fail-closed thermal reading for HBM safety: takes `max(battery_temp, hottest_skin_temp)`.
+/// Fail-closed thermal reading for HBM safety: takes the hottest of `battery_temp`, the
+/// `/sys/class/thermal` skin zones and the `spmi-adc5-gen3` chassis probe `pm8550_quiet_therm`.
 /// If ALL temperature sensors fail to read/parse, returns `99.0°C` so HBM is capped to `0`
 /// instead of silently allowing 905-nit LED overdrive during an ADSP/sensor fault.
 pub(crate) fn read_hbm_guard_temp_c() -> f64 {
@@ -297,12 +298,28 @@ pub(crate) fn read_hbm_guard_temp_c() -> f64 {
         .map(|t10| (t10 as f64) * 0.1)
         .filter(|&c| (-20.0..120.0).contains(&c));
     let skin = read_skin_max_temp_c();
+    // `pm8550_quiet_therm` IIO channel: the same NTC behind the `quiet-thermal` zone, read
+    // directly so HBM never goes blind if the thermal zone fails to register.
+    let quiet_iio = crate::thermal::read_iio_temp_by_label(
+        Path::new(crate::thermal::IIO_ADC_DIR),
+        crate::thermal::LABEL_SKIN,
+    );
+    let skin = match (skin, quiet_iio) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
     match (bat, skin) {
         (Some(b), Some(s)) => b.max(s),
         (Some(b), None) => b,
         (None, Some(s)) => s,
         (None, None) => 99.0,
     }
+}
+
+/// HBM cap published by `tb520fu-safetyd`'s multi-probe guard (`thermal-state.json`): skin
+/// `pm8550_quiet_therm` Warning caps HBM at 1, Critical disables it (0). Missing file -> 2.
+pub(crate) fn safetyd_hbm_cap() -> u8 {
+    crate::thermal::safetyd_hbm_cap_from(Path::new(crate::thermal::THERMAL_STATE_PATH))
 }
 
 /// Wall-clock-advancing `CLOCK_BOOTTIME` seconds (includes S3 suspend time so HBM cooldown is
@@ -573,7 +590,7 @@ static HBM_LAST_SAVE_S: Mutex<f64> = Mutex::new(0.0);
 
 fn drive_hbm_locked(pol: &mut HbmPolicy, now_s: f64) -> (u8, bool) {
     let prev_level = pol.applied_level;
-    let max_hbm = read_max_hbm();
+    let max_hbm = read_max_hbm().min(safetyd_hbm_cap());
     let panel_on = is_panel_on();
     let temp_c = read_hbm_guard_temp_c();
     if let Some(lv) = pol.eval(panel_on, max_hbm, temp_c, now_s) {

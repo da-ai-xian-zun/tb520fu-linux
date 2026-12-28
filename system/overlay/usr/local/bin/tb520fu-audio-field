@@ -1,0 +1,191 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# TB520FU C2 -- Dolby sound-field profile zero-pop applier.
+#
+# Runs in the *user session* (PipeWire lives there); `tb520fu-tuned` (root daemon)
+# resolves the requested orientation/scene into a generated manifest profile and writes
+# a bounded control-ramp plan to /run/tb520fu-audio-field/plan.json.  This script
+# replays that plan onto the always-loaded front-end node through PipeWire's writable
+# control ports (`SPA_PARAM_Props` `params` struct: "node:port" -> value, resolved by
+# spa/plugins/filter-graph/filter-graph.c `parse_params()` / `find_port()`).
+#
+# No audio node is created, destroyed or re-linked, and `filter-chain.service` is NOT
+# restarted: the switch is a smooth parameter morph -> zero pop.  The plan has one
+# `{"t_ms":N,"controls":[["node:port",value],...]}` object per 4 ms step (compact
+# single-line JSON).
+#
+# Usage:
+#   tb520fu-audio-field --list
+#   tb520fu-audio-field --plan-file /run/tb520fu-audio-field/plan.json [--node-id N] [--dry-run]
+#   tb520fu-audio-field --morph-dump <from> <to> [--manifest P]   # print the plan the
+#                                                                # daemon would emit
+#   tb520fu-audio-field --persist <profile> [--profiles-dir D] [--conf-dir D] [--dry-run]
+#   tb520fu-audio-field --status [--node-id N]
+#
+# Real-device integration points (cannot be exercised on the build host):
+#   * `pw-cli ls Node` must list `node.name = "tb520fu.dolby-frontend"` (or pass --node-id);
+#   * `pw-cli set-param <id> Props '{ params = [ ... ] }'` must be accepted: PipeWire's
+#     spa_json_to_pod turns the JSON array under `params` into the SPA_TYPE_Struct that
+#     `parse_params()` expects (PipeWire >= 1.4); on an older build fall back to
+#     `pw-cli e <id> Props` to inspect and `FADE=0` to skip the ramp.
+set -eu
+
+NODE_NAME="tb520fu.dolby-frontend"
+NODE_ID=""
+DRY_RUN=""
+MODE=""
+PLAN_FILE="/run/tb520fu-audio-field/plan.json"
+MANIFEST="/etc/pipewire/dax-profiles/dax-profiles.json"
+PROFILES_DIR="/etc/pipewire"
+CONF_D="/etc/pipewire/filter-chain.conf.d"
+FRONTEND_CONF="50-tb520fu-dolby-frontend.conf"
+TARGET=""
+FROM_PROFILE=""
+TO_PROFILE=""
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--list) MODE="list" ;;
+	--status) MODE="status" ;;
+	--plan-file) MODE="plan"; PLAN_FILE="$2"; shift ;;
+	--morph-dump) MODE="morph"; FROM_PROFILE="$2"; TO_PROFILE="$3"; shift 2 ;;
+	--persist) MODE="persist"; TARGET="$2"; shift ;;
+	--node-id) NODE_ID="$2"; shift ;;
+	--manifest) MANIFEST="$2"; shift ;;
+	--profiles-dir) PROFILES_DIR="$2"; shift ;;
+	--conf-dir) CONF_D="$2"; shift ;;
+	--dry-run) DRY_RUN=1 ;;
+	-h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	*) echo "tb520fu-audio-field: unknown argument: $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+
+[ -n "$MODE" ] || { echo "tb520fu-audio-field: no mode selected (try --help)" >&2; exit 2; }
+
+# --- helpers -------------------------------------------------------------------------
+find_node() {
+	if [ -n "$NODE_ID" ]; then
+		echo "$NODE_ID"
+		return 0
+	fi
+	# `pw-cli ls Node` prints `id N, type ...` then the props of that node.
+	pw-cli ls Node 2>/dev/null | awk -v want="$NODE_NAME" '
+		/^[ \t]*id [0-9]+/ { id = $2; gsub(",", "", id) }
+		$0 ~ "node.name = \"" want "\"" { print id; exit }
+	'
+}
+
+list_profiles() {
+	# deterministic table straight from the (pretty-printed) generated manifest
+	awk '
+		/^ *"name": *"/ { s = $0; sub(/^ *"name": *"/, "", s); sub(/".*$/, "", s); name = s }
+		/^ *"orientation": *"/ { s = $0; sub(/^ *"orientation": *"/, "", s); sub(/".*$/, "", s); orient = s }
+		/^ *"pregain_db": *[-0-9.]+/ { s = $0; sub(/^ *"pregain_db": */, "", s); sub(/,.*$/, "", s); pre = s }
+		/^ *"scene": *"/ {
+			s = $0; sub(/^ *"scene": *"/, "", s); sub(/".*$/, "", s);
+			if (name != "") printf "%-32s orientation=%-9s scene=%-22s pre-gain=%s dB\n", name, orient, s, pre
+		}
+	' "$1"
+}
+
+node_id="${NODE_ID:-}"
+
+case "$MODE" in
+list)
+	[ -r "$MANIFEST" ] || { echo "manifest not readable: $MANIFEST" >&2; exit 1; }
+	echo "node:     $NODE_NAME"
+	echo "manifest: $MANIFEST"
+	list_profiles "$MANIFEST"
+	;;
+status)
+	node_id="$(find_node || true)"
+	[ -n "$node_id" ] || { echo "node $NODE_NAME not found in PipeWire" >&2; exit 1; }
+	echo "node $NODE_NAME id=$node_id"
+	if [ "$DRY_RUN" = 1 ]; then
+		echo "pw-cli e $node_id Props"
+	else
+		pw-cli e "$node_id" Props | grep -A400 'params' | head -120 || true
+	fi
+	;;
+plan)
+	[ -r "$PLAN_FILE" ] || { echo "plan not readable: $PLAN_FILE" >&2; exit 1; }
+	node_id="$(find_node || true)"
+	[ -n "$node_id" ] || node_id="<node-id>"
+	interval_ms="$(awk '
+		/"interval_ms": *[0-9]+/ { s = $0; sub(/^.*"interval_ms": */, "", s); sub(/[^0-9].*$/, "", s); print s; exit }
+	' "$PLAN_FILE")"
+	[ -n "$interval_ms" ] || interval_ms=4
+	interval_s="$(awk -v ms="$interval_ms" 'BEGIN { printf "%.3f", ms / 1000.0 }')"
+	# step objects carry "$t_ms" as a marker; RS splits the compact single-line JSON
+	steps="$(awk 'BEGIN { RS = "\"t_ms\":"; n = 0 }
+		NR > 1 { n++; s = $0 }
+		NR > 1 {
+			out = ""
+			while (match(s, /\["[^"]+", *[-0-9.]+(e[-+]?[0-9]+)?\]/)) {
+				p = substr(s, RSTART, RLENGTH)
+				gsub(/[\[\]]/, "", p)
+				sub(/,/, " ", p)
+				out = out (out == "" ? "" : " ") p
+				s = substr(s, RSTART + RLENGTH)
+			}
+			steps[n] = out
+		}
+		END { for (i = 1; i <= n; i++) print i "\t" steps[i] }
+	' "$PLAN_FILE")"
+	[ -n "$steps" ] || { echo "plan has no steps: $PLAN_FILE" >&2; exit 1; }
+	count=0
+	# replay: one Props write per step, paced by the plan interval (PipeWire picks each
+	# update up at the next graph run, so the ramp is sample-continuous, never a jump)
+	while IFS="$(printf '\t')" read -r idx params; do
+		[ -n "${params:-}" ] || continue
+		cmd="pw-cli set-param $node_id Props '{ params = [ $params ] }'"
+		count=$((count + 1))
+		if [ "$DRY_RUN" = 1 ]; then
+			echo "$cmd"
+		else
+			# shellcheck disable=SC2086
+			pw-cli set-param "$node_id" Props "{ params = [ $params ] }" >/dev/null || {
+				echo "pw-cli set-param failed at step $idx" >&2; exit 1; }
+			[ "$count" -lt "$(printf '%s\n' "$steps" | wc -l)" ] && sleep "$interval_s"
+		fi
+	done <<EOF
+$steps
+EOF
+	echo "tb520fu-audio-field: replayed $count ramp steps (interval ${interval_ms} ms${DRY_RUN:+, dry-run})" >&2
+	;;
+morph)
+	[ -r "$MANIFEST" ] || { echo "manifest not readable: $MANIFEST" >&2; exit 1; }
+	[ -n "$FROM_PROFILE" ] && [ -n "$TO_PROFILE" ] || { echo "--morph-dump <from> <to>" >&2; exit 2; }
+	# The authoritative planner is tb520fu-tuned (Rust audio_field::plan_morph); it
+	# writes /run/tb520fu-audio-field/plan.json when asked over the daemon socket.
+	# This helper only shows the two endpoint control vectors for a diff.
+	awk -v from="$FROM_PROFILE" -v to="$TO_PROFILE" '
+		/^ *"name": *"/ {
+			s = $0; sub(/^ *"name": *"/, "", s); sub(/".*$/, "", s);
+			cur = s; keep = (cur == from || cur == to); n = 0
+		}
+		keep && /^ *"[A-Za-z0-9_]+:[A-Za-z0-9 ]+", *$/ { n++ }
+		keep && n > 0 && /^ {6}\] *,? *$/ { printf "%-32s %d controls\n", cur, n; n = 0; keep = 0 }
+	' "$MANIFEST"
+	echo "request path:  printf '{\"cmd\":\"set_field_profile\",\"orientation\":\"portrait\"}\n' | socat - UNIX-CONNECT:/run/tb520fu-daemon.sock" >&2
+	echo "then replay:   tb520fu-audio-field --plan-file /run/tb520fu-audio-field/plan.json" >&2
+	;;
+persist)
+	[ -n "$TARGET" ] || { echo "--persist <profile> needs a profile name" >&2; exit 2; }
+	src="$PROFILES_DIR/dax-profiles/$TARGET.conf"
+	dst="$CONF_D/$FRONTEND_CONF"
+	[ -r "$src" ] || { echo "profile config not found: $src" >&2; exit 1; }
+	[ -e "$CONF_D/60-tb520fu-speaker-protect.conf" ] || \
+		echo "warning: B4 60-tb520fu-speaker-protect.conf not present in $CONF_D" >&2
+	if [ "$DRY_RUN" = 1 ]; then
+		echo "cp -f $src $dst (atomic rename) # applies at next filter-chain start"
+	else
+		[ -d "$CONF_D" ] || { echo "conf dir missing: $CONF_D" >&2; exit 1; }
+		tmp="$dst.tmp.$$"
+		cp -f "$src" "$tmp" && mv -f "$tmp" "$dst"
+		echo "installed $TARGET as $dst (takes effect at the next filter-chain.service start;" >&2
+		echo "live switching uses --plan-file and needs no restart)" >&2
+	fi
+	;;
+esac

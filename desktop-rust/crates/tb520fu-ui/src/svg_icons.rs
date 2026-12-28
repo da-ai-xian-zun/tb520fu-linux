@@ -436,6 +436,46 @@ impl IconSet {
     }
 }
 
+/// Presentation states only, with no dependency on the network backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiIconState {
+    RadioOff,
+    Disconnected,
+    Connecting,
+    Connected(u8),
+    Failed,
+}
+
+pub fn wifi_icon(state: WifiIconState) -> &'static str {
+    match state {
+        WifiIconState::RadioOff => "wifi_off",
+        WifiIconState::Disconnected => "wifi_idle",
+        WifiIconState::Connecting => "wifi_connecting",
+        WifiIconState::Connected(signal) => wifi_icon_for_signal(signal),
+        WifiIconState::Failed => "wifi_alert",
+    }
+}
+
+pub fn wifi_icon_for_signal(signal_pct: u8) -> &'static str {
+    match signal_pct {
+        0..=33 => "wifi_1",
+        34..=66 => "wifi_2",
+        _ => "wifi_3",
+    }
+}
+
+pub fn wired_icon(connected: bool, usb: bool) -> Option<&'static str> {
+    connected.then_some(if usb { "usb_tether" } else { "ethernet" })
+}
+
+pub fn bluetooth_icon(enabled: bool, connected_count: usize) -> &'static str {
+    match (enabled, connected_count) {
+        (false, _) => "bluetooth_off",
+        (true, 0) => "bluetooth_idle",
+        (true, _) => "bluetooth_connected",
+    }
+}
+
 const RAW_ICONS: &[(&str, &str)] = &[
     // --- Full Y700 / OriginOS OSK icon set ---
     ("__space", "<rect x=\"20.6\" y=\"1.5\" width=\"6.8\" height=\"10.6\" rx=\"3.4\" fill=\"currentColor\" stroke=\"none\"/><path d=\"M17.4 8.6a6.6 6.6 0 0 0 13.2 0M24 15.2v1.6\"/><path d=\"M8 15.5v3.2a2.3 2.3 0 0 0 2.3 2.3h27.4a2.3 2.3 0 0 0 2.3-2.3v-3.2\"/>"),
@@ -491,6 +531,23 @@ const RAW_ICONS: &[(&str, &str)] = &[
     ("undo", "<path d=\"M9 4L4 9L9 14\"/><path d=\"M4 9H14.5A5.5 5.5 0 0 1 14.5 20H11\"/>"),
     ("volume_off", "<path d=\"M3.5 9.5H7L11.5 5.5V18.5L7 14.5H3.5Z\"/><path d=\"M15.5 9.5L20.5 14.5M20.5 9.5L15.5 14.5\"/>"),
     // --- Shell StatusBar / 20 Quick Toggles / Peripheral / Stylus / Media icons ---
+    // Connection status and settings, 24 x 24 logical units.
+    ("wifi_idle", r#"<path d="M2.5 9Q12 1 21.5 9M6 12.5Q12 7.5 18 12.5"/><circle cx="12" cy="18" r="2.1"/>"#),
+    ("wifi_1", r#"<path d="M9 15.4Q12 12.8 15 15.4"/><circle cx="12" cy="19" r="1.45" fill="currentColor"/>"#),
+    ("wifi_2", r#"<path d="M5.8 12Q12 6.8 18.2 12M9 15.4Q12 12.8 15 15.4"/><circle cx="12" cy="19" r="1.45" fill="currentColor"/>"#),
+    ("wifi_3", r#"<path d="M2.5 8.6Q12 0.6 21.5 8.6M5.8 12Q12 6.8 18.2 12M9 15.4Q12 12.8 15 15.4"/><circle cx="12" cy="19" r="1.45" fill="currentColor"/>"#),
+    ("wifi_connecting", r#"<path d="M2.5 9Q12 1 21.5 9M6 12.5Q12 7.5 18 12.5"/><circle cx="7.5" cy="18" r="1.2" fill="currentColor"/><circle cx="12" cy="18" r="1.2" fill="currentColor"/><circle cx="16.5" cy="18" r="1.2" fill="currentColor"/>"#),
+    ("wifi_alert", r#"<path d="M2.5 9Q12 1 21.5 9M5.8 12.4Q10.6 8.2 16 11M9 15.7Q12 13.2 15 15.7M20 12V16.5"/><circle cx="12" cy="19.3" r="1.4" fill="currentColor"/><circle cx="20" cy="20" r="1.2" fill="currentColor"/>"#),
+    ("ethernet", r#"<path d="M4 5H20Q21 5 21 6V15Q21 16 20 16H16V19H8V16H4Q3 16 3 15V6Q3 5 4 5ZM7.5 8.5V11M10.5 8.5V11M13.5 8.5V11M16.5 8.5V11"/>"#),
+    ("usb_tether", r#"<path d="M12 19V3M9.5 5.5L12 3L14.5 5.5M12 16L6 12V9M12 13L18 10V8"/><circle cx="12" cy="20" r="2" fill="currentColor"/><circle cx="6" cy="8" r="1.8" fill="currentColor"/><rect x="16.2" y="5.3" width="3.6" height="3.6" rx=".6" fill="currentColor"/>"#),
+    ("bluetooth_idle", r#"<path d="M6.5 6.8L17.4 17.2L11.5 21V3L17.4 6.8L6.5 17.2"/>"#),
+    ("bluetooth_connected", r#"<path d="M6.5 6.8L17.4 17.2L11.5 21V3L17.4 6.8L6.5 17.2"/><circle cx="4" cy="12" r="1.5" fill="currentColor"/><circle cx="20" cy="12" r="1.5" fill="currentColor"/>"#),
+    ("info", r#"<circle cx="12" cy="12" r="9"/><circle cx="12" cy="7.8" r="1.25" fill="currentColor"/><path d="M11 11.5H12V16.5H13.5"/>"#),
+    ("battery_charging", r#"<path d="M8.8 6H5Q2.5 6 2.5 8.5V15.5Q2.5 18 5 18H7.5M14 6H16.5Q19 6 19 8.5V15.5Q19 18 16.5 18H13M22 10V14"/><path d="M12.2 3L6 13H10L9 21L15.8 10.8H11.6Z" fill="currentColor"/>"#),
+    ("sliders", r#"<path d="M3 7H6M11 7H21M3 17H13M18 17H21"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/>"#),
+    ("link_mesh", r#"<circle cx="12" cy="5.5" r="3"/><circle cx="5.5" cy="17.5" r="3"/><circle cx="18.5" cy="17.5" r="3"/><path d="M10.6 8.2L7 14.8M13.4 8.2L17 14.8M8.5 17.5H15.5"/>"#),
+    ("display", r#"<rect x="2.5" y="4" width="19" height="13" rx="2.6"/><path d="M12 17V20M8 20H16"/>"#),
+    ("keyboard_pogo", r#"<rect x="2" y="7" width="20" height="13" rx="2.5"/><path d="M9 3.5H9.2M12 3.5H12.2M15 3.5H15.2M6 11.5H6.2M10 11.5H10.2M14 11.5H14.2M18 11.5H18.2M7 16H17"/>"#),
     ("wifi", "<path d=\"M2.5 9A14.5 14.5 0 0 1 21.5 9\"/><path d=\"M5.8 12.5A10 10 0 0 1 18.2 12.5\"/><path d=\"M9.2 16A5.2 5.2 0 0 1 14.8 16\"/><circle cx=\"12\" cy=\"19.2\" r=\"1.3\" fill=\"currentColor\" stroke=\"none\"/>"),
     ("wifi_off", "<path d=\"M2.5 9A14.5 14.5 0 0 1 21.5 9\"/><path d=\"M5.8 12.5A10 10 0 0 1 18.2 12.5\"/><path d=\"M4 4L20 20\"/>"),
     ("bluetooth", "<path d=\"M7 7L17 17L12 21V3L17 7L7 17\"/>"),
@@ -570,5 +627,104 @@ mod tests {
             let (_, ic) = set.icons.get(name).expect(name);
             assert!(!ic.prims.is_empty(), "icon {name} parsed to 0 primitives");
         }
+    }
+
+    #[test]
+    fn signal_bands_cover_every_input() {
+        for pct in 0..=u8::MAX {
+            let expected = if pct < 34 {
+                "wifi_1"
+            } else if pct < 67 {
+                "wifi_2"
+            } else {
+                "wifi_3"
+            };
+            assert_eq!(wifi_icon_for_signal(pct), expected);
+        }
+    }
+
+    #[test]
+    fn five_radio_states_resolve_to_distinct_registered_names() {
+        use WifiIconState::*;
+        let icons = IconSet::new();
+        let states = [RadioOff, Disconnected, Connecting, Connected(89), Failed];
+        let names = states.map(wifi_icon);
+        assert_eq!(names, ["wifi_off", "wifi_idle", "wifi_connecting", "wifi_3", "wifi_alert"]);
+        assert!(names.iter().all(|name| icons.icons.contains_key(name)));
+    }
+
+    #[test]
+    fn disconnected_cable_has_no_indicator() {
+        assert_eq!(wired_icon(false, true), None);
+        assert_eq!(wired_icon(true, true), Some("usb_tether"));
+        assert_eq!(wired_icon(true, false), Some("ethernet"));
+    }
+
+    #[test]
+    fn bluetooth_off_takes_precedence_over_stale_counts() {
+        assert_eq!(bluetooth_icon(false, 1), "bluetooth_off");
+        assert_eq!(bluetooth_icon(true, 0), "bluetooth_idle");
+        assert_eq!(bluetooth_icon(true, 4), "bluetooth_connected");
+    }
+
+    #[test]
+    fn status_icons_are_unique_and_have_the_standard_viewport() {
+        let icons = IconSet::new();
+        assert_eq!(icons.icons.len(), RAW_ICONS.len());
+        for name in STATUS_ICONS {
+            let (_, icon) = icons.icons.get(name).expect(name);
+            assert_eq!((icon.view_w, icon.view_h), (24.0, 24.0));
+            assert!(!icon.prims.is_empty());
+        }
+    }
+
+    const STATUS_ICONS: [&str; 16] = [
+        "wifi_idle",
+        "wifi_1",
+        "wifi_2",
+        "wifi_3",
+        "wifi_connecting",
+        "wifi_alert",
+        "ethernet",
+        "usb_tether",
+        "bluetooth_idle",
+        "bluetooth_connected",
+        "info",
+        "battery_charging",
+        "sliders",
+        "link_mesh",
+        "display",
+        "keyboard_pogo",
+    ];
+
+    #[test]
+    fn every_new_r8_mask_has_independent_pixel_coverage() {
+        // Read back the masks through the renderer, leaving pending atlas uploads
+        // intact for other tests sharing the global bank.
+        let icons = IconSet::new();
+        let mut canvas = Canvas::new(48 * STATUS_ICONS.len() as u32, 48, 2.0);
+        for (i, name) in STATUS_ICONS.iter().enumerate() {
+            let rect = RectF::new(i as f32 * 24.0, 0.0, 24.0, 24.0);
+            icons.draw(&mut canvas, name, rect, Rgba::WHITE, 2.0);
+            let inst = canvas.instances[i];
+            assert_eq!(inst.params[0], MODE_R8_ATLAS);
+            let bank = AtlasBank::global().lock().unwrap();
+            assert_eq!(bank.icons[&(*name, 48, 48, 20)], inst.uv_rect);
+        }
+        let stride = canvas.width() as usize * 4;
+        let mut pixels = vec![0; stride * 48];
+        assert!(canvas.render_to_wayland_argb8888(&mut pixels));
+        let coverage = STATUS_ICONS.map(|name| {
+            let i = STATUS_ICONS.iter().position(|n| *n == name).unwrap();
+            let count = pixels
+                .chunks_exact(stride)
+                .flat_map(|row| row[i * 192..][..192].chunks_exact(4))
+                .filter(|px| px[3] > 0)
+                .count();
+            assert!(count > 8 && count < 48 * 48, "empty or solid mask for {name}");
+            count
+        });
+        assert!(coverage[1] < coverage[2] && coverage[2] < coverage[3]);
+        assert!(coverage[8] < coverage[9]);
     }
 }

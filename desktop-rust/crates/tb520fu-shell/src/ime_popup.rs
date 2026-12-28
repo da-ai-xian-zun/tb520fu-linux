@@ -11,6 +11,7 @@
 
 use cosmic_text::Align;
 use tb520fu_osk::fcitx::{FcitxCmd, KimpanelEvent};
+use tb520fu_osk::state::{CandidateOwner, OskState};
 use tb520fu_ui::canvas::{Canvas, RectF};
 use tb520fu_ui::color::{Palette, Rgba};
 use tb520fu_ui::spring::Spring1D;
@@ -30,6 +31,13 @@ const TOP_BAR_SAFE_Y: f32 = 52.0;
 const EDGE_MARGIN: f32 = 14.0;
 const MAX_CARD_W: f32 = 760.0;
 const MIN_CARD_W: f32 = 168.0;
+
+#[derive(Debug, Clone)]
+pub enum ImeTapAction {
+    Fcitx(FcitxCmd),
+    SideOskSelect(usize),
+    SideOskPage { next: bool },
+}
 
 #[derive(Debug, Clone)]
 struct MeasuredCand {
@@ -56,6 +64,10 @@ pub struct ImePopupState {
     pub cursor: i32,
     pub layout: i32,
     pub kimpanel_spot: Option<(i32, i32, i32, i32)>,
+    owner: CandidateOwner,
+    pub osk_page_start: usize,
+    /// Horizontal space reserved on the right edge (e.g. `kb_w + 8` when `KbMode::Side` is open).
+    pub right_reserved_w: f32,
 
     pub reveal: Spring1D,
     pos_x: f32,
@@ -103,6 +115,9 @@ impl ImePopupState {
             cursor: 0,
             layout: 0,
             kimpanel_spot: None,
+            owner: CandidateOwner::PhysicalPopup,
+            osk_page_start: 0,
+            right_reserved_w: 0.0,
             reveal,
             pos_x: 0.0,
             pos_y: 0.0,
@@ -123,6 +138,12 @@ impl ImePopupState {
         }
     }
 
+    fn invalidate_hits(&mut self) {
+        self.cand_hits.clear();
+        self.prev_hit = None;
+        self.next_hit = None;
+    }
+
     pub fn clear(&mut self) {
         self.show_preedit = false;
         self.show_aux = false;
@@ -135,6 +156,11 @@ impl ImePopupState {
         self.has_prev = false;
         self.has_next = false;
         self.cursor = 0;
+        self.invalidate_hits();
+        self.measured_cands.clear();
+        self.osk_page_start = 0;
+        self.right_reserved_w = 0.0;
+        self.kimpanel_spot = None;
         self.pos_inited = false;
         self.placed_above = false;
         self.last_cfg_key = None;
@@ -144,6 +170,7 @@ impl ImePopupState {
 
     /// Apply a `KimpanelEvent` from `fcitx5`. Returns `true` if visible state changed.
     pub fn apply_event(&mut self, ev: KimpanelEvent) -> bool {
+        let affects_choices = matches!(ev, KimpanelEvent::LookupTable { .. } | KimpanelEvent::ShowLookupTable(_));
         let mut changed = false;
         match ev {
             KimpanelEvent::Enable(v) => {
@@ -229,6 +256,130 @@ impl ImePopupState {
             }
         }
         if changed {
+            if affects_choices {
+                self.invalidate_hits();
+            }
+            self.dirty = true;
+        }
+        changed
+    }
+
+    // Retire the previous source before accepting even the first event of
+    // a new composition. A hide event and a physical update can share a frame.
+    fn select_owner(&mut self, owner: CandidateOwner) -> bool {
+        if self.owner == owner {
+            return false;
+        }
+        self.clear();
+        self.owner = owner;
+        true
+    }
+
+    pub fn route_event(&mut self, owner: CandidateOwner, ev: KimpanelEvent) -> bool {
+        let changed = self.select_owner(owner);
+        match owner {
+            CandidateOwner::Suppressed => changed,
+            CandidateOwner::PhysicalPopup => self.apply_event(ev) || changed,
+            _ if matches!(ev, KimpanelEvent::SpotRect { .. }) => self.apply_event(ev) || changed,
+            _ => changed,
+        }
+    }
+
+    pub fn route_tap(&self, owner: CandidateOwner, x: f32, y: f32) -> Option<ImeTapAction> {
+        if owner != self.owner || !self.is_active(false) || !self.is_visible() {
+            return None;
+        }
+        self.on_tap_action(x, y)
+    }
+
+    pub fn sync_candidates(&mut self, osk: &OskState, locked: bool) -> bool {
+        let owner = osk.candidate_owner(locked);
+        let mut changed = self.select_owner(owner);
+        if owner != CandidateOwner::SidePopup {
+            return changed;
+        }
+        let target_reserved = osk.metrics.kb_w + 8.0;
+        changed |= (self.right_reserved_w - target_reserved).abs() > 0.5;
+        self.right_reserved_w = target_reserved;
+
+        if !osk.composing() {
+            if self.show_preedit
+                || self.show_lookup
+                || !self.preedit.is_empty()
+                || !self.candidates.is_empty()
+            {
+                self.show_preedit = false;
+                self.show_aux = false;
+                self.show_lookup = false;
+                self.preedit.clear();
+                self.preedit_caret = -1;
+                self.aux.clear();
+                self.labels.clear();
+                self.candidates.clear();
+                self.has_prev = false;
+                self.has_next = false;
+                self.cursor = 0;
+                self.osk_page_start = 0;
+                self.dirty = true;
+                return true;
+            }
+            if changed {
+                self.dirty = true;
+            }
+            return changed;
+        }
+
+        let (start, end, has_prev, has_next) = osk.side_cand_window();
+        let show_pre = !osk.preedit.is_empty();
+        let show_lkp = end > start;
+        let slice = &osk.candidates[start..end];
+        let capped_pre = cap_utf8(&osk.preedit, 1024);
+        let cursor = if !show_lkp {
+            0
+        } else if start == 0 {
+            osk.cand_cursor.clamp(0, (end - start) as i32 - 1)
+        } else {
+            0
+        };
+
+        let cands_same = self.candidates.len() == slice.len()
+            && self
+                .candidates
+                .iter()
+                .zip(slice.iter())
+                .all(|(a, b)| a == &cap_utf8(b, 256));
+
+        if !self.enabled
+            || self.show_preedit != show_pre
+            || self.show_aux
+            || self.show_lookup != show_lkp
+            || self.preedit != capped_pre
+            || self.osk_page_start != start
+            || self.has_prev != has_prev
+            || self.has_next != has_next
+            || self.cursor != cursor
+            || !cands_same
+        {
+            self.enabled = true;
+            self.show_preedit = show_pre;
+            self.show_aux = false;
+            self.show_lookup = show_lkp;
+            self.preedit = capped_pre;
+            self.preedit_caret = self.preedit.len() as i32;
+            self.aux.clear();
+            self.osk_page_start = start;
+            self.candidates = slice.iter().map(|s| cap_utf8(s, 256)).collect();
+            self.labels = (1..=self.candidates.len())
+                .map(|i| format!("{i}."))
+                .collect();
+            self.has_prev = has_prev;
+            self.has_next = has_next;
+            self.cursor = cursor;
+            changed = true;
+        }
+
+        if changed {
+            self.invalidate_hits();
             self.dirty = true;
         }
         changed
@@ -248,7 +399,7 @@ impl ImePopupState {
     /// Automatically suppressed whenever the on-screen touch keyboard is open (OSK has its own strip).
     #[inline]
     pub fn is_active(&self, touch_osk_shown: bool) -> bool {
-        !touch_osk_shown && (self.has_cand_row() || self.has_preedit_row())
+        self.owner.allows_popup() && !touch_osk_shown && (self.has_cand_row() || self.has_preedit_row())
     }
 
     #[inline]
@@ -263,7 +414,9 @@ impl ImePopupState {
 
     /// Measure dynamic card width/height for current preedit & candidates.
     pub fn measure_layout(&mut self, text: &mut TextEngine, scale: f32, screen_w: f32) {
-        let max_w = (screen_w - EDGE_MARGIN * 2.0 - SHADOW_PAD * 2.0)
+        let eff_w = (screen_w - self.right_reserved_w)
+            .max(MIN_CARD_W + EDGE_MARGIN * 2.0 + SHADOW_PAD * 2.0);
+        let max_w = (eff_w - EDGE_MARGIN * 2.0 - SHADOW_PAD * 2.0)
             .clamp(MIN_CARD_W, MAX_CARD_W);
         let max_inner_w = (max_w - PAD_X * 2.0).max(120.0);
 
@@ -363,6 +516,7 @@ impl ImePopupState {
                 || self.reveal.target > 0.0
                 || self.last_cfg_key.is_some()
                 || self.dirty;
+            self.invalidate_hits();
             self.reveal.snap(0.0);
             self.pos_inited = false;
             self.placed_above = false;
@@ -425,8 +579,9 @@ impl ImePopupState {
         shell_caret: Option<(i32, i32, i32, i32)>,
         shm_caret: Option<ImeCaretRect>,
     ) -> (f32, f32) {
+        let eff_w = (screen_w - self.right_reserved_w).max(self.card_w + SHADOW_PAD * 2.0 + 8.0);
         let min_x = SHADOW_PAD + 4.0;
-        let max_x = (screen_w - self.card_w - SHADOW_PAD - 4.0).max(min_x);
+        let max_x = (eff_w - self.card_w - SHADOW_PAD - 4.0).max(min_x);
         let min_y = TOP_BAR_SAFE_Y;
         let max_y = (screen_h - self.card_h - SHADOW_PAD - 6.0).max(min_y);
 
@@ -451,7 +606,7 @@ impl ImePopupState {
             (x, y.clamp(min_y, max_y))
         } else {
             self.placed_above = false;
-            let x = ((screen_w - self.card_w) * 0.5).clamp(min_x, max_x);
+            let x = ((eff_w - self.card_w) * 0.5).clamp(min_x, max_x);
             let y = (screen_h - self.card_h - 46.0).clamp(min_y, max_y);
             (x, y)
         }
@@ -483,9 +638,7 @@ impl ImePopupState {
         text: &mut TextEngine,
         pal: &Palette,
     ) -> Vec<RectF> {
-        self.cand_hits.clear();
-        self.prev_hit = None;
-        self.next_hit = None;
+        self.invalidate_hits();
         canvas.clear(Rgba::TRANSPARENT);
 
         let alpha = self.reveal.pos.clamp(0.0, 1.0);
@@ -684,20 +837,41 @@ impl ImePopupState {
         vec![card]
     }
 
-    /// Hit-test a touch/pointer tap inside the candidate bar surface.
-    pub fn on_tap(&self, x: f32, y: f32) -> Option<FcitxCmd> {
+    /// Hit-test a touch/pointer tap inside the candidate bar surface, distinguishing
+    /// physical-keyboard `Kimpanel` mode vs. `KbMode::Side` touch OSK bridge mode.
+    pub fn on_tap_action(&self, x: f32, y: f32) -> Option<ImeTapAction> {
         if self.prev_hit.is_some_and(|r| r.contains(x, y)) {
-            return Some(FcitxCmd::KimpanelPage { next: false });
+            return Some(if self.owner == CandidateOwner::SidePopup {
+                ImeTapAction::SideOskPage { next: false }
+            } else {
+                ImeTapAction::Fcitx(FcitxCmd::KimpanelPage { next: false })
+            });
         }
         if self.next_hit.is_some_and(|r| r.contains(x, y)) {
-            return Some(FcitxCmd::KimpanelPage { next: true });
+            return Some(if self.owner == CandidateOwner::SidePopup {
+                ImeTapAction::SideOskPage { next: true }
+            } else {
+                ImeTapAction::Fcitx(FcitxCmd::KimpanelPage { next: true })
+            });
         }
         for &(idx, r) in &self.cand_hits {
             if r.contains(x, y) {
-                return Some(FcitxCmd::KimpanelSelect(idx as i32));
+                return Some(if self.owner == CandidateOwner::SidePopup {
+                    ImeTapAction::SideOskSelect(self.osk_page_start + idx)
+                } else {
+                    ImeTapAction::Fcitx(FcitxCmd::KimpanelSelect(idx as i32))
+                });
             }
         }
         None
+    }
+
+    /// Hit-test a touch/pointer tap inside the candidate bar surface (Kimpanel mode).
+    pub fn on_tap(&self, x: f32, y: f32) -> Option<FcitxCmd> {
+        match self.on_tap_action(x, y) {
+            Some(ImeTapAction::Fcitx(cmd)) => Some(cmd),
+            _ => None,
+        }
     }
 }
 
@@ -903,6 +1077,65 @@ mod tests {
     }
 
     #[test]
+    fn side_osk_bridge_syncs_pages_clamps_clear_of_right_keyboard_and_dispatches_taps() {
+        use tb520fu_osk::layouts::KbMode;
+        let mut osk = OskState::new(1472, 920);
+        osk.prefs.mode = KbMode::Side;
+        osk.rebuild_geometry();
+        osk.show(true);
+        osk.set_fcitx_preedit("zhong'wen".into());
+        osk.set_fcitx_candidates(
+            (1..=10).map(|i| format!("候选{i}")).collect(),
+            false,
+            false,
+            0,
+        );
+        assert!(osk.step_side_cand_page(true)); // page 1 -> indices 7..10
+
+        let mut p = ImePopupState::new();
+        assert!(p.sync_candidates(&osk, false));
+        assert_eq!(p.owner, CandidateOwner::SidePopup);
+        assert_eq!(p.osk_page_start, 7);
+        assert_eq!(p.candidates.len(), 3);
+        assert!(p.has_prev && !p.has_next);
+
+        let mut text = TextEngine::new();
+        p.measure_layout(&mut text, 2.0, 1472.0);
+        // Caret right next to the right-docked vertical OSK (`x = 1120`) must stay strictly left of `1472 - kb_w`
+        let caret = ImeCaretRect {
+            x: 1120,
+            y: 300,
+            w: 2,
+            h: 24,
+            seq: 1,
+        };
+        let (reconf, _, unmap) = p.tick(0.016, false, 1472.0, 920.0, None, Some(caret));
+        assert!(reconf && !unmap);
+        let card_right = (p.margin_left as f32) + SHADOW_PAD + p.card_w;
+        assert!(
+            card_right <= 1472.0 - osk.metrics.kb_w + 1.0,
+            "card_right={card_right} must not overlap side OSK left={}",
+            1472.0 - osk.metrics.kb_w
+        );
+
+        p.reveal.snap(1.0);
+        let pal = Palette::for_skin(Skin::GlassDark);
+        let mut canvas = Canvas::new(p.surf_w * 2, p.surf_h * 2, 2.0);
+        let _ = p.render(&mut canvas, &mut text, &pal);
+        let (_, second_r) = p.cand_hits[1];
+        let (cx, cy) = second_r.center();
+        assert!(matches!(
+            p.on_tap_action(cx, cy),
+            Some(ImeTapAction::SideOskSelect(8))
+        ));
+        let (px, py) = p.prev_hit.expect("prev button").center();
+        assert!(matches!(
+            p.on_tap_action(px, py),
+            Some(ImeTapAction::SideOskPage { next: false })
+        ));
+    }
+
+    #[test]
     fn narrow_screen_truncates_excess_candidates_within_max_card_width() {
         let mut p = sample_popup();
         p.apply_event(KimpanelEvent::LookupTable {
@@ -964,4 +1197,117 @@ mod tests {
         assert!((p.pos_x - (900.0 - 12.0)).abs() < 1.0);
     }
 
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+    use tb520fu_osk::layouts::KbMode;
+    use tb520fu_osk::state::PanelKind;
+
+    fn typing(mode: KbMode) -> OskState {
+        let mut osk = OskState::new(1472, 920);
+        osk.prefs.mode = mode;
+        osk.rebuild_geometry();
+        osk.show(true);
+        osk.set_fcitx_preedit("wen".into());
+        osk.set_fcitx_candidates(vec!["文".into()], false, false, 0);
+        osk
+    }
+
+    #[test]
+    fn embedded_candidates_exclude_physical_and_side_popups() {
+        for mode in [KbMode::Dock, KbMode::Split, KbMode::Float] {
+            let osk = typing(mode);
+            let mut popup = ImePopupState::new();
+            assert!(osk.uses_top_band_candidates());
+            let owner = osk.candidate_owner(false);
+            popup.route_event(owner, KimpanelEvent::ShowLookupTable(true));
+            popup.sync_candidates(&osk, false);
+            assert!(!popup.is_active(false));
+            assert!(!popup.show_lookup);
+            assert!(popup.candidates.is_empty());
+        }
+    }
+
+    #[test]
+    fn rotating_side_composition_changes_owner_without_losing_text() {
+        let mut osk = typing(KbMode::Side);
+        let mut popup = ImePopupState::new();
+        popup.sync_candidates(&osk, false);
+        assert!(popup.is_active(false) && !osk.uses_top_band_candidates());
+        osk.set_screen_size(920, 1472);
+        popup.sync_candidates(&osk, false);
+        assert!(!popup.is_active(false) && osk.uses_top_band_candidates());
+        assert_eq!(popup.right_reserved_w, 0.0);
+        osk.panel = PanelKind::Candidates;
+        osk.set_screen_size(1472, 920);
+        popup.sync_candidates(&osk, false);
+        assert_eq!(osk.panel, PanelKind::None);
+        assert_eq!(popup.candidates, ["文"]);
+        assert!(popup.is_active(false) && !osk.uses_top_band_candidates());
+    }
+
+    #[test]
+    fn physical_update_in_the_same_frame_as_side_hide_survives() {
+        let mut osk = typing(KbMode::Side);
+        let mut popup = ImePopupState::new();
+        popup.sync_candidates(&osk, false);
+        osk.hide(false);
+        let owner = osk.candidate_owner(false);
+        popup.route_event(owner, KimpanelEvent::ShowPreedit(true));
+        popup.route_event(owner, KimpanelEvent::Preedit { text: "pin".into(), attr: String::new() });
+        popup.sync_candidates(&osk, false);
+        assert_eq!(popup.preedit, "pin");
+        assert!(popup.candidates.is_empty() && popup.is_active(false));
+    }
+
+    #[test]
+    fn suppressed_owner_revokes_old_input_and_ignores_new_events() {
+        let osk = typing(KbMode::Side);
+        let mut popup = ImePopupState::new();
+        popup.sync_candidates(&osk, false);
+        popup.reveal.snap(1.0);
+        popup.cand_hits.push((0, RectF::new(0.0, 0.0, 20.0, 20.0)));
+        let owner = osk.candidate_owner(true);
+        assert!(popup.route_tap(owner, 5.0, 5.0).is_none());
+        popup.sync_candidates(&osk, true);
+        popup.route_event(owner, KimpanelEvent::ShowLookupTable(true));
+        assert!(!popup.is_visible() && popup.candidates.is_empty());
+        assert!(popup.on_tap_action(5.0, 5.0).is_none());
+        assert!(!popup.show_lookup);
+    }
+
+    #[test]
+    fn owner_change_revokes_stale_physical_spot_anchor() {
+        let mut popup = ImePopupState::new();
+        popup.apply_event(KimpanelEvent::SpotRect {
+            x: 900,
+            y: 300,
+            w: 2,
+            h: 24,
+        });
+        assert!(popup.kimpanel_spot.is_some());
+
+        let osk = typing(KbMode::Side);
+        assert!(popup.sync_candidates(&osk, false));
+        assert_eq!(popup.owner, CandidateOwner::SidePopup);
+        assert_eq!(popup.kimpanel_spot, None);
+    }
+
+    #[test]
+    fn replacing_a_lookup_table_revokes_old_hits_before_the_next_frame() {
+        let mut popup = ImePopupState::new();
+        popup.show_lookup = true;
+        popup.candidates.push("文".into());
+        popup.reveal.snap(1.0);
+        popup.cand_hits.push((0, RectF::new(0.0, 0.0, 20.0, 20.0)));
+        let owner = CandidateOwner::PhysicalPopup;
+        assert!(popup.route_tap(owner, 5.0, 5.0).is_some());
+        popup.route_event(owner, KimpanelEvent::LookupTable {
+            labels: Vec::new(), candidates: vec!["字".into()],
+            has_prev: false, has_next: false, cursor: 0, layout: 0,
+        });
+        assert!(popup.route_tap(owner, 5.0, 5.0).is_none());
+    }
 }

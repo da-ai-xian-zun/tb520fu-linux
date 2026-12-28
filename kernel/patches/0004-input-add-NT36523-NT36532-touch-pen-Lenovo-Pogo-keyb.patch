@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 63c8e86483caf183ae711d15cdcadeda257fb08d Mon Sep 17 00:00:00 2001
 From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 12:00:00 +0000
-Subject: [PATCH] input: add NT36523/NT36532 touch+pen, Lenovo Pogo keyboard
- and Goodix FP
+Subject: [PATCH 04/16] input: add NT36523/NT36532 touch+pen, Lenovo Pogo
+ keyboard and Goodix FP
 
 Add NT36523/NT36532 touchscreen and stylus driver with drm_panel_follower
 ordering, Lenovo Pogo SERDEV keyboard driver, and Goodix GF3626 SPI
@@ -7704,3 +7704,6 @@ index 000000000..62c9346c5
 +	{.id = {0xFF, 0xFF, 0xFF, 0x76, 0x66, 0x03}, .mask = {0, 0, 0, 1, 1, 1},
 +		.mmap = &NT36676F_memory_map, .hwinfo = &NT36676F_hw_info}
 +};
+-- 
+2.98.0
+

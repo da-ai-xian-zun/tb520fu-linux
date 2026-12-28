@@ -13,6 +13,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::power_key::active_seat0_uid;
+use crate::thermal::ThermalReport;
 
 /// Public policy/desktop IPC socket exposed by `tb520fu-tuned` (`0660 root:video` + `SO_PEERCRED`).
 /// Kept at `/run/tb520fu-daemon.sock` for zero-breakage compatibility with Niri EDR, Shell,
@@ -21,6 +22,15 @@ pub const SOCK_PATH: &str = "/run/tb520fu-daemon.sock";
 
 /// Internal root-only hardware safety IPC socket exposed by `tb520fu-safetyd` (`0600 root:root`).
 pub const SAFETY_SOCK_PATH: &str = "/run/tb520fu-safetyd.sock";
+/// Declarative minimal board hardware safety daemon socket on V2 `@arch` / `@debian-gnome`.
+pub const HWD_SOCK_PATH: &str = "/run/tb520fu/hwd.sock";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCred {
+    pub pid: i32,
+    pub uid: u32,
+    pub gid: u32,
+}
 
 pub const MAX_IPC_CLIENTS: usize = 32;
 pub const MAX_IPC_LINE_BYTES: usize = 16 * 1024;
@@ -46,6 +56,27 @@ pub enum SafetyReq {
     SetBatteryMaintenance { enabled: bool },
     SetTorch { enabled: bool },
     ToggleTorch,
+    /// Dual-tone lamp (`white:flash-1` cool + `yellow:flash-0` warm): total brightness
+    /// `0..=100 %` plus optional Kelvin colour temperature (`None` keeps the current CCT,
+    /// default `5000 K` = B2 `awb_initialCCT`). `brightness_pct == 0` turns the lamp off.
+    SetLamp {
+        brightness_pct: u8,
+        #[serde(default)]
+        cct_k: Option<u16>,
+    },
+    /// Camera/document-scan pre-flash: metering pulse then optional main pulse, followed
+    /// by a cooldown. Durations are clamped server-side (`dual_led::MAX_*FLASH_MS`).
+    Preflash {
+        #[serde(default)]
+        preflash_ms: Option<u16>,
+        #[serde(default)]
+        main_ms: Option<u16>,
+        #[serde(default)]
+        cct_k: Option<u16>,
+        #[serde(default)]
+        brightness_pct: Option<u8>,
+    },
+    CancelPreflash,
     PowerOff,
     Reboot,
     RebootAndroid,
@@ -75,6 +106,55 @@ pub struct SafetyStatus {
     pub panel_on: bool,
     #[serde(default)]
     pub resume_seq: u64,
+    /// Multi-probe PMIC NTC guard report (USB-C, UFS, skin/quiet, camera flash, WLAN).
+    #[serde(default)]
+    pub thermal: Option<ThermalReport>,
+    /// Convenience mirror of `thermal.charge_blocked` for pre-thermal clients.
+    #[serde(default)]
+    pub charge_blocked: bool,
+    /// Dual-tone lamp request (0..=100 %), unaffected by the thermal cap.
+    #[serde(default)]
+    pub lamp_level_pct: u8,
+    /// Requested lamp colour temperature in Kelvin.
+    #[serde(default = "default_lamp_cct_k")]
+    pub lamp_cct_k: u16,
+    /// Cool-white LED (`white:flash-1`) duty written to sysfs (0..=255).
+    #[serde(default)]
+    pub lamp_cool: u8,
+    /// Warm-yellow LED (`yellow:flash-0`) duty written to sysfs (0..=255).
+    #[serde(default)]
+    pub lamp_warm: u8,
+    /// Thermal derate cap applied (100 nominal / 50 warning / 0 critical / 50 fault).
+    #[serde(default = "default_lamp_cap_pct")]
+    pub lamp_cap_pct: u8,
+    /// Flash NTC latch state: `nominal` / `warning` / `critical` / `sensor_fault`.
+    #[serde(default = "default_flash_state")]
+    pub flash_state: String,
+    /// Camera flash NTC (`pm8550_cam_flash_therm`) reading in degrees Celsius, if sampled.
+    #[serde(default)]
+    pub flash_temp_c: Option<f64>,
+    /// True while a pre-flash/main pulse is in flight.
+    #[serde(default)]
+    pub preflash_active: bool,
+    /// `idle` / `preflash` / `main` / `cooldown`.
+    #[serde(default = "default_preflash_phase")]
+    pub preflash_phase: String,
+}
+
+fn default_lamp_cct_k() -> u16 {
+    crate::dual_led::DEFAULT_CCT_K
+}
+
+fn default_lamp_cap_pct() -> u8 {
+    100
+}
+
+fn default_flash_state() -> String {
+    "nominal".into()
+}
+
+fn default_preflash_phase() -> String {
+    "idle".into()
 }
 
 impl Default for SafetyStatus {
@@ -94,6 +174,17 @@ impl Default for SafetyStatus {
             pen_iin_ma: 0,
             panel_on: true,
             resume_seq: 0,
+            thermal: None,
+            charge_blocked: false,
+            lamp_level_pct: 0,
+            lamp_cct_k: default_lamp_cct_k(),
+            lamp_cool: 0,
+            lamp_warm: 0,
+            lamp_cap_pct: 100,
+            flash_state: default_flash_state(),
+            flash_temp_c: None,
+            preflash_active: false,
+            preflash_phase: default_preflash_phase(),
         }
     }
 }
@@ -132,6 +223,24 @@ pub enum DaemonReq {
     },
     SetTorch { enabled: bool },
     ToggleTorch,
+    /// Dual-tone lamp brightness/CCT (mirrors `SafetyReq::SetLamp`).
+    SetLamp {
+        brightness_pct: u8,
+        #[serde(default)]
+        cct_k: Option<u16>,
+    },
+    /// Camera/document-scan pre-flash pulse (mirrors `SafetyReq::Preflash`).
+    Preflash {
+        #[serde(default)]
+        preflash_ms: Option<u16>,
+        #[serde(default)]
+        main_ms: Option<u16>,
+        #[serde(default)]
+        cct_k: Option<u16>,
+        #[serde(default)]
+        brightness_pct: Option<u8>,
+    },
+    CancelPreflash,
     SetChargeLimit { limit: u8 },
     SetBatteryMaintenance { enabled: bool },
     SetHighRefresh { enabled: bool },
@@ -155,6 +264,15 @@ pub enum DaemonReq {
     PowerOff,
     Reboot,
     RebootAndroid,
+    /// Dolby sound-field front-end profile switch (C2).  Either field may be omitted to
+    /// keep the current value; the daemon answers with the resolved `field_profile` and
+    /// writes a zero-pop parameter morph plan for the user-session applier.
+    SetFieldProfile {
+        #[serde(default)]
+        orientation: Option<String>,
+        #[serde(default)]
+        scene: Option<String>,
+    },
     /// Deprecated/removed root `nmcli` path: retained only so old clients receive an explicit error.
     WifiRescan,
     WifiConnect {
@@ -223,6 +341,26 @@ pub struct DaemonStatus {
     pub pen_action_seq: u64,
     #[serde(default)]
     pub pen_action_code: u32,
+    /// Active Dolby sound-field profile (e.g. `landscape-music`) reported by C2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_profile: Option<String>,
+    /// Dual-tone lamp state mirrored from `tb520fu-safetyd`.
+    #[serde(default)]
+    pub lamp_level_pct: u8,
+    #[serde(default = "default_lamp_cct_k")]
+    pub lamp_cct_k: u16,
+    #[serde(default)]
+    pub lamp_cool: u8,
+    #[serde(default)]
+    pub lamp_warm: u8,
+    #[serde(default = "default_lamp_cap_pct")]
+    pub lamp_cap_pct: u8,
+    #[serde(default = "default_flash_state")]
+    pub flash_state: String,
+    #[serde(default)]
+    pub flash_temp_c: Option<f64>,
+    #[serde(default)]
+    pub preflash_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,32 +427,48 @@ fn lookup_uid_name_and_gid(uid: u32) -> Option<(String, u32)> {
 }
 
 fn uid_in_group(uid: u32, group_name: &str) -> bool {
+    let Some(target_gid) = lookup_group_gid(group_name) else {
+        return false;
+    };
     let Some((username, primary_gid)) = lookup_uid_name_and_gid(uid) else {
         return false;
     };
-    if lookup_group_gid(group_name) == Some(primary_gid) {
+    if primary_gid == target_gid {
         return true;
     }
-    let Ok(group_txt) = fs::read_to_string("/etc/group") else {
+    let Ok(cname) = CString::new(username) else {
         return false;
     };
-    for line in group_txt.lines() {
-        let mut parts = line.split(':');
-        let Some(gname) = parts.next() else {
-            continue;
+    let mut ngroups: libc::c_int = 32;
+    let mut groups = vec![0 as libc::gid_t; ngroups as usize];
+    let rc = unsafe {
+        libc::getgrouplist(
+            cname.as_ptr(),
+            primary_gid as libc::gid_t,
+            groups.as_mut_ptr(),
+            &mut ngroups,
+        )
+    };
+    if rc == -1 && ngroups > 0 && (ngroups as usize) <= 1024 {
+        groups.resize(ngroups as usize, 0);
+        let rc2 = unsafe {
+            libc::getgrouplist(
+                cname.as_ptr(),
+                primary_gid as libc::gid_t,
+                groups.as_mut_ptr(),
+                &mut ngroups,
+            )
         };
-        if gname != group_name {
-            continue;
+        if rc2 < 0 {
+            return false;
         }
-        let _pw = parts.next();
-        let _gid = parts.next();
-        if let Some(members) = parts.next() {
-            if members.split(',').any(|m| m.trim() == username) {
-                return true;
-            }
-        }
+    } else if rc < 0 {
+        return false;
     }
-    false
+    groups
+        .iter()
+        .take(ngroups.max(0) as usize)
+        .any(|&g| g == target_gid)
 }
 
 fn is_greeter_uid(uid: u32) -> bool {
@@ -322,13 +476,14 @@ fn is_greeter_uid(uid: u32) -> bool {
         .is_some_and(|(name, _)| name == "_greetd" || name == "greeter")
 }
 
-pub fn peer_uid_raw<S: AsRawFd>(stream: &S) -> Option<u32> {
+pub fn peer_cred_raw<S: AsRawFd>(stream: &S) -> Option<PeerCred> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: u32::MAX,
         gid: u32::MAX,
     };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let expected = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let mut len = expected;
     let rc = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),
@@ -338,31 +493,158 @@ pub fn peer_uid_raw<S: AsRawFd>(stream: &S) -> Option<u32> {
             &mut len,
         )
     };
-    if rc == 0 {
-        Some(cred.uid)
+    if rc == 0 && len == expected && cred.pid > 0 {
+        Some(PeerCred {
+            pid: cred.pid,
+            uid: cred.uid,
+            gid: cred.gid,
+        })
     } else {
         None
     }
 }
 
-pub fn peer_tier<S: AsRawFd>(stream: &S) -> (PeerTier, u32) {
-    let Some(uid) = peer_uid_raw(stream) else {
-        return (PeerTier::Denied, u32::MAX);
+pub fn peer_uid_raw<S: AsRawFd>(stream: &S) -> Option<u32> {
+    peer_cred_raw(stream).map(|c| c.uid)
+}
+
+pub fn peer_tier_with_cred<S: AsRawFd>(stream: &S) -> (PeerTier, Option<PeerCred>) {
+    let Some(cred) = peer_cred_raw(stream) else {
+        return (PeerTier::Denied, None);
     };
+    let uid = cred.uid;
     if uid == 0 {
-        return (PeerTier::Root, uid);
+        return (PeerTier::Root, Some(cred));
     }
     let active_uid = active_seat0_uid();
     if is_greeter_uid(uid) {
         if active_uid == Some(uid) || active_uid.is_none() {
-            return (PeerTier::Greeter, uid);
+            return (PeerTier::Greeter, Some(cred));
         }
-        return (PeerTier::Denied, uid);
+        return (PeerTier::Denied, Some(cred));
     }
-    if uid >= 1000 && (active_uid == Some(uid) || uid_in_group(uid, "sudo")) {
-        return (PeerTier::DesktopUser, uid);
+    // require active local `seat0` ownership (no remote SSH `sudo`-group bypass).
+    if uid >= 1000 && (active_uid == Some(uid) || (active_uid.is_none() && uid_in_group(uid, "video"))) {
+        return (PeerTier::DesktopUser, Some(cred));
     }
-    (PeerTier::Denied, uid)
+    (PeerTier::Denied, Some(cred))
+}
+
+pub fn peer_tier<S: AsRawFd>(stream: &S) -> (PeerTier, u32) {
+    let (tier, cred) = peer_tier_with_cred(stream);
+    (tier, cred.map_or(u32::MAX, |c| c.uid))
+}
+
+/// Standard Polkit action ID required for privileged system/hardware mutations.
+pub fn polkit_action_for_req(req: &DaemonReq) -> Option<&'static str> {
+    match req {
+        DaemonReq::SetChargeLimit { .. } | DaemonReq::SetBatteryMaintenance { .. } => {
+            Some("org.tb520fu.hwd.configure")
+        }
+        DaemonReq::RebootAndroid => Some("org.tb520fu.hwd.reboot-android"),
+        DaemonReq::PowerOff => Some("org.freedesktop.login1.power-off"),
+        DaemonReq::Reboot => Some("org.freedesktop.login1.reboot"),
+        _ => None,
+    }
+}
+
+/// Authorize a privileged IPC request via standard Polkit `pkcheck` (bounded 15s timeout).
+pub fn authorize_polkit_peer(cred: PeerCred, action_id: &str) -> Result<(), String> {
+    if cred.uid == 0 {
+        return Ok(());
+    }
+    let pkcheck = "/usr/bin/pkcheck";
+    if !std::path::Path::new(pkcheck).is_file() {
+        return Err("Polkit (/usr/bin/pkcheck) unavailable; root required".into());
+    }
+    let mut child = std::process::Command::new(pkcheck)
+        .args([
+            "--action-id",
+            action_id,
+            "--process",
+            &cred.pid.to_string(),
+            "--allow-user-interaction",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn pkcheck: {e}"))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => return Ok(()),
+            Ok(Some(st)) => {
+                return Err(format!(
+                    "Polkit denied {action_id} for uid={} pid={} ({st})",
+                    cred.uid, cred.pid
+                ));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("Polkit authorization timed out for {action_id}"));
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait pkcheck: {e}"));
+            }
+        }
+    }
+}
+
+/// Prefer systemd `.socket` activation (`LISTEN_FDS >= 1`, fd 3) so socket creation is atomic and
+/// never suffers TOCTOU unlink/chmod races or full-slot cascade restarts.
+pub fn acquire_systemd_or_bind_std_listener(
+    sock_path: &std::path::Path,
+    gid: Option<u32>,
+    mode: u32,
+) -> Result<std::os::unix::net::UnixListener, String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::FromRawFd;
+
+    let listen_pid = std::env::var("LISTEN_PID")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok());
+    let listen_fds = std::env::var("LISTEN_FDS")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    if listen_pid == Some(std::process::id()) && listen_fds >= 1 {
+        let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(3) };
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set_nonblocking(fd 3): {e}"))?;
+        return Ok(listener);
+    }
+
+    if let Some(parent) = sock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::symlink_metadata(sock_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink socket path {}", sock_path.display()));
+        }
+        let _ = fs::remove_file(sock_path);
+    }
+    let listener = std::os::unix::net::UnixListener::bind(sock_path)
+        .map_err(|e| format!("bind {}: {e}", sock_path.display()))?;
+    if let Some(g) = gid {
+        if let Ok(cpath) = CString::new(sock_path.to_string_lossy().as_bytes()) {
+            unsafe {
+                let _ = libc::chown(cpath.as_ptr(), 0, g);
+            }
+        }
+    }
+    let _ = fs::set_permissions(sock_path, fs::Permissions::from_mode(mode));
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking {}: {e}", sock_path.display()))?;
+    Ok(listener)
 }
 
 pub fn request_allowed(tier: PeerTier, req: &DaemonReq) -> bool {
@@ -377,6 +659,9 @@ pub fn request_allowed(tier: PeerTier, req: &DaemonReq) -> bool {
             | DaemonReq::Edr { .. }
             | DaemonReq::SetTorch { .. }
             | DaemonReq::ToggleTorch
+            | DaemonReq::SetLamp { .. }
+            | DaemonReq::Preflash { .. }
+            | DaemonReq::CancelPreflash
             | DaemonReq::SetChargeLimit { .. }
             | DaemonReq::SetBatteryMaintenance { .. }
             | DaemonReq::SetHighRefresh { .. }
@@ -385,6 +670,7 @@ pub fn request_allowed(tier: PeerTier, req: &DaemonReq) -> bool {
             | DaemonReq::InputActivity
             | DaemonReq::SetPowerProfile { .. }
             | DaemonReq::SetWaydroidActive { .. }
+            | DaemonReq::SetFieldProfile { .. }
             | DaemonReq::PowerOff
             | DaemonReq::Reboot
             | DaemonReq::RebootAndroid => true,
@@ -468,6 +754,17 @@ mod tests {
             },
             DaemonReq::SetTorch { enabled: true },
             DaemonReq::ToggleTorch,
+            DaemonReq::SetLamp {
+                brightness_pct: 60,
+                cct_k: Some(4500),
+            },
+            DaemonReq::Preflash {
+                preflash_ms: Some(150),
+                main_ms: Some(60),
+                cct_k: Some(5000),
+                brightness_pct: Some(100),
+            },
+            DaemonReq::CancelPreflash,
             DaemonReq::SetChargeLimit { limit: 90 },
             DaemonReq::SetBatteryMaintenance { enabled: true },
             DaemonReq::SetHighRefresh { enabled: false },
@@ -527,6 +824,86 @@ mod tests {
         let back2: SafetyStatus = serde_json::from_str(&js2).unwrap();
         assert_eq!(back2.charge_limit, 90);
         assert!(!back2.ok);
+        assert!(back2.thermal.is_none() && !back2.charge_blocked);
+
+        // A pre-C7 payload (no thermal fields at all) still deserializes with safe defaults.
+        let legacy = r#"{"ok":true,"torch":false,"charge_limit":90,"pen_docked":false,"pen_tx":false,"pen_level":-1,"pen_iin_ma":0}"#;
+        let parsed: SafetyStatus = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.ok && parsed.thermal.is_none() && !parsed.charge_blocked);
+
+        // And a thermal report survives the roundtrip including the blocked flag.
+        let mut with_thermal = SafetyStatus::default();
+        let mut rep = crate::thermal::ThermalReport::nominal();
+        rep.charge_blocked = true;
+        rep.torch_cap_pct = 50;
+        with_thermal.thermal = Some(rep.clone());
+        with_thermal.charge_blocked = true;
+        let js3 = serde_json::to_string(&with_thermal).unwrap();
+        let back3: SafetyStatus = serde_json::from_str(&js3).unwrap();
+        assert!(back3.charge_blocked);
+        assert_eq!(back3.thermal, Some(rep));
+    }
+
+    #[test]
+    fn dual_led_reqs_roundtrip_and_old_json_stays_compatible() {
+        // New requests serialize/deserialize with the same tagged `cmd` wire shape.
+        let js = serde_json::to_string(&SafetyReq::SetLamp {
+            brightness_pct: 75,
+            cct_k: None,
+        })
+        .unwrap();
+        assert!(js.contains("\"cmd\":\"set_lamp\""), "{js}");
+        let back: SafetyReq = serde_json::from_str(&js).unwrap();
+        assert!(matches!(
+            back,
+            SafetyReq::SetLamp {
+                brightness_pct: 75,
+                cct_k: None
+            }
+        ));
+
+        // `serde(default)` keeps wire compatibility: `cct_k` may be omitted by old callers.
+        let compat: SafetyReq =
+            serde_json::from_str("{\"cmd\":\"set_lamp\",\"brightness_pct\":40}").unwrap();
+        assert!(matches!(
+            compat,
+            SafetyReq::SetLamp {
+                brightness_pct: 40,
+                cct_k: None
+            }
+        ));
+
+        let pf: SafetyReq =
+            serde_json::from_str("{\"cmd\":\"preflash\",\"preflash_ms\":120}").unwrap();
+        assert!(matches!(
+            pf,
+            SafetyReq::Preflash {
+                preflash_ms: Some(120),
+                main_ms: None,
+                cct_k: None,
+                brightness_pct: None
+            }
+        ));
+
+        // Old `SetTorch` / `ToggleTorch` payloads are untouched.
+        let old: SafetyReq = serde_json::from_str("{\"cmd\":\"set_torch\",\"enabled\":true}").unwrap();
+        assert!(matches!(old, SafetyReq::SetTorch { enabled: true }));
+        let old_toggle: SafetyReq =
+            serde_json::from_str("{\"cmd\":\"toggle_torch\"}").unwrap();
+        assert!(matches!(old_toggle, SafetyReq::ToggleTorch));
+
+        // A pre-C3 safetyd JSON reply (no lamp_* fields) still deserializes with defaults.
+        let legacy = r#"{"ok":true,"torch":false,"charge_limit":90,"pen_docked":false,"pen_tx":false,"pen_level":-1,"pen_iin_ma":0}"#;
+        let st: SafetyStatus = serde_json::from_str(legacy).unwrap();
+        assert_eq!(st.lamp_level_pct, 0);
+        assert_eq!(st.lamp_cct_k, 5000);
+        assert_eq!(st.lamp_cool, 0);
+        assert_eq!(st.lamp_warm, 0);
+        assert_eq!(st.lamp_cap_pct, 100);
+        assert_eq!(st.flash_state, "nominal");
+        assert_eq!(st.flash_temp_c, None);
+        assert!(!st.preflash_active);
+        assert_eq!(st.preflash_phase, "idle");
     }
 
     #[test]

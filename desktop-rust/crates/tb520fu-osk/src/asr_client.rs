@@ -15,35 +15,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use serde::Deserialize;
-
-pub const MAX_ASR_LINE_BYTES: usize = 16 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AsrClientMsg {
-    Partial { text: String, seq: u64 },
-    Final { text: String, seq: u64 },
-    State { running: bool, source: String },
-    Error(String),
-    ConnectFailed(String),
-    Disconnected,
-}
-
-#[derive(Debug, Deserialize)]
-struct WireEnvelope {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    text: String,
-    #[serde(default)]
-    seq: u64,
-    #[serde(default)]
-    running: bool,
-    #[serde(default)]
-    source: String,
-    #[serde(default)]
-    msg: String,
-}
+pub use tb520fu_asr::event::{parse_wire_line, AsrClientMsg, MAX_ASR_LINE_BYTES};
 
 struct ActiveConn {
     conn_gen: u64,
@@ -72,6 +44,7 @@ pub struct AsrClient {
     wakeup_fd: Option<i32>,
     next_gen: u64,
     active: Option<ActiveConn>,
+    background_stop: bool,
 }
 
 impl Default for AsrClient {
@@ -87,7 +60,14 @@ impl AsrClient {
             wakeup_fd,
             next_gen: 1,
             active: None,
+            background_stop: false,
         }
+    }
+
+    /// Closing a caption session can involve a socket write, even on disconnect.
+    pub fn with_background_stop(mut self) -> Self {
+        self.background_stop = true;
+        self
     }
 
     pub fn set_wakeup_fd(&mut self, wakeup_fd: Option<i32>) {
@@ -154,7 +134,14 @@ impl AsrClient {
     /// Send `{"cmd":"stop"}` and immediately close the Unix socket.
     pub fn stop(&mut self) {
         if let Some(mut conn) = self.active.take() {
-            conn.shutdown_now();
+            if self.background_stop {
+                conn.cancelled.store(true, Ordering::SeqCst);
+                let _ = thread::Builder::new()
+                    .name("asr-stop".into())
+                    .spawn(move || conn.shutdown_now());
+            } else {
+                conn.shutdown_now();
+            }
         }
     }
 
@@ -228,34 +215,6 @@ fn read_bounded_json_line<R: BufRead>(reader: &mut R, buf: &mut String) -> std::
         ));
     }
     Ok(n)
-}
-
-pub fn parse_wire_line(line: &str) -> Option<AsrClientMsg> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let env: WireEnvelope = serde_json::from_str(trimmed).ok()?;
-    match env.kind.as_str() {
-        "partial" => Some(AsrClientMsg::Partial {
-            text: env.text,
-            seq: env.seq,
-        }),
-        "final" => Some(AsrClientMsg::Final {
-            text: env.text,
-            seq: env.seq,
-        }),
-        "state" => Some(AsrClientMsg::State {
-            running: env.running,
-            source: env.source,
-        }),
-        "error" => Some(AsrClientMsg::Error(if env.msg.is_empty() {
-            "ASR error".into()
-        } else {
-            env.msg
-        })),
-        _ => None,
-    }
 }
 
 fn run_reader_thread(

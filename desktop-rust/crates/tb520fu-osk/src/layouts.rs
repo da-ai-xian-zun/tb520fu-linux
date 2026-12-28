@@ -9,15 +9,33 @@ pub enum KbMode {
     Dock,
     Split,
     Float,
+    Side,
 }
 
 impl KbMode {
+    pub fn from_name(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "split" => Self::Split,
+            "float" => Self::Float,
+            "side" => Self::Side,
+            _ => Self::Dock,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Dock => "dock",
             Self::Split => "split",
             Self::Float => "float",
+            Self::Side => "side",
         }
+    }
+
+    /// True when the side-docked vertical-column keyboard is active (landscape only;
+    /// in portrait it automatically falls back to bottom-docked horizontal QWERTY
+    /// so the keyboard's short edge always squeezes the tablet's long edge).
+    pub fn is_side_landscape(self, portrait: bool) -> bool {
+        self == Self::Side && !portrait
     }
 }
 
@@ -108,6 +126,29 @@ impl KbMetrics {
         let u = (sw.min(sh) / 1003.0).clamp(0.80, 1.25);
         let hadj = hadj.clamp(0.80, 1.25);
 
+        if mode.is_side_landscape(portrait) {
+            let kb_w = (358.0 * u * hadj).round().clamp(250.0, 340.0);
+            let band_h = (48.0 * u).round();
+            let bot_h = (8.0 * u).round();
+            // Full height below the 36px TopBar exclusive_zone (`BAR_HEIGHT = 36`)
+            let kb_h = (sh - 36.0).max(360.0).round();
+            let key_h = (kb_h - band_h - bot_h).max(240.0);
+            return Self {
+                u,
+                fs: 0.84,
+                band_h,
+                key_h,
+                bot_h,
+                kb_w,
+                kb_h,
+                fpad: 0.0,
+                surf_w: kb_w as u32,
+                surf_h: kb_h as u32,
+                portrait,
+                split_half_frac: 0.0,
+            };
+        }
+
         let (design_w, band, key_h_base, bot, fs) = match mode {
             KbMode::Float => (485.0, 61.0, 279.0 * hadj, 30.0, 0.83),
             KbMode::Split => (
@@ -117,7 +158,7 @@ impl KbMetrics {
                 16.0,
                 0.94,
             ),
-            KbMode::Dock => (
+            KbMode::Dock | KbMode::Side => (
                 sw / u,
                 76.0,
                 (if portrait { 301.0 } else { 296.0 }) * hadj,
@@ -163,6 +204,14 @@ impl KbMetrics {
         let bh = (self.kb_h - slide_y.max(0.0)).max(0.0);
         if bh <= 1.0 {
             return Vec::new();
+        }
+        if mode.is_side_landscape(self.portrait) {
+            let sx = (slide_y.max(0.0)) * (self.kb_w / self.kb_h.max(1.0));
+            let rw = (self.kb_w - sx).max(0.0);
+            if rw <= 1.0 {
+                return Vec::new();
+            }
+            return vec![RectF::new(bx + sx, self.fpad, rw, self.kb_h)];
         }
         if mode == KbMode::Float {
             vec![RectF::new(bx, by, self.kb_w, bh)]
@@ -358,6 +407,183 @@ fn period_ch(zh: bool) -> &'static str {
 pub fn build_keys(mode: KbMode, layout: KbLayout, lang: Lang, m: &KbMetrics) -> Vec<KeyDef> {
     let zh = lang.is_cjk();
     let ja = lang == Lang::Ja;
+    if mode.is_side_landscape(m.portrait) && layout == KbLayout::Main {
+        // 5-column vertical QWERTY filling the right-edge exclusive_zone:
+        // Col 0 (outer): 1..9, 0 (`sd1..sd9, sd0` — types digits normally; selects IME candidates / pages while composing)
+        // Col 1: Q..P (10) | Col 2: A..L (9) | Col 3: Sep/Shift + Z..M + Sym + 123 (10)
+        // Col 4: Del + Comma + Space + Period + Lang + Enter (weighted vertical heights)
+        let pad_x = (5.0 * m.u).round();
+        let pad_y = (6.0 * m.u).round();
+        let gap_x = (4.0 * m.u).round();
+        let gap_y = (5.0 * m.u).round();
+        let col_weights = [0.86_f32, 1.0, 1.0, 1.0, 1.0];
+        let cols = col_weights.len();
+        let total_col_wt: f32 = col_weights.iter().sum();
+        let avail_w = (m.kb_w - 2.0 * pad_x - ((cols - 1) as f32) * gap_x).max(120.0);
+        let usable_h = (m.key_h - 2.0 * pad_y).max(120.0);
+        let mut out = Vec::with_capacity(46);
+
+        let mut col_xs = [0.0_f32; 5];
+        let mut col_ws = [0.0_f32; 5];
+        let mut acc_x = pad_x;
+        for i in 0..cols {
+            let w = (avail_w * (col_weights[i] / total_col_wt)).max(22.0);
+            col_xs[i] = acc_x;
+            col_ws[i] = w;
+            acc_x += w + gap_x;
+        }
+
+        let mut push_col = |col_idx: usize, items: Vec<(KeyDef, f32)>| {
+            let cx = col_xs[col_idx];
+            let cw = col_ws[col_idx];
+            let n = items.len();
+            let total_gap = if n > 1 { ((n - 1) as f32) * gap_y } else { 0.0 };
+            let total_w: f32 = items.iter().map(|(_, wt)| *wt).sum();
+            let avail_h = (usable_h - total_gap).max(1.0);
+            let mut y = m.band_h + pad_y;
+            for (mut kd, wt) in items {
+                let h = avail_h * (wt / total_w);
+                kd.rect = RectF::new(cx, y, cw, h);
+                out.push(kd);
+                y += h + gap_y;
+            }
+        };
+
+        // Col 0 (outermost column left of Q..P): 1..9, 0 (`sd1..sd9, sd0`)
+        const SIDE_DIGS: [(&str, &str); 10] = [
+            ("sd1", "1"),
+            ("sd2", "2"),
+            ("sd3", "3"),
+            ("sd4", "4"),
+            ("sd5", "5"),
+            ("sd6", "6"),
+            ("sd7", "7"),
+            ("sd8", "8"),
+            ("sd9", "9"),
+            ("sd0", "0"),
+        ];
+        push_col(
+            0,
+            SIDE_DIGS
+                .iter()
+                .map(|&(id, dc)| (mk(id, id, KeyKind::Digit, 0.0, 0.0, 0, 1, true, false, dc), 1.0))
+                .collect(),
+        );
+
+        // Col 1: Q..P
+        push_col(
+            1,
+            QWERTY[0..10]
+                .iter()
+                .map(|&k| (mk(k, k, KeyKind::Char, 0.0, 0.0, 1, 1, false, false, ""), 1.0))
+                .collect(),
+        );
+        // Col 2: A..L
+        push_col(
+            2,
+            QWERTY[10..19]
+                .iter()
+                .map(|&k| (mk(k, k, KeyKind::Char, 0.0, 0.0, 2, 1, false, false, ""), 1.0))
+                .collect(),
+        );
+        // Col 3: Sep/Shift + Z..M + Sym + 123
+        let mut col3 = Vec::with_capacity(10);
+        col3.push((sep_key(zh, ja, 0.0, 0.0), 1.0));
+        for &k in &QWERTY[19..26] {
+            col3.push((mk(k, k, KeyKind::Char, 0.0, 0.0, 3, 1, false, false, ""), 1.0));
+        }
+        col3.push((mk("sym", "sym", KeyKind::Sym, 0.0, 0.0, 3, 1, true, false, ""), 1.0));
+        col3.push((mk("123", "123", KeyKind::Num, 0.0, 0.0, 3, 1, true, false, ""), 1.0));
+        push_col(3, col3);
+
+        // Col 4: Del + Comma + Space + Period + Lang + Enter
+        push_col(
+            4,
+            vec![
+                (mk("del", "del", KeyKind::Del, 0.0, 0.0, 4, 1, true, false, ""), 1.3),
+                (mk("comma", "comma", KeyKind::Punct, 0.0, 0.0, 4, 1, false, false, comma_ch(zh, ja)), 0.9),
+                (mk("space", "space", KeyKind::Space, 0.0, 0.0, 4, 1, false, false, " "), 3.2),
+                (mk("period", "period", KeyKind::Punct, 0.0, 0.0, 4, 1, false, false, period_ch(zh)), 0.9),
+                (mk("lang", "lang", KeyKind::Lang, 0.0, 0.0, 4, 1, true, false, ""), 1.0),
+                (mk("enter", "enter", KeyKind::Enter, 0.0, 0.0, 4, 1, true, true, ""), 2.0),
+            ],
+        );
+        return out;
+    }
+
+    if mode.is_side_landscape(m.portrait) && layout == KbLayout::Num {
+        // Dedicated 4-column × 7-row vertical Numpad & math strip for `KbMode::Side` (`~328 × 833 px`)
+        let pad_x = (6.0 * m.u).round();
+        let pad_y = (7.0 * m.u).round();
+        let gap_x = (5.0 * m.u).round();
+        let gap_y = (6.0 * m.u).round();
+        let cols = 4usize;
+        let cw = ((m.kb_w - 2.0 * pad_x - ((cols - 1) as f32) * gap_x) / (cols as f32)).max(24.0);
+        let usable_h = (m.key_h - 2.0 * pad_y).max(70.0);
+        let row_wts = [0.88_f32, 1.05, 1.05, 1.05, 1.02, 0.88, 1.07];
+        let total_wt: f32 = row_wts.iter().sum();
+        let total_gap_y = ((row_wts.len() - 1) as f32) * gap_y;
+        let avail_h = (usable_h - total_gap_y).max(28.0);
+
+        let rows: [[KeyDef; 4]; 7] = [
+            [
+                mk("plus", "plus", KeyKind::Digit, 0.0, 0.0, 0, 1, true, false, "+"),
+                mk("minus", "minus", KeyKind::Digit, 0.0, 0.0, 0, 1, true, false, "-"),
+                mk("mul", "mul", KeyKind::Digit, 0.0, 0.0, 0, 1, true, false, "*"),
+                mk("div", "div", KeyKind::Digit, 0.0, 0.0, 0, 1, true, false, "/"),
+            ],
+            [
+                mk("d1", "d1", KeyKind::Digit, 0.0, 0.0, 1, 1, false, false, "1"),
+                mk("d2", "d2", KeyKind::Digit, 0.0, 0.0, 1, 1, false, false, "2"),
+                mk("d3", "d3", KeyKind::Digit, 0.0, 0.0, 1, 1, false, false, "3"),
+                mk("del", "del", KeyKind::Del, 0.0, 0.0, 1, 1, true, false, ""),
+            ],
+            [
+                mk("d4", "d4", KeyKind::Digit, 0.0, 0.0, 2, 1, false, false, "4"),
+                mk("d5", "d5", KeyKind::Digit, 0.0, 0.0, 2, 1, false, false, "5"),
+                mk("d6", "d6", KeyKind::Digit, 0.0, 0.0, 2, 1, false, false, "6"),
+                mk("dot", "dot", KeyKind::Digit, 0.0, 0.0, 2, 1, true, false, "."),
+            ],
+            [
+                mk("d7", "d7", KeyKind::Digit, 0.0, 0.0, 3, 1, false, false, "7"),
+                mk("d8", "d8", KeyKind::Digit, 0.0, 0.0, 3, 1, false, false, "8"),
+                mk("d9", "d9", KeyKind::Digit, 0.0, 0.0, 3, 1, false, false, "9"),
+                mk("at", "at", KeyKind::Digit, 0.0, 0.0, 3, 1, true, false, "@"),
+            ],
+            [
+                mk("lparen", "lparen", KeyKind::Digit, 0.0, 0.0, 4, 1, true, false, "("),
+                mk("d0", "d0", KeyKind::Digit, 0.0, 0.0, 4, 1, false, false, "0"),
+                mk("rparen", "rparen", KeyKind::Digit, 0.0, 0.0, 4, 1, true, false, ")"),
+                mk("eq", "eq", KeyKind::Digit, 0.0, 0.0, 4, 1, true, false, "="),
+            ],
+            [
+                mk("colon", "colon", KeyKind::Digit, 0.0, 0.0, 5, 1, true, false, ":"),
+                mk("under", "under", KeyKind::Digit, 0.0, 0.0, 5, 1, true, false, "_"),
+                mk("hash", "hash", KeyKind::Digit, 0.0, 0.0, 5, 1, true, false, "#"),
+                mk("pct", "pct", KeyKind::Digit, 0.0, 0.0, 5, 1, true, false, "%"),
+            ],
+            [
+                mk("back", "back", KeyKind::Back, 0.0, 0.0, 6, 1, true, false, ""),
+                mk("sym", "sym", KeyKind::Sym, 0.0, 0.0, 6, 1, true, false, ""),
+                mk("space", "space", KeyKind::Space, 0.0, 0.0, 6, 1, true, false, " "),
+                mk("enter", "enter", KeyKind::Enter, 0.0, 0.0, 6, 1, true, true, ""),
+            ],
+        ];
+
+        let mut out = Vec::with_capacity(28);
+        let mut y = m.band_h + pad_y;
+        for (ri, row) in rows.into_iter().enumerate() {
+            let rh = avail_h * (row_wts[ri] / total_wt);
+            for (ci, mut kd) in row.into_iter().enumerate() {
+                let x = pad_x + (ci as f32) * (cw + gap_x);
+                kd.rect = RectF::new(x, y, cw, rh);
+                out.push(kd);
+            }
+            y += rh + gap_y;
+        }
+        return out;
+    }
+
     let (mut defs, cw, ch, ry, kh): (Vec<KeyDef>, f32, f32, [f32; 4], f32) = if layout == KbLayout::Num {
         let mut l = Vec::new();
         let xs = [195.0, 409.0, 623.0];
@@ -522,6 +748,546 @@ pub fn build_keys(mode: KbMode, layout: KbLayout, lang: Lang, m: &KbMetrics) -> 
     defs
 }
 
+/// Shared `KbMode::Side` Symbols subpanel geometry (`render_symbols` & `tap_symbols` stay 1:1 aligned).
+#[derive(Debug, Clone, Copy)]
+pub struct SideSymbolsGeom {
+    /// 4×2 top header pills: `0..7` = `SYM_CATS`, `7` = `锁定` toggle.
+    pub cat_rects: [RectF; 8],
+    pub grid_rect: RectF,
+    pub cols: usize,
+    pub cw: f32,
+    pub ch: f32,
+    /// Bottom 4-button action bar: `[返回, 空格, 退格, 回车]`.
+    pub bot_rects: [RectF; 4],
+}
+
+impl SideSymbolsGeom {
+    pub fn compute(m: &KbMetrics, sym_cat: usize) -> Self {
+        let u = m.u;
+        let inset = 8.0 * u;
+        let full_w = (m.kb_w - 2.0 * inset).max(120.0);
+        let cat_gap_x = 5.0 * u;
+        let cat_gap_y = 4.0 * u;
+        let cat_h = 33.0 * u;
+        let cat_w = (full_w - 3.0 * cat_gap_x) / 4.0;
+        let cat_y0 = m.band_h + 5.0 * u;
+        let cat_y1 = cat_y0 + cat_h + cat_gap_y;
+        let mut cat_rects = [RectF::default(); 8];
+        for (i, slot) in cat_rects.iter_mut().enumerate() {
+            let c = (i % 4) as f32;
+            let y = if i < 4 { cat_y0 } else { cat_y1 };
+            *slot = RectF::new(inset + c * (cat_w + cat_gap_x), y, cat_w, cat_h);
+        }
+
+        let bot_h = 46.0 * u;
+        let bot_y = m.kb_h - m.bot_h - bot_h;
+        let bot_gap = 5.0 * u;
+        let wts = [1.0_f32, 1.32, 0.92, 1.04];
+        let wt_sum: f32 = wts.iter().sum();
+        let avail_bw = (full_w - 3.0 * bot_gap).max(80.0);
+        let mut bot_rects = [RectF::default(); 4];
+        let mut bx = inset;
+        for i in 0..4 {
+            let bw = avail_bw * (wts[i] / wt_sum);
+            bot_rects[i] = RectF::new(bx, bot_y, bw, bot_h);
+            bx += bw + bot_gap;
+        }
+
+        let grid_top = cat_y1 + cat_h + 6.0 * u;
+        let grid_h = (bot_y - 6.0 * u - grid_top).max(52.0 * u);
+        let grid_rect = RectF::new(inset, grid_top, full_w, grid_h);
+        let cols = if sym_cat == 2 { 3 } else { 5 };
+        let cw = full_w / (cols as f32);
+        let ch = 52.0 * u;
+
+        Self {
+            cat_rects,
+            grid_rect,
+            cols,
+            cw,
+            ch,
+            bot_rects,
+        }
+    }
+}
+
+/// Shared `KbMode::Side` Emoji subpanel geometry (`render_emoji` & `tap_emoji`).
+#[derive(Debug, Clone, Copy)]
+pub struct SideEmojiGeom {
+    pub grid_rect: RectF,
+    pub cols: usize,
+    pub cw: f32,
+    pub ch: f32,
+    pub cat_track_rect: RectF,
+    pub cat_w: f32,
+    pub back_rect: RectF,
+    pub del_rect: RectF,
+}
+
+impl SideEmojiGeom {
+    pub fn compute(m: &KbMetrics) -> Self {
+        let u = m.u;
+        let inset = 8.0 * u;
+        let full_w = (m.kb_w - 2.0 * inset).max(120.0);
+        let act_h = 42.0 * u;
+        let act_y = m.kb_h - m.bot_h - act_h;
+        let act_gap = 6.0 * u;
+        let half_w = (full_w - act_gap) * 0.5;
+        let back_rect = RectF::new(inset, act_y, half_w, act_h);
+        let del_rect = RectF::new(inset + half_w + act_gap, act_y, half_w, act_h);
+
+        let cat_h = 35.0 * u;
+        let cat_y = act_y - 5.0 * u - cat_h;
+        let cat_track_rect = RectF::new(inset, cat_y, full_w, cat_h);
+        let cat_w = full_w / (EMOJI_CATS.len() as f32);
+
+        let grid_top = m.band_h + 6.0 * u;
+        let grid_h = (cat_y - 6.0 * u - grid_top).max(54.0 * u);
+        let grid_rect = RectF::new(inset, grid_top, full_w, grid_h);
+        let cols = 5usize;
+        let cw = full_w / (cols as f32);
+        let ch = 54.0 * u;
+
+        Self {
+            grid_rect,
+            cols,
+            cw,
+            ch,
+            cat_track_rect,
+            cat_w,
+            back_rect,
+            del_rect,
+        }
+    }
+}
+
+/// Shared `KbMode::Side` Candidates subpanel geometry (`render_candidates_panel` & `tap_candidates`).
+#[derive(Debug, Clone, Copy)]
+pub struct SideCandidatesGeom {
+    pub grid_rect: RectF,
+    pub cols: usize,
+    pub cw: f32,
+    pub ch: f32,
+    pub bot_rects: [RectF; 3],
+}
+
+impl SideCandidatesGeom {
+    pub fn compute(m: &KbMetrics) -> Self {
+        let u = m.u;
+        let inset = 8.0 * u;
+        let full_w = (m.kb_w - 2.0 * inset).max(120.0);
+        let bot_h = 44.0 * u;
+        let bot_y = m.kb_h - m.bot_h - bot_h;
+        let bot_gap = 6.0 * u;
+        let bw = (full_w - 2.0 * bot_gap) / 3.0;
+        let bot_rects = [
+            RectF::new(inset, bot_y, bw, bot_h),
+            RectF::new(inset + bw + bot_gap, bot_y, bw, bot_h),
+            RectF::new(inset + 2.0 * (bw + bot_gap), bot_y, bw, bot_h),
+        ];
+
+        let grid_top = m.band_h + 6.0 * u;
+        let grid_h = (bot_y - 6.0 * u - grid_top).max(56.0 * u);
+        let grid_rect = RectF::new(inset, grid_top, full_w, grid_h);
+        let cols = 3usize;
+        let cw = full_w / (cols as f32);
+        let ch = 56.0 * u;
+
+        Self {
+            grid_rect,
+            cols,
+            cw,
+            ch,
+            bot_rects,
+        }
+    }
+}
+
+/// Shared Toolbox grid geometry (`render_toolbox` & `tap_toolbox`), capping tile height in `KbMode::Side`.
+pub fn toolbox_cell_geom(
+    m: &KbMetrics,
+    is_float: bool,
+    is_side: bool,
+    tile_count: usize,
+) -> (f32, f32, f32, usize, f32, f32) {
+    let u = m.u;
+    let inset = 12.5 * u;
+    let gap = if is_side { 9.0 * u } else { 12.0 * u };
+    let top_y = m.band_h + 6.0 * u;
+    let cols = if is_side {
+        2
+    } else if is_float {
+        4
+    } else {
+        6
+    };
+    let grid_w = (m.kb_w - 2.0 * inset).max(80.0);
+    let grid_h = (m.kb_h - top_y - m.bot_h).max(80.0);
+    let cw = (grid_w - ((cols - 1) as f32) * gap) / (cols as f32);
+    let rows = (tile_count.max(1) + cols - 1) / cols;
+    let raw_ch = (grid_h - ((rows - 1) as f32) * gap) / (rows as f32);
+    let ch = if is_side { raw_ch.min(78.0 * u) } else { raw_ch };
+    (inset, gap, top_y, cols, cw, ch)
+}
+
+/// Shared LayoutPicker card geometry (`render_layout_picker` & `tap_layout_picker`).
+pub fn layout_picker_rects(m: &KbMetrics, is_side: bool) -> ([RectF; 5], f32, [RectF; 4]) {
+    let u = m.u;
+    let inset = if is_side { 10.0 * u } else { 16.0 * u };
+    let gap = if is_side { 8.0 * u } else { 12.0 * u };
+    let w = (m.kb_w - 2.0 * inset).max(120.0);
+    let row1_y = m.band_h + 36.0 * u;
+
+    if is_side {
+        let ch = 60.0 * u;
+        let cw3 = (w - 2.0 * gap) / 3.0;
+        let cw2 = (w - gap) * 0.5;
+        let r1_b = row1_y + ch + gap;
+        let lang_rects = [
+            RectF::new(inset, row1_y, cw3, ch),
+            RectF::new(inset + cw3 + gap, row1_y, cw3, ch),
+            RectF::new(inset + 2.0 * (cw3 + gap), row1_y, cw3, ch),
+            RectF::new(inset, r1_b, cw2, ch),
+            RectF::new(inset + cw2 + gap, r1_b, cw2, ch),
+        ];
+        let mode_title_y = r1_b + ch + 14.0 * u;
+        let m_y0 = mode_title_y + 28.0 * u;
+        let m_y1 = m_y0 + ch + gap;
+        let mode_rects = [
+            RectF::new(inset, m_y0, cw2, ch),
+            RectF::new(inset + cw2 + gap, m_y0, cw2, ch),
+            RectF::new(inset, m_y1, cw2, ch),
+            RectF::new(inset + cw2 + gap, m_y1, cw2, ch),
+        ];
+        (lang_rects, mode_title_y, mode_rects)
+    } else {
+        let ch = 74.0 * u;
+        let cw1 = (w - 4.0 * gap) / 5.0;
+        let mut lang_rects = [RectF::default(); 5];
+        for (i, slot) in lang_rects.iter_mut().enumerate() {
+            *slot = RectF::new(inset + (i as f32) * (cw1 + gap), row1_y, cw1, ch);
+        }
+        let mode_title_y = row1_y + 78.0 * u + 8.0 * u;
+        let row2_y = row1_y + 78.0 * u + 36.0 * u;
+        let cw2 = (w - 3.0 * gap) / 4.0;
+        let mut mode_rects = [RectF::default(); 4];
+        for (i, slot) in mode_rects.iter_mut().enumerate() {
+            *slot = RectF::new(inset + (i as f32) * (cw2 + gap), row2_y, cw2, ch);
+        }
+        (lang_rects, mode_title_y, mode_rects)
+    }
+}
+
+/// Shared Feedback subpanel geometry (`feedback_vol_rect`, `render_feedback`, `tap_feedback`).
+#[derive(Debug, Clone, Copy)]
+pub struct FeedbackPanelGeom {
+    pub vol_title_rect: RectF,
+    pub vol_rect: RectF,
+    pub style_title_rect: RectF,
+    pub style_track_rect: RectF,
+    pub style_rects: [RectF; 3],
+}
+
+impl FeedbackPanelGeom {
+    pub fn compute(m: &KbMetrics) -> Self {
+        let u = m.u;
+        let inset = 16.0 * u;
+        let col_w = (m.kb_w - 2.0 * inset).max(120.0);
+        let vol_title_rect = RectF::new(inset, m.band_h + 12.0 * u, col_w, 26.0 * u);
+        let vol_rect = RectF::new(inset, m.band_h + 44.0 * u, col_w, 54.0 * u);
+        let style_title_rect = RectF::new(inset, m.band_h + 104.0 * u, col_w, 24.0 * u);
+        let style_y = m.band_h + 132.0 * u;
+        let style_track_rect = RectF::new(inset, style_y, col_w, 54.0 * u);
+        let sw = (col_w - 16.0 * u) / 3.0;
+        let mut style_rects = [RectF::default(); 3];
+        for (i, slot) in style_rects.iter_mut().enumerate() {
+            *slot = RectF::new(
+                inset + 4.0 * u + (i as f32) * (sw + 4.0 * u),
+                style_y + 4.0 * u,
+                sw,
+                46.0 * u,
+            );
+        }
+        Self {
+            vol_title_rect,
+            vol_rect,
+            style_title_rect,
+            style_track_rect,
+            style_rects,
+        }
+    }
+}
+
+/// Shared TextEdit subpanel geometry (`edit_trackpad_rect`, `render_text_edit`, `tap_text_edit`).
+#[derive(Debug, Clone, Copy)]
+pub struct TextEditPanelGeom {
+    pub pad_rect: RectF,
+    pub cross_rects: [RectF; 7],
+    pub bot_rects: [RectF; 5],
+}
+
+impl TextEditPanelGeom {
+    pub const CROSS_GRID: [(usize, usize); 7] = [
+        (0, 0),
+        (1, 0),
+        (2, 0),
+        (0, 1),
+        (1, 1),
+        (2, 1),
+        (1, 2),
+    ];
+
+    pub fn compute(m: &KbMetrics, stacked: bool) -> Self {
+        let u = m.u;
+        let inset = 12.5 * u;
+        let gap = 12.0 * u;
+        let row_h = 58.0 * u;
+        let top_y = m.band_h + 6.0 * u;
+        let area_w = (m.kb_w - 2.0 * inset).max(120.0);
+        let area_h = (m.kb_h - top_y - m.bot_h).max(120.0);
+        let act_w = (area_w - 4.0 * gap) / 5.0;
+        let pw = if stacked { area_w } else { 3.0 * act_w + 2.0 * gap };
+        let ph = if stacked {
+            (area_h - row_h - 2.0 * gap) * 0.48
+        } else {
+            area_h - row_h - gap
+        };
+        let pad_rect = RectF::new(inset, top_y, pw, ph);
+
+        let cross_x = if stacked { inset } else { pad_rect.x + pad_rect.w + gap };
+        let cross_y = if stacked { pad_rect.y + pad_rect.h + gap } else { top_y };
+        let cross_w = if stacked { area_w } else { inset + area_w - cross_x };
+        let cross_h = pad_rect.h;
+        let bw = (cross_w - 20.0 * u) / 3.0;
+        let bh = (cross_h - 20.0 * u) / 3.0;
+        let mut cross_rects = [RectF::default(); 7];
+        for (i, &(c, r)) in Self::CROSS_GRID.iter().enumerate() {
+            cross_rects[i] = RectF::new(
+                cross_x + (c as f32) * (bw + 10.0 * u),
+                cross_y + (r as f32) * (bh + 10.0 * u),
+                bw,
+                bh,
+            );
+        }
+
+        let bot_y = top_y + area_h - row_h;
+        let mut bot_rects = [RectF::default(); 5];
+        for (i, slot) in bot_rects.iter_mut().enumerate() {
+            *slot = RectF::new(inset + (i as f32) * (act_w + gap), bot_y, act_w, row_h);
+        }
+        Self {
+            pad_rect,
+            cross_rects,
+            bot_rects,
+        }
+    }
+}
+
+/// Shared `Dock`/`Split`/`Float` Symbols subpanel geometry (`render_symbols` & `tap_symbols`).
+#[derive(Debug, Clone, Copy)]
+pub struct DockSymbolsGeom {
+    pub grid_rect: RectF,
+    pub cols: usize,
+    pub cw: f32,
+    pub ch: f32,
+    pub right_rects: [RectF; 3],
+    pub back_rect: RectF,
+    pub cat_track_rect: RectF,
+    pub cat_w: f32,
+    pub lock_rect: RectF,
+}
+
+impl DockSymbolsGeom {
+    pub fn compute(m: &KbMetrics, is_float: bool, sym_cat: usize) -> Self {
+        let u = m.u;
+        let inset = 12.5 * u;
+        let gap = 10.0 * u;
+        let row_h = 56.0 * u;
+        let top_y = m.band_h + 6.0 * u;
+        let bar_y = m.kb_h - m.bot_h - row_h;
+        let grid_h = (bar_y - top_y - 10.0 * u).max(54.0 * u);
+        let right_w = if is_float { 74.0 * u } else { 108.0 * u };
+        let grid_w = (m.kb_w - 2.0 * inset - right_w - gap).max(100.0);
+        let grid_rect = RectF::new(inset, top_y, grid_w, grid_h);
+        let cols = if is_float { 5 } else if sym_cat == 1 { 11 } else { 10 };
+        let cw = grid_w / (cols as f32);
+        let ch = grid_h / 3.0;
+
+        let rx = m.kb_w - inset - right_w;
+        let rh = (grid_h - 12.0 * u) / 3.0;
+        let mut right_rects = [RectF::default(); 3];
+        for (i, slot) in right_rects.iter_mut().enumerate() {
+            *slot = RectF::new(rx, top_y + (i as f32) * (rh + 6.0 * u), right_w, rh);
+        }
+
+        let back_rect = RectF::new(inset, bar_y, 84.0 * u, row_h);
+        let mid_x = inset + 92.0 * u;
+        let mid_w = (m.kb_w - 2.0 * inset - 192.0 * u).max(70.0);
+        let cat_track_rect = RectF::new(mid_x, bar_y, mid_w, row_h);
+        let cat_w = mid_w / (SYM_CATS.len() as f32);
+        let lock_rect = RectF::new(m.kb_w - inset - 92.0 * u, bar_y, 92.0 * u, row_h);
+
+        Self {
+            grid_rect,
+            cols,
+            cw,
+            ch,
+            right_rects,
+            back_rect,
+            cat_track_rect,
+            cat_w,
+            lock_rect,
+        }
+    }
+}
+
+/// Shared `Dock`/`Split`/`Float` Emoji subpanel geometry (`render_emoji` & `tap_emoji`).
+#[derive(Debug, Clone, Copy)]
+pub struct DockEmojiGeom {
+    pub grid_rect: RectF,
+    pub cols: usize,
+    pub cw: f32,
+    pub ch: f32,
+    pub back_rect: RectF,
+    pub cat_track_rect: RectF,
+    pub cat_w: f32,
+    pub del_rect: RectF,
+}
+
+impl DockEmojiGeom {
+    pub fn compute(m: &KbMetrics, is_float: bool) -> Self {
+        let u = m.u;
+        let inset = 12.5 * u;
+        let row_h = 56.0 * u;
+        let top_y = m.band_h + 6.0 * u;
+        let bar_y = m.kb_h - m.bot_h - row_h;
+        let grid_h = (bar_y - top_y - 10.0 * u).max(56.0 * u);
+        let grid_w = (m.kb_w - 2.0 * inset).max(120.0);
+        let grid_rect = RectF::new(inset, top_y, grid_w, grid_h);
+        let cols = if is_float { 7 } else { 13 };
+        let cw = grid_w / (cols as f32);
+        let ch = 56.0 * u;
+
+        let back_rect = RectF::new(inset, bar_y, 84.0 * u, row_h);
+        let mid_x = inset + 92.0 * u;
+        let mid_w = (m.kb_w - 2.0 * inset - 184.0 * u).max(70.0);
+        let cat_track_rect = RectF::new(mid_x, bar_y, mid_w, row_h);
+        let cat_w = mid_w / (EMOJI_CATS.len() as f32);
+        let del_rect = RectF::new(m.kb_w - inset - 84.0 * u, bar_y, 84.0 * u, row_h);
+
+        Self {
+            grid_rect,
+            cols,
+            cw,
+            ch,
+            back_rect,
+            cat_track_rect,
+            cat_w,
+            del_rect,
+        }
+    }
+}
+
+/// Shared `Dock`/`Split`/`Float` Candidates subpanel geometry (`render_candidates_panel` & `tap_candidates`).
+#[derive(Debug, Clone, Copy)]
+pub struct DockCandidatesGeom {
+    pub grid_rect: RectF,
+    pub cols: usize,
+    pub cw: f32,
+    pub ch: f32,
+    pub right_rects: [RectF; 3],
+}
+
+impl DockCandidatesGeom {
+    pub fn compute(m: &KbMetrics, is_float: bool) -> Self {
+        let u = m.u;
+        let inset = 12.5 * u;
+        let gap = 10.0 * u;
+        let top_y = m.band_h + 6.0 * u;
+        let area_h = (m.kb_h - top_y - m.bot_h).max(62.0 * u);
+        let right_w = if is_float { 78.0 * u } else { 112.0 * u };
+        let grid_w = (m.kb_w - 2.0 * inset - right_w - gap).max(100.0);
+        let grid_rect = RectF::new(inset, top_y, grid_w, area_h);
+        let cols = if is_float { 3 } else { 6 };
+        let cw = grid_w / (cols as f32);
+        let ch = 62.0 * u;
+
+        let rx = m.kb_w - inset - right_w;
+        let rh = (area_h - 16.0 * u) / 3.0;
+        let mut right_rects = [RectF::default(); 3];
+        for (i, slot) in right_rects.iter_mut().enumerate() {
+            *slot = RectF::new(rx, top_y + (i as f32) * (rh + 8.0 * u), right_w, rh);
+        }
+
+        Self {
+            grid_rect,
+            cols,
+            cw,
+            ch,
+            right_rects,
+        }
+    }
+}
+
+/// Shared Clipboard subpanel geometry (`render_clipboard` & `tap_clipboard`).
+#[derive(Debug, Clone, Copy)]
+pub struct ClipboardPanelGeom {
+    pub clear_hit_rect: RectF,
+    pub cat_rects: [RectF; 4],
+    pub grid_rect: RectF,
+    pub cols: usize,
+    pub cw: f32,
+    pub ch: f32,
+    pub gap: f32,
+    pub pin_hit_w: f32,
+}
+
+impl ClipboardPanelGeom {
+    pub fn compute(m: &KbMetrics, single_col: bool) -> Self {
+        let u = m.u;
+        let inset = 12.5 * u;
+        let cat_y = m.band_h + 8.0 * u;
+        let cat_gap = 6.0 * u;
+        let cw_cat = ((m.kb_w - 2.0 * inset - 3.0 * cat_gap) / 4.0).min(84.0 * u);
+        let mut cat_rects = [RectF::default(); 4];
+        for (i, slot) in cat_rects.iter_mut().enumerate() {
+            *slot = RectF::new(inset + (i as f32) * (cw_cat + cat_gap), cat_y, cw_cat, 36.0 * u);
+        }
+
+        let gap = 10.0 * u;
+        let grid_y = m.band_h + 54.0 * u;
+        let grid_h = (m.kb_h - grid_y - m.bot_h).max(82.0 * u);
+        let grid_w = (m.kb_w - 2.0 * inset).max(120.0);
+        let grid_rect = RectF::new(inset, grid_y, grid_w, grid_h);
+        let cols = if single_col { 1 } else { 3 };
+        let cw = (grid_w - ((cols - 1) as f32) * gap) / (cols as f32);
+        let ch = 82.0 * u;
+        let clear_hit_rect = RectF::new((m.kb_w - 110.0 * u).max(0.0), 0.0, 110.0 * u, m.band_h);
+
+        Self {
+            clear_hit_rect,
+            cat_rects,
+            grid_rect,
+            cols,
+            cw,
+            ch,
+            gap,
+            pin_hit_w: 46.0 * u,
+        }
+    }
+
+    pub fn card_local_rect(&self, idx: usize, scroll_y: f32) -> RectF {
+        let c = idx % self.cols;
+        let r = idx / self.cols;
+        RectF::new(
+            self.grid_rect.x + (c as f32) * (self.cw + self.gap),
+            self.grid_rect.y + (r as f32) * (self.ch + self.gap) - scroll_y,
+            self.cw,
+            self.ch,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,7 +1318,7 @@ mod tests {
     #[test]
     fn metrics_and_keys_in_bounds_across_modes_orientations_and_hadj() {
         let screens = [(1472, 920), (920, 1472), (2944, 1840), (320, 240)];
-        let modes = [KbMode::Dock, KbMode::Split, KbMode::Float];
+        let modes = [KbMode::Dock, KbMode::Split, KbMode::Float, KbMode::Side];
         let layouts = [KbLayout::Main, KbLayout::Num];
         let langs = [Lang::Zh, Lang::En, Lang::Ja];
         for &(sw, sh) in &screens {
@@ -566,7 +1332,13 @@ mod tests {
 
                     let m_clamped_low = KbMetrics::compute(mode, 0.80, sw, sh);
                     let m_clamped_high = KbMetrics::compute(mode, 1.25, sw, sh);
-                    if hadj < 0.80 {
+                    if mode.is_side_landscape(m.portrait) {
+                        if hadj < 0.80 {
+                            assert_eq!(m.kb_w, m_clamped_low.kb_w);
+                        } else if hadj > 1.25 {
+                            assert_eq!(m.kb_w, m_clamped_high.kb_w);
+                        }
+                    } else if hadj < 0.80 {
                         assert_eq!(m.key_h, m_clamped_low.key_h);
                     } else if hadj > 1.25 {
                         assert_eq!(m.key_h, m_clamped_high.key_h);
@@ -619,7 +1391,7 @@ mod tests {
     #[test]
     fn functional_keys_present_and_uniquely_hittable_in_landscape_and_portrait() {
         for &(sw, sh) in &[(1472, 920), (920, 1472)] {
-            for &mode in &[KbMode::Dock, KbMode::Split, KbMode::Float] {
+            for &mode in &[KbMode::Dock, KbMode::Split, KbMode::Float, KbMode::Side] {
                 for &lang in &[Lang::Zh, Lang::En, Lang::Ja] {
                     let m = KbMetrics::compute(mode, 1.0, sw, sh);
                     let keys = build_keys(mode, KbLayout::Main, lang, &m);
@@ -764,6 +1536,31 @@ mod tests {
         }
         for &(name, raw) in EMOJI_CATS {
             assert!(!name.is_empty() && !raw.is_empty());
+        }
+    }
+
+    #[test]
+    fn side_landscape_symbols_and_num_have_natural_button_aspect_ratios() {
+        let m = KbMetrics::compute(KbMode::Side, 1.0, 1472, 920);
+        assert!(KbMode::Side.is_side_landscape(m.portrait));
+
+        let sg = SideSymbolsGeom::compute(&m, 0);
+        let aspect = sg.cw / sg.ch;
+        assert!(
+            (0.95..=1.65).contains(&aspect),
+            "side symbol button aspect ratio must be near-square, got {aspect:.2} ({}x{})",
+            sg.cw,
+            sg.ch
+        );
+        for cr in &sg.cat_rects {
+            assert!(cr.w >= 60.0, "side category pill too narrow: {}", cr.w);
+        }
+
+        let num_keys = build_keys(KbMode::Side, KbLayout::Num, Lang::Zh, &m);
+        for d in 0..=9 {
+            let id = format!("d{d}");
+            let kd = num_keys.iter().find(|k| k.id == id).expect(&id);
+            assert!(kd.rect.w >= 60.0 && kd.rect.h <= 140.0);
         }
     }
 }

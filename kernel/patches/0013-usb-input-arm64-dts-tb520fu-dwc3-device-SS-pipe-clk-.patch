@@ -1,0 +1,416 @@
+From bb33dfb1b144e242ae9c1cf39bf36bb72250bc92 Mon Sep 17 00:00:00 2001
+From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 08:50:00 -0500
+Subject: [PATCH 13/16] usb, input, arm64: dts: tb520fu: dwc3 device SS pipe
+ clk, nt36523 pen sysfs and Gunyah hypervisor DT node
+
+- drivers/usb/dwc3/dwc3-qcom.c: add qcom,device-ss-pipe-clk-quirk so
+  peripheral mode routes the QMP combo PHY PIPE clock for SuperSpeed
+  negotiation instead of staying capped at UTMI 480 Mbit/s, while still
+  restoring UTMI when leaving host to NONE (4-lane DP safety).
+- drivers/input/touchscreen/nt36523: expose RW pen_mode (0x79),
+  pen_uplink (0x7C), and pen_feature (0x7B) SPI host-command sysfs
+  attributes on /sys/bus/spi/devices/spi0.0/.
+- arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts: enable
+  qcom,device-ss-pipe-clk-quirk on &usb_1 and add /hypervisor
+  (qcom,resource-manager-rpc@33d19172fa7e7642) using 4-cell GICv3 SPI
+  specifiers matching mainline sm8650.dtsi (#interrupt-cells = <4>)
+  without duplicating sm8650.dtsi's hyp@80000000 reserved-memory node.
+---
+ .../boot/dts/qcom/sm8650-lenovo-tb520fu.dts   |  30 +++
+ drivers/input/touchscreen/nt36523/nt36xxx.c   | 197 ++++++++++++++++++
+ drivers/input/touchscreen/nt36523/nt36xxx.h   |   4 +
+ drivers/usb/dwc3/dwc3-qcom.c                  |  49 ++++-
+ 4 files changed, 278 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts b/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts
+index 5e591c9cf..5b71d4ae7 100644
+--- a/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts
++++ b/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts
+@@ -659,6 +659,35 @@ trip-point0 {
+ 			};
+ 		};
+ 	};
++
++	hypervisor {
++		compatible = "qcom,gunyah-hypervisor-1.0", "qcom,gunyah-hypervisor",
++			     "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <0>;
++
++		qcom,gunyah-vm {
++			compatible = "qcom,gunyah-vm-id-1.0", "qcom,gunyah-vm-id";
++			qcom,vmid = <0x03>;
++			qcom,vendor = "Qualcomm";
++		};
++
++		qcom,resource-manager-rpc@33d19172fa7e7642 {
++			compatible = "gunyah-resource-manager", "qcom,resource-manager-1-0",
++				     "qcom,resource-manager", "qcom,gunyah-message-queue",
++				     "qcom,gunyah-capability";
++			reg = <0x33d19172 0xfa7e7642 0x33d19172 0xfa7e5059>;
++			interrupt-parent = <&intc>;
++			interrupts = <GIC_SPI 0x3a0 IRQ_TYPE_EDGE_RISING 0>,
++				     <GIC_SPI 0x3a1 IRQ_TYPE_EDGE_RISING 0>;
++			qcom,free-irq-start = <0x3c0>;
++			qcom,is-full-duplex;
++			qcom,tx-message-size = <0xf0>;
++			qcom,rx-message-size = <0xf0>;
++			qcom,tx-queue-depth = <0x08>;
++			qcom,rx-queue-depth = <0x08>;
++		};
++	};
+ };
+ 
+ &apps_rsc {
+@@ -2923,6 +2952,7 @@ &usb_1 {
+ 	qcom,select-utmi-as-pipe-clk;
+ 	qcom,host-ss-powerup-quirk;
+ 	qcom,host-usb2-phy-reinit-quirk;
++	qcom,device-ss-pipe-clk-quirk;
+ 
+ 	status = "okay";
+ };
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
+index de203b54e..deeb2a4d7 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -1413,6 +1413,58 @@ static int32_t disable_pen_input_device(bool disable) {
+ 	return ret;
+ }
+ 
++/*
++ * Host command with one sub-command byte, the same frame the vendor driver's
++ * nvt_ext_cmd_store() sends: write {EVENT_MAP_HOST_CMD, cmd, sub} and poll
++ * the command slot until the firmware clears it (buf[1] == 0).  Up to 5
++ * attempts, 20 ms apart, as in the vendor driver.
++ */
++static int32_t nvt_ext_cmd_store(u8 cmd, u8 sub)
++{
++	uint8_t buf[4] = {0};
++	int32_t ret = 0;
++	int i;
++
++	if (!ts || READ_ONCE(nvt_removing))
++		return -ENODEV;
++
++	mutex_lock(&ts->lock);
++
++	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
++	if (ret < 0) {
++		NVT_ERR("Set event buffer index fail!\n");
++		goto out;
++	}
++
++	for (i = 0; i < 5; i++) {
++		buf[0] = EVENT_MAP_HOST_CMD;
++		buf[1] = cmd;
++		buf[2] = sub;
++		ret = CTP_SPI_WRITE(ts->client, buf, 3);
++		if (ret < 0)
++			break;
++		msleep(20);
++
++		buf[0] = EVENT_MAP_HOST_CMD;
++		buf[1] = 0xFF;
++		ret = CTP_SPI_READ(ts->client, buf, 2);
++		if (ret < 0)
++			break;
++		if (buf[1] == 0x00)
++			break;
++	}
++
++	if (ret >= 0)
++		ret = (i == 5) ? -EIO : 0;
++
++	NVT_LOG("cmd 0x%02X 0x%02X %s (tries=%d, last status=0x%02X)\n",
++		cmd, sub, ret < 0 ? "failed" : "ok", i, buf[1]);
++
++out:
++	mutex_unlock(&ts->lock);
++	return ret;
++}
++
+ static void nvt_suspend_work(struct work_struct *work)
+ {
+ 	struct nvt_ts_data *ts_core = container_of(work, struct nvt_ts_data, suspend_work);
+@@ -2413,6 +2465,148 @@ static ssize_t pen_charge_state_store(struct device *dev,
+ }
+ static DEVICE_ATTR_RW(pen_charge_state);
+ 
++static ssize_t pen_mode_show(struct device *dev,
++			     struct device_attribute *attr, char *buf)
++{
++	struct nvt_ts_data *ts_data = dev_get_drvdata(dev);
++
++	if (!ts_data || READ_ONCE(nvt_removing))
++		return -ENODEV;
++
++	return sysfs_emit(buf, "%u\n", ts_data->pen_mode);
++}
++
++/*
++ * Optional pen mode command, same values as the vendor driver's
++ * /proc/game_mode: 0 = normal, 1 = pen mode (enhance palm reject),
++ * 2 = game mode (remove palm reject).
++ * SPI frame: {0x50, 0x79, sub} with sub = 0x00 / 0x02 / 0x01.
++ */
++static ssize_t pen_mode_store(struct device *dev,
++			      struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct nvt_ts_data *ts_data = dev_get_drvdata(dev);
++	unsigned int mode;
++	u8 sub;
++	int ret;
++
++	if (!ts_data || READ_ONCE(nvt_removing))
++		return -ENODEV;
++
++	ret = kstrtouint(buf, 0, &mode);
++	if (ret)
++		return ret;
++	if (mode > 2)
++		return -EINVAL;
++
++	if (!nvt_touch_awake)
++		return -EHOSTDOWN;
++
++	sub = (mode == 0) ? 0x00 : (mode == 1) ? 0x02 : 0x01;
++	ret = nvt_ext_cmd_store(0x79, sub);
++	if (ret)
++		return ret;
++
++	ts_data->pen_mode = mode;
++
++	return count;
++}
++static DEVICE_ATTR_RW(pen_mode);
++
++static ssize_t pen_uplink_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct nvt_ts_data *ts_data = dev_get_drvdata(dev);
++
++	if (!ts_data || READ_ONCE(nvt_removing))
++		return -ENODEV;
++
++	return sysfs_emit(buf, "%u\n", ts_data->pen_uplink);
++}
++
++/*
++ * Optional pen uplink timing command, same values as the vendor driver's
++ * /proc/haptics: 0 = 372 us, 1 = 483 us.
++ * SPI frame: {0x50, 0x7C, sub} with sub = 0x00 / 0x01.
++ */
++static ssize_t pen_uplink_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct nvt_ts_data *ts_data = dev_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	if (!ts_data || READ_ONCE(nvt_removing))
++		return -ENODEV;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++	if (val > 1)
++		return -EINVAL;
++
++	if (!nvt_touch_awake)
++		return -EHOSTDOWN;
++
++	ret = nvt_ext_cmd_store(0x7C, val);
++	if (ret)
++		return ret;
++
++	ts_data->pen_uplink = val;
++
++	return count;
++}
++static DEVICE_ATTR_RW(pen_uplink);
++
++static ssize_t pen_feature_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct nvt_ts_data *ts_data = dev_get_drvdata(dev);
++
++	if (!ts_data || READ_ONCE(nvt_removing))
++		return -ENODEV;
++
++	return sysfs_emit(buf, "%u\n", ts_data->pen_feature);
++}
++
++/*
++ * Optional pen feature command, same values as the vendor driver's
++ * /proc/support_pen: 0 = pen not supported, 1 = supported, 2 = enter BLE
++ * pairing mode, 3 = stop BLE pairing mode.
++ * SPI frame: {0x50, 0x7B, sub} with sub = 0x00 / 0x01 / 0x02 / 0x03.
++ */
++static ssize_t pen_feature_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct nvt_ts_data *ts_data = dev_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	if (!ts_data || READ_ONCE(nvt_removing))
++		return -ENODEV;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++	if (val > 3)
++		return -EINVAL;
++
++	if (!nvt_touch_awake)
++		return -EHOSTDOWN;
++
++	ret = nvt_ext_cmd_store(0x7B, val);
++	if (ret)
++		return ret;
++
++	ts_data->pen_feature = val;
++
++	return count;
++}
++static DEVICE_ATTR_RW(pen_feature);
++
+ #if BOOT_UPDATE_FIRMWARE
+ /*
+  * Reload the firmware on request, the same way ESD/WDT recovery does (no
+@@ -2495,6 +2689,9 @@ static DEVICE_ATTR_RW(swrst_addr);
+ 
+ static struct attribute *nvt_dev_attrs[] = {
+ 	&dev_attr_pen_charge_state.attr,
++	&dev_attr_pen_mode.attr,
++	&dev_attr_pen_uplink.attr,
++	&dev_attr_pen_feature.attr,
+ #if BOOT_UPDATE_FIRMWARE
+ 	&dev_attr_fw_reload.attr,
+ #endif
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.h b/drivers/input/touchscreen/nt36523/nt36xxx.h
+index e93286a1d..e741f79ba 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.h
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.h
+@@ -173,6 +173,10 @@ struct nvt_ts_data {
+ 	struct input_dev *pen_input_dev;
+ 	bool pen_input_dev_enable;
+ 	int8_t pen_phys[32];
++	/* last value written through the optional pen sysfs attributes */
++	u8 pen_mode;
++	u8 pen_uplink;
++	u8 pen_feature;
+ 	struct workqueue_struct *event_wq;
+ 	struct work_struct suspend_work;
+ 	struct work_struct resume_work;
+diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
+index ab52a0ec8..d6799c928 100644
+--- a/drivers/usb/dwc3/dwc3-qcom.c
++++ b/drivers/usb/dwc3/dwc3-qcom.c
+@@ -88,6 +88,7 @@ struct dwc3_qcom {
+ 	enum usb_role		current_role;
+ 	bool			host_ss_powerup_quirk;
+ 	bool			host_usb2_phy_reinit_quirk;
++	bool			device_ss_pipe_clk_quirk;
+ 	bool			select_utmi_as_pipe_clk;
+ };
+ 
+@@ -440,6 +441,27 @@ static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+ 			  PIPE_UTMI_CLK_DIS);
+ }
+ 
++static void dwc3_qcom_select_pipe_clk(struct dwc3_qcom *qcom)
++{
++	/*
++	 * Route the QMP combo PHY's PIPE clock to the DWC3 core instead of the
++	 * UTMI clock.  Inverse of dwc3_qcom_select_utmi_clk(); required for a
++	 * SuperSpeed link (USB 2.0-only operation is what UTMI clocking gives).
++	 */
++	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_DIS);
++
++	usleep_range(100, 1000);
++
++	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_SEL | PIPE3_PHYSTATUS_SW);
++
++	usleep_range(100, 1000);
++
++	dwc3_qcom_clrbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
++			  PIPE_UTMI_CLK_DIS);
++}
++
+ static void dwc3_qcom_host_ss_powerup_quirk(struct dwc3_qcom *qcom)
+ {
+ 	/*
+@@ -655,6 +677,7 @@ static int dwc3_qcom_setup_irq(struct dwc3_qcom *qcom, struct platform_device *p
+ static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_role)
+ {
+ 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
++	bool device_on_pipe_clk;
+ 
+ 	if (qcom->current_role == next_role) {
+ 		dev_dbg(qcom->dev, "role no-op current=%d next=%d xhci=%p\n",
+@@ -682,6 +705,19 @@ static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_rol
+ 	if (next_role == USB_ROLE_HOST && qcom->host_ss_powerup_quirk)
+ 		dwc3_qcom_host_ss_powerup_quirk(qcom);
+ 
++	/*
++	 * Device-mode SuperSpeed: the gadget can only negotiate a SuperSpeed
++	 * link while the core's PIPE interface is clocked by the QMP combo PHY
++	 * PIPE clock.  With qcom,select-utmi-as-pipe-clk the glue parks the
++	 * core on the UTMI clock at probe, which caps a peripheral at high
++	 * speed (480 Mbit/s).  Boards that set qcom,device-ss-pipe-clk-quirk
++	 * want the PIPE clock back as soon as the port becomes a device.
++	 */
++	device_on_pipe_clk = (next_role == USB_ROLE_DEVICE &&
++			      qcom->device_ss_pipe_clk_quirk);
++	if (device_on_pipe_clk)
++		dwc3_qcom_select_pipe_clk(qcom);
++
+ 	/*
+ 	 * Leaving host: the SS power-up quirk moved the core onto the QMP PIPE
+ 	 * clock. Device/none mode must run from UTMI again (as set at probe),
+@@ -689,9 +725,12 @@ static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_rol
+ 	 * e.g. a 4-lane DP adapter owns the lanes -- the device-mode soft reset
+ 	 * leaves it with every global register at its reset value, and the next
+ 	 * host session comes up with GUSB2PHYCFG/GUSB3PIPECTL cleared: no
+-	 * device is ever detected, not even at USB 2.0.
++	 * device is ever detected, not even at USB 2.0.  The exception is a
++	 * board with qcom,device-ss-pipe-clk-quirk going to device mode, which
++	 * is done above.
+ 	 */
+-	if (next_role != USB_ROLE_HOST && qcom->current_role == USB_ROLE_HOST &&
++	if (next_role != USB_ROLE_HOST && !device_on_pipe_clk &&
++	    qcom->current_role == USB_ROLE_HOST &&
+ 	    qcom->host_ss_powerup_quirk && qcom->select_utmi_as_pipe_clk)
+ 		dwc3_qcom_select_utmi_clk(qcom);
+ 
+@@ -808,6 +847,8 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 				"qcom,host-ss-powerup-quirk");
+ 	qcom->host_usb2_phy_reinit_quirk = device_property_read_bool(dev,
+ 				"qcom,host-usb2-phy-reinit-quirk");
++	qcom->device_ss_pipe_clk_quirk = device_property_read_bool(dev,
++				"qcom,device-ss-pipe-clk-quirk");
+ 
+ 	qcom->mode = usb_get_dr_mode(dev);
+ 
+@@ -840,6 +881,10 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 	if (qcom->host_ss_powerup_quirk && qcom->current_role == USB_ROLE_HOST)
+ 		dwc3_qcom_host_ss_powerup_quirk(qcom);
+ 
++	if (qcom->device_ss_pipe_clk_quirk && qcom->select_utmi_as_pipe_clk &&
++	    qcom->current_role == USB_ROLE_DEVICE)
++		dwc3_qcom_select_pipe_clk(qcom);
++
+ 	ret = dwc3_qcom_interconnect_init(qcom);
+ 	if (ret)
+ 		goto remove_core;
+-- 
+2.98.0
+

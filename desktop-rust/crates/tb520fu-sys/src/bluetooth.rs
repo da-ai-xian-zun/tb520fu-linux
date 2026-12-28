@@ -365,24 +365,15 @@ pub fn sort_topbar_peripherals(
     out
 }
 
-async fn collect_bluez_objects(
-    sys_bus: &zbus::Connection,
+type ManagedMap = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+
+fn evaluate_bluez_objects(
+    objs: &ManagedMap,
     include_discovered: bool,
     tracker: &mut BtPenTracker,
-) -> Option<(bool, bool, Vec<(String, BtPeripheral)>, bool)> {
-    type ManagedMap = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
-    let reply = sys_bus
-        .call_method(
-            Some("org.bluez"),
-            "/",
-            Some("org.freedesktop.DBus.ObjectManager"),
-            "GetManagedObjects",
-            &(),
-        )
-        .await
-        .ok()?;
-    let objs = reply.body().deserialize::<ManagedMap>().ok()?;
-
+    sysfs_bats: &[(String, u8)],
+    now: Instant,
+) -> (bool, bool, Vec<(String, BtPeripheral)>, bool) {
     let mut enabled = false;
     let mut discovering = false;
     for ifaces in objs.values() {
@@ -404,15 +395,13 @@ async fn collect_bluez_objects(
 
     if !enabled {
         tracker.clear();
-        return Some((false, false, Vec::new(), false));
+        return (false, false, Vec::new(), false);
     }
 
-    let sysfs_bats = read_sysfs_hid_batteries();
-    let now = Instant::now();
     let mut rows: Vec<(String, BtPeripheral)> = Vec::new();
     let mut pending_pen_recheck = false;
 
-    for (path, ifaces) in &objs {
+    for (path, ifaces) in objs {
         let Some(dev) = ifaces.get("org.bluez.Device1") else {
             continue;
         };
@@ -491,7 +480,7 @@ async fn collect_bluez_objects(
         if !official_pen && bat.is_none() {
             let nl = name.to_ascii_lowercase();
             let mac_l = mac.to_ascii_lowercase();
-            for (m, cap) in &sysfs_bats {
+            for (m, cap) in sysfs_bats {
                 if m.contains(&nl) || nl.contains(m) || m.contains(&mac_l) {
                     bat = Some(*cap);
                     break;
@@ -527,7 +516,192 @@ async fn collect_bluez_objects(
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    Some((enabled, discovering, rows, pending_pen_recheck))
+    (enabled, discovering, rows, pending_pen_recheck)
+}
+
+/// Incremental in-memory BlueZ `ObjectManager` mirror for `BtActor`:
+/// - Seeds once via `GetManagedObjects` (with timeout) on startup or after `bluetoothd` reconnect.
+/// - Consumes `InterfacesAdded`, `InterfacesRemoved`, and `PropertiesChanged` signals directly in
+///   O(1) memory (`0` extra D-Bus RPCs!), filtering out non-UI BLE advertisement noise (`RSSI`,
+///   `ManufacturerData`, `ServiceData`, `TxPower`) without waking the UI render loop.
+#[derive(Debug, Default)]
+pub struct BluezCache {
+    objs: Option<ManagedMap>,
+}
+
+impl BluezCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_seeded(&self) -> bool {
+        self.objs.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.objs = None;
+    }
+
+    pub async fn seed(&mut self, sys_bus: &zbus::Connection) -> bool {
+        let Ok(Ok(reply)) = tokio::time::timeout(
+            Duration::from_secs(3),
+            sys_bus.call_method(
+                Some("org.bluez"),
+                "/",
+                Some("org.freedesktop.DBus.ObjectManager"),
+                "GetManagedObjects",
+                &(),
+            ),
+        )
+        .await
+        else {
+            return false;
+        };
+        let Ok(map) = reply.body().deserialize::<ManagedMap>() else {
+            return false;
+        };
+        self.objs = Some(map);
+        true
+    }
+
+    /// Apply a BlueZ D-Bus signal in-memory. Returns `true` if a UI-relevant property changed.
+    pub fn apply_signal(&mut self, msg: &zbus::Message) -> bool {
+        let Some(ref mut objs) = self.objs else {
+            return true;
+        };
+        let hdr = msg.header();
+        let iface = hdr.interface().map(|i| i.as_str()).unwrap_or("");
+        let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
+
+        match (iface, member) {
+            ("org.freedesktop.DBus.ObjectManager", "InterfacesAdded") => {
+                type AddedPayload = (
+                    OwnedObjectPath,
+                    HashMap<String, HashMap<String, OwnedValue>>,
+                );
+                let Ok((path, added_ifaces)) = msg.body().deserialize::<AddedPayload>() else {
+                    return false;
+                };
+                let relevant = added_ifaces.keys().any(|k| is_ui_relevant_bluez_iface(k));
+                let entry = objs.entry(path).or_default();
+                for (k, v) in added_ifaces {
+                    entry.insert(k, v);
+                }
+                relevant
+            }
+            ("org.freedesktop.DBus.ObjectManager", "InterfacesRemoved") => {
+                type RemovedPayload = (OwnedObjectPath, Vec<String>);
+                let Ok((path, removed_ifaces)) = msg.body().deserialize::<RemovedPayload>() else {
+                    return false;
+                };
+                let relevant = removed_ifaces.iter().any(|k| is_ui_relevant_bluez_iface(k));
+                if let Some(entry) = objs.get_mut(&path) {
+                    for k in removed_ifaces {
+                        entry.remove(&k);
+                    }
+                    if entry.is_empty() {
+                        objs.remove(&path);
+                    }
+                }
+                relevant
+            }
+            ("org.freedesktop.DBus.Properties", "PropertiesChanged") => {
+                let Some(raw_path) = hdr.path().map(|p| p.to_owned()) else {
+                    return false;
+                };
+                let path = OwnedObjectPath::from(raw_path);
+                type PropsPayload = (String, HashMap<String, OwnedValue>, Vec<String>);
+                let Ok((target_iface, changed, invalidated)) =
+                    msg.body().deserialize::<PropsPayload>()
+                else {
+                    return false;
+                };
+                if !is_ui_relevant_bluez_iface(&target_iface) {
+                    return false;
+                }
+                let mut ui_dirty = false;
+                let entry = objs.entry(path).or_default();
+                let props = entry.entry(target_iface.clone()).or_default();
+                for (k, v) in changed {
+                    if is_ui_relevant_bluez_prop(&target_iface, &k) {
+                        ui_dirty = true;
+                    }
+                    props.insert(k, v);
+                }
+                for k in invalidated {
+                    if is_ui_relevant_bluez_prop(&target_iface, &k) {
+                        ui_dirty = true;
+                    }
+                    props.remove(&k);
+                }
+                ui_dirty
+            }
+            _ => false,
+        }
+    }
+
+    pub fn snapshot(
+        &self,
+        include_discovered: bool,
+        tracker: &mut BtPenTracker,
+    ) -> Option<BtSnapshot> {
+        let objs = self.objs.as_ref()?;
+        let sysfs_bats = read_sysfs_hid_batteries();
+        let (enabled, discovering, rows, pending_pen_recheck) =
+            evaluate_bluez_objects(objs, include_discovered, tracker, &sysfs_bats, Instant::now());
+        let peripherals = rows.into_iter().map(|(_, p)| p).collect();
+        Some(BtSnapshot {
+            enabled,
+            discovering,
+            peripherals,
+            pending_pen_recheck,
+        })
+    }
+}
+
+fn is_ui_relevant_bluez_iface(iface: &str) -> bool {
+    matches!(
+        iface,
+        "org.bluez.Adapter1" | "org.bluez.Device1" | "org.bluez.Battery1"
+    )
+}
+
+fn is_ui_relevant_bluez_prop(iface: &str, prop: &str) -> bool {
+    match iface {
+        "org.bluez.Adapter1" => matches!(prop, "Powered" | "Discovering"),
+        "org.bluez.Device1" => matches!(
+            prop,
+            "Address" | "Name" | "Alias" | "Icon" | "Paired" | "Connected" | "ServicesResolved"
+        ),
+        "org.bluez.Battery1" => prop == "Percentage",
+        _ => false,
+    }
+}
+
+async fn collect_bluez_objects(
+    sys_bus: &zbus::Connection,
+    include_discovered: bool,
+    tracker: &mut BtPenTracker,
+) -> Option<(bool, bool, Vec<(String, BtPeripheral)>, bool)> {
+    let reply = sys_bus
+        .call_method(
+            Some("org.bluez"),
+            "/",
+            Some("org.freedesktop.DBus.ObjectManager"),
+            "GetManagedObjects",
+            &(),
+        )
+        .await
+        .ok()?;
+    let objs = reply.body().deserialize::<ManagedMap>().ok()?;
+    let sysfs_bats = read_sysfs_hid_batteries();
+    Some(evaluate_bluez_objects(
+        &objs,
+        include_discovered,
+        tracker,
+        &sysfs_bats,
+        Instant::now(),
+    ))
 }
 
 /// 0-fork BlueZ D-Bus snapshot for `tb520fu-shell` (with pen BLE debounce + HID battery fallback).
@@ -833,10 +1007,40 @@ impl BluezAgentIface {
     #[zbus(name = "AuthorizeService")]
     async fn authorize_service(
         &self,
-        _device: OwnedObjectPath,
-        _uuid: String,
+        device: OwnedObjectPath,
+        uuid: String,
     ) -> zbus::fdo::Result<()> {
-        Ok(())
+        // only auto-allow passive HID/stylus/audio/battery profiles from paired peers;
+        // require explicit user confirmation for network/serial/OBEX/phonebook profiles.
+        let lower = uuid.trim().to_ascii_lowercase();
+        let short_id = lower
+            .strip_suffix("-0000-1000-8000-00805f9b34fb")
+            .and_then(|p| p.strip_prefix("0000"))
+            .unwrap_or(lower.as_str());
+        let is_safe_peripheral_profile = matches!(
+            short_id,
+            "110a" | "110b" | "110d" // A2DP Source / Sink / Advanced Audio
+            | "110c" | "110e" | "110f" // AVRCP
+            | "1108" | "1112" | "111e" | "111f" // HSP / HFP
+            | "1124" | "1812" // Classic HID / BLE HOGP (stylus & keyboard)
+            | "180f" | "180a" | "1800" | "1801" // Battery / DeviceInfo / GAP / GATT
+        );
+        if is_safe_peripheral_profile {
+            return Ok(());
+        }
+
+        let name = self.resolve_device_name(&device).await;
+        let (tx, rx) = oneshot::channel();
+        let _ = self.prompt_tx.send(PairingPrompt {
+            device_path: device.to_string(),
+            device_name: name,
+            passkey: format!("授权服务 {short_id}"),
+            responder: tx,
+        });
+        match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+            Ok(Ok(true)) => Ok(()),
+            _ => Err(zbus::fdo::Error::Failed("Rejected".into())),
+        }
     }
 
     #[zbus(name = "DisplayPasskey")]
@@ -1089,5 +1293,33 @@ mod tests {
         );
         assert_eq!(device_path_from_mac(""), "");
         assert_eq!(device_path_from_mac("not-a-mac"), "");
+    }
+
+    #[test]
+    fn bluez_cache_filters_ble_rssi_spam_and_tracks_incremental_signals() {
+        assert!(is_ui_relevant_bluez_iface("org.bluez.Device1"));
+        assert!(is_ui_relevant_bluez_iface("org.bluez.Battery1"));
+        assert!(!is_ui_relevant_bluez_iface("org.bluez.GattCharacteristic1"));
+        assert!(!is_ui_relevant_bluez_prop("org.bluez.Device1", "RSSI"));
+        assert!(!is_ui_relevant_bluez_prop("org.bluez.Device1", "ManufacturerData"));
+        assert!(is_ui_relevant_bluez_prop("org.bluez.Device1", "Connected"));
+        assert!(is_ui_relevant_bluez_prop("org.bluez.Battery1", "Percentage"));
+
+        let mut cache = BluezCache::new();
+        assert!(!cache.is_seeded());
+        let mut root = ManagedMap::new();
+        let mut adp_ifaces = HashMap::new();
+        let mut adp_props = HashMap::new();
+        adp_props.insert("Powered".into(), OwnedValue::from(true));
+        adp_ifaces.insert("org.bluez.Adapter1".into(), adp_props);
+        root.insert(
+            OwnedObjectPath::try_from("/org/bluez/hci0").unwrap(),
+            adp_ifaces,
+        );
+        cache.objs = Some(root);
+        let mut tracker = BtPenTracker::new();
+        let snap = cache.snapshot(false, &mut tracker).unwrap();
+        assert!(snap.enabled);
+        assert!(snap.peripherals.is_empty());
     }
 }

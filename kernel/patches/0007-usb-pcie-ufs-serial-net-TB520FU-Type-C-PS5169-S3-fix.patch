@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
-Date: Thu, 26 Nov 2026 12:00:00 +0000
-Subject: [PATCH] usb, pcie, ufs, serial & net: TB520FU Type-C/PS5169, S3 fixes
- and virt_wifi netns
+From 439820f2c80d2902a227d6f59373b0c4bf6d5257 Mon Sep 17 00:00:00 2001
+From: tb520fu-builder <builder@local>
+Date: Wed, 23 Dec 2026 06:10:30 -0500
+Subject: [PATCH 07/16] usb, pcie, ufs, serial & net: TB520FU Type-C/PS5169, S3
+ fixes and virt_wifi netns
 
 Add PS5169 orientation-aware mux, QMP DP-only PHY, DWC3 UTMI, UCSI,
 PCIe/UFS/GENI S3 fixes, UFS enable failure diagnostics, Bluetooth
@@ -15,19 +15,17 @@ parameter check and virt_wifi netns fix.
  drivers/phy/qualcomm/phy-qcom-qmp-combo.c |  24 +-
  drivers/tty/serial/qcom_geni_serial.c     | 103 +++--
  drivers/ufs/core/ufshcd.c                 |  14 +-
- drivers/ufs/host/ufs-qcom.c               |  10 +
  drivers/usb/dwc3/dwc3-qcom.c              | 131 ++++++-
  drivers/usb/typec/mux/Kconfig             |  10 +
  drivers/usb/typec/mux/Makefile            |   1 +
- drivers/usb/typec/mux/fsa4480.c           |  79 +++-
+ drivers/usb/typec/mux/fsa4480.c           |  74 +++-
  drivers/usb/typec/mux/ps5169.c            | 435 ++++++++++++++++++++++
  drivers/usb/typec/mux/wcd939x-usbss.c     |  71 +++-
  drivers/usb/typec/ucsi/psy.c              |  35 +-
- drivers/usb/typec/ucsi/ucsi.c             |  47 ++-
+ drivers/usb/typec/ucsi/ucsi.c             |  38 +-
  drivers/usb/typec/ucsi/ucsi.h             |   3 +
  drivers/usb/typec/ucsi/ucsi_glink.c       | 135 ++++++-
- include/net/bluetooth/hci_core.h          |  13 +
- 19 files changed, 1179 insertions(+), 65 deletions(-)
+ 17 files changed, 1145 insertions(+), 62 deletions(-)
  create mode 100644 drivers/usb/typec/mux/ps5169.c
 
 diff --git a/drivers/net/wireless/virtual/virt_wifi.c b/drivers/net/wireless/virtual/virt_wifi.c
@@ -121,10 +119,10 @@ index 48afc2432..548c791a2 100644
  	unregister_netdevice_notifier(&virt_wifi_notifier);
  }
 diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
-index 13c172bf4..e3cf201ab 100644
+index efad7c8d1..1e5235103 100644
 --- a/drivers/pci/controller/dwc/pcie-qcom.c
 +++ b/drivers/pci/controller/dwc/pcie-qcom.c
-@@ -2550,6 +2550,26 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x0302, qcom_fixup_class);
+@@ -2628,6 +2628,26 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x0302, qcom_fixup_class);
  DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1000, qcom_fixup_class);
  DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
  
@@ -152,7 +150,7 @@ index 13c172bf4..e3cf201ab 100644
  	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
  };
 diff --git a/drivers/pci/pwrctrl/Kconfig b/drivers/pci/pwrctrl/Kconfig
-index 9eec767cd..ead1762e1 100644
+index a2fc2a359..2f4d617e2 100644
 --- a/drivers/pci/pwrctrl/Kconfig
 +++ b/drivers/pci/pwrctrl/Kconfig
 @@ -8,6 +8,7 @@ config PCI_PWRCTRL
@@ -164,7 +162,7 @@ index 9eec767cd..ead1762e1 100644
  	select PCI_PWRCTRL
  
 diff --git a/drivers/phy/phy-nxp-ptn3222.c b/drivers/phy/phy-nxp-ptn3222.c
-index 6cb79b5c4..74ba03d7f 100644
+index b4ed99d95..a4800247f 100644
 --- a/drivers/phy/phy-nxp-ptn3222.c
 +++ b/drivers/phy/phy-nxp-ptn3222.c
 @@ -18,12 +18,42 @@ struct ptn3222 {
@@ -266,12 +264,12 @@ index 6cb79b5c4..74ba03d7f 100644
  
  	phy_set_drvdata(ptn3222->phy, ptn3222);
 diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
-index c39ced168..9d0c8e828 100644
+index 61d8b7a5c..43143790c 100644
 --- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
 +++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
-@@ -4300,6 +4300,17 @@ static int qmp_combo_usb_init(struct phy *phy)
+@@ -4459,6 +4459,17 @@ static int qmp_combo_usb_init(struct phy *phy)
  	if (ret)
- 		goto out_unlock;
+ 		return ret;
  
 +	/*
 +	 * In DP-only (4-lane) mode the lanes belong to DP and the USB3 PCS
@@ -282,41 +280,41 @@ index c39ced168..9d0c8e828 100644
 +	 * again when the port goes back to a USB mode.
 +	 */
 +	if (qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY)
-+		goto out_unlock;
++		return 0;
 +
  	ret = qmp_combo_usb_power_on(phy);
  	if (ret) {
  		qmp_combo_com_exit(qmp, false);
-@@ -4319,15 +4330,20 @@ static int qmp_combo_usb_exit(struct phy *phy)
- 	int ret;
+@@ -4484,15 +4495,20 @@ static int qmp_combo_usb_exit(struct phy *phy)
+ 		return 0;
+ 	}
  
- 	mutex_lock(&qmp->phy_mutex);
 -	ret = qmp_combo_usb_power_off(phy);
 -	if (ret)
--		goto out_unlock;
+-		return ret;
 +	/* Not powered when DP-only mode took the lanes (see qmp_combo_usb_init) */
 +	if (qmp->usb_init_count) {
 +		ret = qmp_combo_usb_power_off(phy);
 +		if (ret)
-+			goto out_unlock;
++			return ret;
 +	}
  
  	ret = qmp_combo_com_exit(qmp, false);
  	if (ret)
- 		goto out_unlock;
+ 		return ret;
  
 -	qmp->usb_init_count--;
 +	/* unsigned: typec_mux_set() may already have dropped it for DP-only */
 +	if (qmp->usb_init_count)
 +		qmp->usb_init_count--;
  
- out_unlock:
- 	mutex_unlock(&qmp->phy_mutex);
+ 	return 0;
+ }
 diff --git a/drivers/tty/serial/qcom_geni_serial.c b/drivers/tty/serial/qcom_geni_serial.c
-index dbb1bb716..be8f10875 100644
+index 8ea43b294..ffd5b4b75 100644
 --- a/drivers/tty/serial/qcom_geni_serial.c
 +++ b/drivers/tty/serial/qcom_geni_serial.c
-@@ -154,6 +154,7 @@ struct qcom_geni_serial_port {
+@@ -153,6 +153,7 @@ struct qcom_geni_serial_port {
  	bool cts_rts_swap;
  	bool manual_flow;
  	bool tx_kick_enabled;
@@ -324,7 +322,7 @@ index dbb1bb716..be8f10875 100644
  	struct irq_work tx_kick;
  	struct qcom_geni_private_data private_data;
  	const struct qcom_geni_device_data *dev_data;
-@@ -179,6 +180,7 @@ static inline struct qcom_geni_serial_port *to_dev_port(struct uart_port *uport)
+@@ -178,6 +179,7 @@ static inline struct qcom_geni_serial_port *to_dev_port(struct uart_port *uport)
  
  static struct qcom_geni_serial_port qcom_geni_console_port = {
  	.uport = {
@@ -332,7 +330,7 @@ index dbb1bb716..be8f10875 100644
  		.iotype = UPIO_MEM,
  		.ops = &qcom_geni_console_pops,
  		.flags = UPF_BOOT_AUTOCONF,
-@@ -805,6 +807,7 @@ static void qcom_geni_serial_flush_buffer_dma(struct uart_port *uport)
+@@ -804,6 +806,7 @@ static void qcom_geni_serial_flush_buffer_dma(struct uart_port *uport)
  static void qcom_geni_serial_stop_tx_dma(struct uart_port *uport)
  {
  	struct qcom_geni_serial_port *port = to_dev_port(uport);
@@ -340,7 +338,7 @@ index dbb1bb716..be8f10875 100644
  
  	if (qcom_geni_serial_main_active(uport))
  		__qcom_geni_serial_cancel_tx_cmd(uport);
-@@ -821,6 +824,14 @@ static void qcom_geni_serial_stop_tx_dma(struct uart_port *uport)
+@@ -820,6 +823,14 @@ static void qcom_geni_serial_stop_tx_dma(struct uart_port *uport)
  				      port->tx_remaining);
  		port->tx_dma_addr = 0;
  	}
@@ -355,7 +353,7 @@ index dbb1bb716..be8f10875 100644
  }
  
  static void qcom_geni_serial_start_tx_dma(struct uart_port *uport)
-@@ -992,27 +1003,29 @@ static void qcom_geni_serial_start_rx_fifo(struct uart_port *uport)
+@@ -991,27 +1002,29 @@ static void qcom_geni_serial_start_rx_fifo(struct uart_port *uport)
  static void qcom_geni_serial_stop_rx_dma(struct uart_port *uport)
  {
  	struct qcom_geni_serial_port *port = to_dev_port(uport);
@@ -401,7 +399,7 @@ index dbb1bb716..be8f10875 100644
  }
  
  static void qcom_geni_serial_start_rx_dma(struct uart_port *uport)
-@@ -1211,10 +1224,26 @@ static irqreturn_t qcom_geni_serial_isr(int isr, void *dev)
+@@ -1210,10 +1223,26 @@ static irqreturn_t qcom_geni_serial_isr(int isr, void *dev)
  	struct tty_port *tport = &uport->state->port;
  	struct qcom_geni_serial_port *port = to_dev_port(uport);
  
@@ -430,7 +428,7 @@ index dbb1bb716..be8f10875 100644
  
  	s_irq_status = readl(uport->membase + SE_GENI_S_IRQ_STATUS);
  	dma_rx_status = readl(uport->membase + SE_DMA_RX_IRQ_STAT);
-@@ -2007,6 +2036,9 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
+@@ -1996,6 +2025,9 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
  		}
  	}
  
@@ -440,7 +438,7 @@ index dbb1bb716..be8f10875 100644
  	devm_pm_runtime_enable(port->se.dev);
  
  	ret = pm_runtime_resume_and_get(uport->dev);
-@@ -2062,15 +2094,35 @@ static void qcom_geni_serial_remove(struct platform_device *pdev)
+@@ -2051,15 +2083,35 @@ static void qcom_geni_serial_remove(struct platform_device *pdev)
  static int __maybe_unused qcom_geni_serial_runtime_suspend(struct device *dev)
  {
  	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
@@ -478,7 +476,7 @@ index dbb1bb716..be8f10875 100644
  	int ret;
  
  	if (port->dev_data->power_on) {
-@@ -2079,8 +2131,15 @@ static int __maybe_unused qcom_geni_serial_runtime_resume(struct device *dev)
+@@ -2068,8 +2120,15 @@ static int __maybe_unused qcom_geni_serial_runtime_resume(struct device *dev)
  			return ret;
  	}
  
@@ -497,10 +495,10 @@ index dbb1bb716..be8f10875 100644
  	return 0;
  }
 diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
-index 15d1e97e1..7e71d65d5 100644
+index 602d01434..a894194fe 100644
 --- a/drivers/ufs/core/ufshcd.c
 +++ b/drivers/ufs/core/ufshcd.c
-@@ -5171,7 +5171,7 @@ EXPORT_SYMBOL_GPL(ufshcd_hba_stop);
+@@ -5215,7 +5215,7 @@ EXPORT_SYMBOL_GPL(ufshcd_hba_stop);
   */
  static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
  {
@@ -509,7 +507,7 @@ index 15d1e97e1..7e71d65d5 100644
  
  	for (retry = 3; retry > 0; retry--) {
  		if (ufshcd_is_hba_active(hba))
-@@ -5181,7 +5181,10 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
+@@ -5225,7 +5225,10 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
  		/* UniPro link is disabled at this point */
  		ufshcd_set_link_off(hba);
  
@@ -521,7 +519,7 @@ index 15d1e97e1..7e71d65d5 100644
  
  		/* start controller initialization sequence */
  		ufshcd_hba_start(hba);
-@@ -5203,7 +5206,12 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
+@@ -5247,7 +5250,12 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
  					      CONTROLLER_ENABLE, 1000, 50))
  			break;
  
@@ -535,29 +533,8 @@ index 15d1e97e1..7e71d65d5 100644
  	}
  
  	if (!retry)
-diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
-index 08f83d789..7fc6ed5cb 100644
---- a/drivers/ufs/host/ufs-qcom.c
-+++ b/drivers/ufs/host/ufs-qcom.c
-@@ -356,6 +356,16 @@ static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
- {
- 	int err;
- 
-+	/*
-+	 * host->clks holds every clock of the node (ref_clk included), and
-+	 * this is called from both ->resume() and hce_enable_notify(), so a
-+	 * full re-init enables them twice while the flag-guarded disable only
-+	 * drops one reference. The leak keeps tcsr_ufs_pad_clkref (and with it
-+	 * the RPMh XO vote) on in suspend, which blocks CX power collapse.
-+	 */
-+	if (host->is_lane_clks_enabled)
-+		return 0;
-+
- 	err = clk_bulk_prepare_enable(host->num_clks, host->clks);
- 	if (err)
- 		return err;
 diff --git a/drivers/usb/dwc3/dwc3-qcom.c b/drivers/usb/dwc3/dwc3-qcom.c
-index ac68b4218..7a06d6ae6 100644
+index a2608416e..ab52a0ec8 100644
 --- a/drivers/usb/dwc3/dwc3-qcom.c
 +++ b/drivers/usb/dwc3/dwc3-qcom.c
 @@ -34,6 +34,7 @@
@@ -775,7 +752,7 @@ index b4f599eb5..c775bfa12 100644
  obj-$(CONFIG_TYPEC_MUX_PTN36502)	+= ptn36502.o
  obj-$(CONFIG_TYPEC_MUX_TUSB1046)	+= tusb1046.o
 diff --git a/drivers/usb/typec/mux/fsa4480.c b/drivers/usb/typec/mux/fsa4480.c
-index bea0c1dee..c6ae1a16c 100644
+index c3c629212..dbdf0f7a9 100644
 --- a/drivers/usb/typec/mux/fsa4480.c
 +++ b/drivers/usb/typec/mux/fsa4480.c
 @@ -10,6 +10,7 @@
@@ -857,20 +834,7 @@ index bea0c1dee..c6ae1a16c 100644
  static int fsa4480_set(struct fsa4480 *fsa)
  {
  	bool reverse = (fsa->orientation == TYPEC_ORIENTATION_REVERSE);
-@@ -96,9 +154,10 @@ static int fsa4480_set(struct fsa4480 *fsa)
- 		/* DP Only */
- 		case TYPEC_DP_STATE_C:
- 		case TYPEC_DP_STATE_E:
--			enable |= FSA4480_ENABLE_SBU;
-+			enable |= FSA4480_ENABLE_USB | FSA4480_ENABLE_SBU;
-+			sel = FSA4480_SEL_USB;
- 			if (reverse)
--				sel = FSA4480_SEL_SBU_REVERSE;
-+				sel |= FSA4480_SEL_SBU_REVERSE;
- 			break;
- 
- 		/* DP + USB */
-@@ -113,11 +172,14 @@ static int fsa4480_set(struct fsa4480 *fsa)
+@@ -106,11 +164,14 @@ static int fsa4480_set(struct fsa4480 *fsa)
  		default:
  			return -EOPNOTSUPP;
  		}
@@ -890,7 +854,7 @@ index bea0c1dee..c6ae1a16c 100644
  
  	if (fsa->cur_enable & FSA4480_ENABLE_SBU) {
  		/* Disable SBU output while re-configuring the switch */
-@@ -128,6 +190,9 @@ static int fsa4480_set(struct fsa4480 *fsa)
+@@ -121,6 +182,9 @@ static int fsa4480_set(struct fsa4480 *fsa)
  		usleep_range(35, 1000);
  	}
  
@@ -1342,7 +1306,7 @@ index 000000000..c34184b40
 +MODULE_DESCRIPTION("Parade PS5169 Type-C driver");
 +MODULE_LICENSE("GPL v2");
 diff --git a/drivers/usb/typec/mux/wcd939x-usbss.c b/drivers/usb/typec/mux/wcd939x-usbss.c
-index 73db3aa3c..009790ec9 100644
+index ca806041a..d12f731dd 100644
 --- a/drivers/usb/typec/mux/wcd939x-usbss.c
 +++ b/drivers/usb/typec/mux/wcd939x-usbss.c
 @@ -197,6 +197,7 @@ struct wcd939x_usbss {
@@ -1616,36 +1580,19 @@ index c8ebab8ba..2a90607c7 100644
  	if (UCSI_CONSTAT(con, PWR_DIR) != TYPEC_SINK) {
  		val->intval = POWER_SUPPLY_CHARGE_TYPE_UNKNOWN;
 diff --git a/drivers/usb/typec/ucsi/ucsi.c b/drivers/usb/typec/ucsi/ucsi.c
-index 264338fd5..40a202ab1 100644
+index c605501aa..eee90cab4 100644
 --- a/drivers/usb/typec/ucsi/ucsi.c
 +++ b/drivers/usb/typec/ucsi/ucsi.c
 @@ -1329,6 +1329,8 @@ static void ucsi_unregister_partner(struct ucsi_connector *con)
  static void ucsi_partner_change(struct ucsi_connector *con)
  {
  	enum usb_role u_role = USB_ROLE_NONE;
-+	bool preserve_altmode_mux = false;
++	bool preserve_altmode_mux = UCSI_CONSTAT(con, PARTNER_FLAG_ALT_MODE);
 +	bool source_host_role = false;
  	int ret;
  
  	switch (UCSI_CONSTAT(con, PARTNER_TYPE)) {
-@@ -1356,8 +1358,15 @@ static void ucsi_partner_change(struct ucsi_connector *con)
- 			typec_set_mode(con->port, TYPEC_MODE_AUDIO);
- 			break;
- 		default:
--			if (UCSI_CONSTAT(con, PARTNER_FLAG_USB))
-+			if (UCSI_CONSTAT(con, PARTNER_FLAG_USB)) {
-+				preserve_altmode_mux =
-+					(con->ucsi->quirks & UCSI_PRESERVE_ALTMODE_MUX) &&
-+					UCSI_CONSTAT(con, PARTNER_FLAG_ALT_MODE);
-+				if (preserve_altmode_mux)
-+					break;
-+
- 				typec_set_mode(con->port, TYPEC_STATE_USB);
-+			}
- 		}
- 
- 		if (((con->ucsi->version >= UCSI_VERSION_3_0 &&
-@@ -1373,6 +1382,25 @@ static void ucsi_partner_change(struct ucsi_connector *con)
+@@ -1374,6 +1376,25 @@ static void ucsi_partner_change(struct ucsi_connector *con)
  		UCSI_CONSTAT(con, PARTNER_FLAG_USB4_GEN4)))))
  		u_role = USB_ROLE_NONE;
  
@@ -1671,7 +1618,7 @@ index 264338fd5..40a202ab1 100644
  	ret = usb_role_switch_set_role(con->usb_role_sw, u_role);
  	if (ret)
  		dev_err(con->ucsi->dev, "con:%d: failed to set usb role:%d\n",
-@@ -1390,6 +1418,9 @@ static int ucsi_check_connection(struct ucsi_connector *con)
+@@ -1391,6 +1412,9 @@ static int ucsi_check_connection(struct ucsi_connector *con)
  		return ret;
  	}
  
@@ -1681,7 +1628,7 @@ index 264338fd5..40a202ab1 100644
  	if (UCSI_CONSTAT(con, CONNECTED)) {
  		if (prev_state)
  			return 0;
-@@ -1576,7 +1607,7 @@ void ucsi_connector_change(struct ucsi *ucsi, u8 num)
+@@ -1577,7 +1601,7 @@ void ucsi_connector_change(struct ucsi *ucsi, u8 num)
  	con = &ucsi->connector[num - 1];
  
  	if (!test_and_set_bit(EVENT_PENDING, &ucsi->flags))
@@ -1690,7 +1637,7 @@ index 264338fd5..40a202ab1 100644
  }
  EXPORT_SYMBOL_GPL(ucsi_connector_change);
  
-@@ -1833,7 +1864,7 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
+@@ -1834,7 +1858,7 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
  	if (!name)
  		return -ENOMEM;
  
@@ -1699,7 +1646,7 @@ index 264338fd5..40a202ab1 100644
  	kfree(name);
  	if (!con->wq)
  		return -ENOMEM;
-@@ -1950,6 +1981,16 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
+@@ -1951,6 +1975,16 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
  		break;
  	}
  
@@ -1717,10 +1664,10 @@ index 264338fd5..40a202ab1 100644
  	if (UCSI_CONSTAT(con, CONNECTED)) {
  		typec_set_pwr_role(con->port, UCSI_CONSTAT(con, PWR_DIR));
 diff --git a/drivers/usb/typec/ucsi/ucsi.h b/drivers/usb/typec/ucsi/ucsi.h
-index dc594388d..5eb0ed5c8 100644
+index 140d34e90..feb26f805 100644
 --- a/drivers/usb/typec/ucsi/ucsi.h
 +++ b/drivers/usb/typec/ucsi/ucsi.h
-@@ -510,6 +510,9 @@ struct ucsi {
+@@ -512,6 +512,9 @@ struct ucsi {
  
  /* USB4 connection can imply that USB communcation is supported */
  #define UCSI_USB4_IMPLIES_USB	BIT(2)
@@ -1731,7 +1678,7 @@ index dc594388d..5eb0ed5c8 100644
  
  #define UCSI_MAX_DATA_LENGTH(u) (((u)->version < UCSI_VERSION_2_0) ? 0x10 : 0xff)
 diff --git a/drivers/usb/typec/ucsi/ucsi_glink.c b/drivers/usb/typec/ucsi/ucsi_glink.c
-index 1db0c88d8..c579b9ed1 100644
+index 1c64b3a3c..6a7d88fac 100644
 --- a/drivers/usb/typec/ucsi/ucsi_glink.c
 +++ b/drivers/usb/typec/ucsi/ucsi_glink.c
 @@ -11,6 +11,7 @@
@@ -1942,27 +1889,6 @@ index 1db0c88d8..c579b9ed1 100644
  	device_for_each_child_node_scoped(dev, fwnode) {
  		struct gpio_desc *desc;
  		u32 port;
-diff --git a/include/net/bluetooth/hci_core.h b/include/net/bluetooth/hci_core.h
-index fa2a36773..5949931fc 100644
---- a/include/net/bluetooth/hci_core.h
-+++ b/include/net/bluetooth/hci_core.h
-@@ -2340,6 +2340,19 @@ static inline int hci_check_conn_params(u16 min, u16 max, u16 latency,
- 		return -EINVAL;
- 	}
- 
-+	/*
-+	 * The supervision timeout (to_multiplier * 10 ms) must be larger than
-+	 * 2 * interval_max (max * 1.25 ms). Without this check the division
-+	 * below yields 0 and max_latency wraps around, so a request such as
-+	 * min 6, max 3200, timeout 500 is accepted and remembered, and every
-+	 * later LE Create Connection for that device is rejected by the
-+	 * controller with Invalid HCI Command Parameters.
-+	 */
-+	if (to_multiplier * 4 <= max) {
-+		BT_WARN("to_multiplier %d * 4 <= max %d", to_multiplier, max);
-+		return -EINVAL;
-+	}
-+
- 	max_latency = (to_multiplier * 4 / max) - 1;
- 	if (latency > 499) {
- 		BT_WARN("latency %d > 499", latency);
+-- 
+2.98.0
+

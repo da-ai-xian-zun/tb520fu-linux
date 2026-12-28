@@ -21,14 +21,18 @@ name = "tb520fu-daemon"
 path = "src/bin/ctl.rs"
 
 [dependencies]
+tb520fu-sys = { path = "../tb520fu-sys" }
 libc.workspace = true
 tokio.workspace = true
 zbus.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
-# Keep `cargo clippy --all-targets -- -D warnings` clean without touching G18-frozen `src/telemetry.rs`
+# Keep `cargo clippy --all-targets -- -D warnings` clean without touching schema-frozen `src/telemetry.rs`
 [lints.clippy]
 needless_range_loop = "allow"
 manual_checked_ops = "allow"
 unnecessary_sort_by = "allow"
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }

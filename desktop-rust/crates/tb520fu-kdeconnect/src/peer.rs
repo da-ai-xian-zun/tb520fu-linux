@@ -4,7 +4,7 @@ use crate::{
         format_human_bytes, sanitize_notif_body, sanitize_notif_single_line, DesktopBridge,
         MAX_NOTIFICATION_ID_BYTES, MAX_NOTIF_APP_CHARS, MAX_NOTIF_BODY_CHARS, MAX_NOTIF_SUMMARY_CHARS,
     },
-    discovery::{DiscoverySocket, PAYLOAD_PORT_RANGE, TCP_PORT_RANGE},
+    discovery::{is_authorized_local_peer_ip, DiscoverySocket, PAYLOAD_PORT_RANGE, TCP_PORT_RANGE},
     packet::*, tls::*, trust::*,
 };
 use ring::digest::{Context as ShaContext, SHA256};
@@ -17,12 +17,14 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream}, sync::{broadcast, mpsc, oneshot}, time::timeout,
+    net::{TcpListener, TcpStream}, sync::{broadcast, mpsc, oneshot, Semaphore}, time::timeout,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 const PAYLOAD_TIMEOUT: Duration = Duration::from_secs(15);
+const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_CONCURRENT_INBOUND: usize = 16;
 pub const DEFAULT_MAX_SHARE_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_CLIPBOARD_COOLDOWN: Duration = Duration::from_secs(3);
 const MAX_TRACKED_NOTIFICATIONS: usize = 512;
@@ -181,6 +183,7 @@ impl PeerConfig {
 struct SessionSlot {
     tx: mpsc::Sender<Vec<u8>>,
     peer_name: String,
+    peer_ip: IpAddr,
     cert_sha256: String,
     protocol_version: u32,
     outgoing_pair_at: Option<Instant>,
@@ -276,10 +279,20 @@ impl PeerNode {
             sessions: Mutex::new(HashMap::new()), bridge, events_tx,
         });
         let st_in = state.clone();
+        let in_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND));
         tokio::spawn(async move {
             while let Ok((stream, peer_addr)) = tcp_listener.accept().await {
+                if !is_authorized_local_peer_ip(peer_addr.ip()) {
+                    continue;
+                }
+                let Ok(permit) = in_sem.clone().try_acquire_owned() else {
+                    continue;
+                };
                 let st = st_in.clone();
-                tokio::spawn(async move { let _ = handle_inbound(st, stream, peer_addr).await; });
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = handle_inbound(st, stream, peer_addr).await;
+                });
             }
         });
         let (st_udp, udp_rx) = (state.clone(), udp.clone());
@@ -404,18 +417,48 @@ impl PeerNode {
         if !self.state.is_session_trusted(device_id)? {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "peer not trusted"));
         }
+        let suppressed = {
+            let sessions = self.state.sessions.lock().map_err(lerr)?;
+            sessions.get(device_id).is_some_and(|s| {
+                crate::dualpath::should_suppress_kdeconnect_text_clipboard(
+                    &s.peer_name,
+                    Some(s.peer_ip),
+                    content,
+                    tb520fu_link::online_hosts::now_ms(),
+                )
+            })
+        };
+        if suppressed {
+            return Ok(false);
+        }
         let Some(ev) = self.state.clipboard.lock().map_err(lerr)?.prepare_local(content, is_connect) else { return Ok(false) };
+        crate::dualpath::record_kdeconnect_clipboard_write(content, tb520fu_link::online_hosts::now_ms());
         self.send_raw_packet(device_id, &ev.to_packet()).await.map(|()| true)
     }
     pub async fn sync_local_clipboard_once(&self) -> io::Result<usize> {
         let Some(bridge) = self.state.bridge.as_ref() else { return Ok(0) };
         let Some(text) = bridge.get_clipboard_text().await? else { return Ok(0) };
-        let targets: Vec<mpsc::Sender<Vec<u8>>> = {
+        let session_targets: Vec<(mpsc::Sender<Vec<u8>>, String, IpAddr)> = {
             let (trust, sessions) = (self.state.trust.lock().map_err(lerr)?, self.state.sessions.lock().map_err(lerr)?);
-            sessions.iter().filter(|(id, s)| trust.is_trusted_cert(id, &s.cert_sha256)).map(|(_, s)| s.tx.clone()).collect()
+            sessions
+                .iter()
+                .filter(|(id, s)| trust.is_trusted_cert(id, &s.cert_sha256))
+                .map(|(_, s)| (s.tx.clone(), s.peer_name.clone(), s.peer_ip))
+                .collect()
         };
+        if session_targets.is_empty() { return Ok(0); }
+        let now = tb520fu_link::online_hosts::now_ms();
+        // Dual-path dedup: suppress peers already online over link and cross-backend echoes.
+        let targets: Vec<mpsc::Sender<Vec<u8>>> = session_targets
+            .into_iter()
+            .filter(|(_, name, ip)| {
+                !crate::dualpath::should_suppress_kdeconnect_text_clipboard(name, Some(*ip), &text, now)
+            })
+            .map(|(tx, _, _)| tx)
+            .collect();
         if targets.is_empty() { return Ok(0); }
         let Some(ev) = self.state.clipboard.lock().map_err(lerr)?.prepare_local(&text, false) else { return Ok(0) };
+        crate::dualpath::record_kdeconnect_clipboard_write(&text, now);
         let pkt = ev.to_packet();
         let mut sent = 0usize;
         for tx in targets { if send_pkt(&tx, &pkt).await.is_ok() { sent += 1; } }
@@ -515,14 +558,31 @@ async fn handle_inbound(st: Arc<SharedState>, tcp: TcpStream, peer_addr: SocketA
 }
 
 async fn connect_outbound(st: Arc<SharedState>, addr: SocketAddr, hint: Option<IdentityInfo>) -> io::Result<String> {
-    let mut tcp = timed(HANDSHAKE_TIMEOUT, "connect timeout", TcpStream::connect(addr)).await?;
+    if !is_authorized_local_peer_ip(addr.ip()) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "peer IP outside authorized local scope"));
+    }
     let (exp_id, exp_proto) = (hint.as_ref().map(|h| h.device_id.clone()), hint.as_ref().map(|h| h.protocol_version));
-    let use_v8 = st.cfg.protocol_version >= 8 && exp_proto.unwrap_or(st.cfg.protocol_version) >= 8;
-    let hello = local_id(&st, if use_v8 { exp_id.as_deref() } else { None }, if use_v8 { exp_proto } else { None }, true);
+    let trusted_entry = exp_id
+        .as_deref()
+        .and_then(|id| st.trust.lock().ok()?.get(id).cloned());
+    if let (Some(td), Some(ep)) = (&trusted_entry, exp_proto) {
+        if ep < td.protocol_version {
+            st.reject(&td.device_id, "outbound protocol downgrade rejected");
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "protocol downgrade"));
+        }
+    }
+    let mut tcp = timed(HANDSHAKE_TIMEOUT, "connect timeout", TcpStream::connect(addr)).await?;
+    let required_proto = trusted_entry
+        .as_ref()
+        .map(|td| td.protocol_version)
+        .or(exp_proto)
+        .unwrap_or(st.cfg.protocol_version);
+    let use_v8 = st.cfg.protocol_version >= 8 && required_proto >= 8;
+    let hello = local_id(&st, if use_v8 { exp_id.as_deref() } else { None }, if use_v8 { Some(required_proto) } else { None }, true);
     tcp.write_all(&hello.to_packet().to_wire_line()?).await?;
     tcp.flush().await?;
 
-    let pinned_fp = exp_id.as_deref().and_then(|id| st.trust.lock().ok()?.get(id).map(|d| d.cert_sha256.clone()));
+    let pinned_fp = trusted_entry.as_ref().map(|d| d.cert_sha256.clone());
     // KDE Connect reversed role: TCP Client upgrades stream as TLS Server.
     let (mut tls_s, cert_info) = timed(HANDSHAKE_TIMEOUT, "tls server timeout", accept_tls_server(tcp, &st.tls, exp_id.clone(), pinned_fp)).await?;
     let cert_cn = cert_info.common_name.clone().filter(|s| is_valid_device_id(s))
@@ -576,10 +636,30 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let peer_id = peer_info.device_id.clone();
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
     let trusted = st.trust.lock().ok().is_some_and(|t| t.is_trusted_cert(&peer_id, &cert_info.sha256_hex));
+    // refuse to evict an active trusted or pair-pending SessionSlot with an unauthenticated/different cert!
+    let (mut prev_out_pair, mut prev_in_pair) = (None, None);
     if let Ok(mut m) = st.sessions.lock() {
+        if let Some(existing) = m.get(&peer_id) {
+            let existing_alive = !existing.tx.is_closed();
+            let same_cert = ct_eq_hex(&existing.cert_sha256, &cert_info.sha256_hex);
+            let pair_pending = existing.outgoing_pair_at.is_some_and(|t| t.elapsed() <= PAIR_TIMEOUT)
+                || existing.incoming_pair_at.is_some_and(|t| t.elapsed() <= PAIR_TIMEOUT);
+            if existing_alive && !same_cert && (!trusted || pair_pending) {
+                drop(m);
+                st.reject(&peer_id, "refusing unauthenticated session replacement");
+                return;
+            }
+            if same_cert {
+                prev_out_pair = existing.outgoing_pair_at;
+                prev_in_pair = existing.incoming_pair_at;
+            }
+        }
         m.insert(peer_id.clone(), SessionSlot {
-            tx: tx.clone(), peer_name: peer_info.device_name.clone(), cert_sha256: cert_info.sha256_hex.clone(),
-            protocol_version: peer_info.protocol_version, outgoing_pair_at: None, incoming_pair_at: None,
+            tx: tx.clone(), peer_name: peer_info.device_name.clone(), peer_ip,
+            cert_sha256: cert_info.sha256_hex.clone(),
+            protocol_version: peer_info.protocol_version,
+            outgoing_pair_at: prev_out_pair,
+            incoming_pair_at: prev_in_pair,
         });
     }
     st.emit(PeerEvent::Connected {
@@ -593,7 +673,7 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     });
     let mut reader = BufReader::new(rd);
-    while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_PACKET_LINE_BYTES).await {
+    while let Ok(Ok(Some(line))) = timeout(CONTROL_IDLE_TIMEOUT, read_bounded_line(&mut reader, MAX_PACKET_LINE_BYTES)).await {
         let Ok(pkt) = NetworkPacket::from_wire_line(&line) else { continue };
         if pkt.packet_type == PACKET_PAIR {
             if let Ok(p) = PairPacket::from_packet(&pkt) { handle_pair(&st, &peer_id, &peer_info, &cert_info, &tx, p).await; }
@@ -614,11 +694,25 @@ async fn run_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
 async fn handle_pair(st: &SharedState, peer_id: &str, info: &IdentityInfo, cert: &PeerCertInfo, tx: &mpsc::Sender<Vec<u8>>, pair_pkt: PairPacket) {
     if !pair_pkt.pair {
-        if let Ok(mut t) = st.trust.lock() { let _ = t.remove(peer_id); }
-        if let Ok(mut m) = st.sessions.lock() {
-            if let Some(s) = m.get_mut(peer_id) { s.outgoing_pair_at = None; s.incoming_pair_at = None; }
+        let can_remove_trust = st
+            .trust
+            .lock()
+            .ok()
+            .is_some_and(|t| t.get(peer_id).is_none_or(|d| ct_eq_hex(&d.cert_sha256, &cert.sha256_hex)));
+        if can_remove_trust {
+            if let Ok(mut t) = st.trust.lock() { let _ = t.remove(peer_id); }
         }
-        st.emit(PeerEvent::Unpaired { device_id: peer_id.into(), reason: "remote rejected or unpaired".into() });
+        if let Ok(mut m) = st.sessions.lock() {
+            if let Some(s) = m.get_mut(peer_id) {
+                if ct_eq_hex(&s.cert_sha256, &cert.sha256_hex) {
+                    s.outgoing_pair_at = None;
+                    s.incoming_pair_at = None;
+                }
+            }
+        }
+        if can_remove_trust {
+            st.emit(PeerEvent::Unpaired { device_id: peer_id.into(), reason: "remote rejected or unpaired".into() });
+        }
         return;
     }
     let had_outgoing = st.sessions.lock().ok().and_then(|mut m| {
@@ -659,8 +753,20 @@ async fn dispatch_plugin(st: &Arc<SharedState>, peer_id: &str, peer_name: &str, 
         }
         PACKET_CLIPBOARD | PACKET_CLIPBOARD_CONNECT => {
             if let Ok(ev) = ClipboardEvent::from_packet(pkt) {
+                if crate::dualpath::should_suppress_kdeconnect_text_clipboard(
+                    peer_name,
+                    Some(peer_ip),
+                    &ev.content,
+                    tb520fu_link::online_hosts::now_ms(),
+                ) {
+                    return;
+                }
                 if st.clipboard.lock().ok().is_some_and(|mut g| g.accept_remote(&ev)) {
                     if let Some(bridge) = st.bridge.as_ref() { let _ = bridge.set_clipboard_text(&ev.content).await; }
+                    crate::dualpath::record_kdeconnect_clipboard_write(
+                        &ev.content,
+                        tb520fu_link::online_hosts::now_ms(),
+                    );
                     st.emit(PeerEvent::Clipboard { device_id: peer_id.into(), content: ev.content, timestamp: ev.timestamp });
                 }
             }

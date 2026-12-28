@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: MIT
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zbus::Connection;
 
+use crate::diag::{classify_key_category, OskDiag};
 use crate::kbd_watch::KbdState;
 use crate::layouts::Lang;
+
+const IC_FOCUS_UNKNOWN: u8 = 0;
+const IC_FOCUS_FOCUSED: u8 = 1;
+const IC_FOCUS_UNFOCUSED: u8 = 2;
+const UNFOCUSED_CACHE_TTL_MS: u64 = 450;
+
+fn mono_ms64() -> u64 {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 
 const MAX_CANDIDATES: usize = 240;
 
@@ -66,12 +77,23 @@ pub enum FcitxEvent {
     PrimeRequested,
     /// D-Bus `fyi.tb520fu.Osk.reload_prefs` caller asks OSK to reload `~/.config/tb520fu/osk.json`.
     ReloadPrefs,
+    /// Whether `fcitx5` currently holds an active focused `InputContext` (`/y700osk` `HasFocus`).
+    IcFocusChanged(bool),
+    /// Direct Wayland `zwp_virtual_keyboard_v1` fallback when `fcitx5` has no focused IC or is offline.
+    FallbackDirectKey(String),
+    /// Direct Wayland `zwp_virtual_keyboard_v1` UTF-8 text fallback when `/y700osk` `CommitString` returns `false`.
+    FallbackDirectText(String),
 }
 
 /// Commands sent from Main Wayland UI loop -> Async `zbus` Fcitx5 actor.
 #[derive(Debug, Clone)]
 pub enum FcitxCmd {
     TypeKey(String),
+    /// Deterministically forward an edit/control key (`BackSpace`, `Return`, arrows) via
+    /// `/y700osk` `fyi.y700.OskCommit1.ForwardKey` when `fcitx5` holds an active `InputContext`
+    /// (preventing raw `zwp_virtual_keyboard_v1` injection from kicking `fcitx5` back to
+    /// `PhysicalKeyboard` mode), falling back to `FallbackDirectKey` when unfocused.
+    ForwardKey(String),
     CommitString(String),
     SelectCandidate(i32),
     Page { next: bool },
@@ -83,12 +105,16 @@ pub enum FcitxCmd {
     /// Toggle active input method (`org.fcitx.Fcitx.Controller1.Toggle`, same as Ctrl+Space).
     ToggleIm,
     EnterOnScreenMode,
+    /// Re-assert `fcitx5` `OnScreenKeyboard` mode silently after injecting a raw `zwp_virtual_keyboard_v1` key.
+    ReassertOnScreenMode,
     RequestHide,
     ClearComposition,
     /// Make fcitx5 enter `OnScreenKeyboard` mode without leaving the OSK visible.
     /// Triggered at startup, on keyboard detach / tablet-mode fold, and on fcitx5
     /// restart (settings-app DESIGN.md step 0).
     PrimeOnScreenMode,
+    /// Internal signal-triggered re-announce when `org.fcitx.Fcitx5` restarts on session D-Bus.
+    ReannounceAfterRestart,
 }
 
 #[derive(Clone)]
@@ -117,9 +143,39 @@ fn now_ms32() -> u32 {
 }
 
 /// Map key name -> `(X11 keysym, X11 keycode = evdev + 8)`.
-/// Return X11 `ShiftMask (1)` only for 7-bit ASCII uppercase `'A'..='Z'` keysyms.
+/// Return X11 `ShiftMask (1)` for 7-bit ASCII uppercase `'A'..='Z'` AND US-QWERTY shifted
+/// punctuation keysyms (`! @ # $ % ^ & * ( ) _ + { } | : " < > ? ~`), preventing `type_text("@")`
+/// and shifted symbols from being swallowed by `fcitx5` (`VirtualKeyboardBackend1`).
 pub(crate) fn keysym_shift_mask(sym: u32) -> u32 {
-    if sym <= 0x7f && (sym as u8).is_ascii_uppercase() {
+    if sym > 0x7f {
+        return 0;
+    }
+    let b = sym as u8;
+    if b.is_ascii_uppercase()
+        || matches!(
+            b,
+            b'~' | b'!'
+                | b'@'
+                | b'#'
+                | b'$'
+                | b'%'
+                | b'^'
+                | b'&'
+                | b'*'
+                | b'('
+                | b')'
+                | b'_'
+                | b'+'
+                | b'{'
+                | b'}'
+                | b'|'
+                | b':'
+                | b'"'
+                | b'<'
+                | b'>'
+                | b'?'
+        )
+    {
         1
     } else {
         0
@@ -140,6 +196,30 @@ pub fn lookup_x11_key(name: &str) -> Option<(u32, u32)> {
         }
         if b.is_ascii_digit() {
             let code = if b == b'0' { 19 } else { 9 + (b - b'0') as u32 };
+            return Some((b as u32, code));
+        }
+        // Unshifted US-QWERTY punctuation carries physical X11 keycode (`evdev + 8`, `ShiftMask = 0`).
+        // Shifted US-QWERTY punctuation (`! @ # ...`) uses `keycode = 0` (`keysym_shift_mask = 1`)
+        // so `lookup_evdev_code` returns `None` (preventing unfocused evdev fallback from pressing
+        // unshifted `'2'` for `'@'`), while `fcitx5` receives `(keysym, 0, ShiftMask)`.
+        let punct_code = match b {
+            b' ' => Some(65),
+            b'`' => Some(49),
+            b'-' => Some(20),
+            b'=' => Some(21),
+            b'[' => Some(34),
+            b']' => Some(35),
+            b'\\' => Some(51),
+            b';' => Some(47),
+            b'\'' => Some(48),
+            b',' => Some(59),
+            b'.' => Some(60),
+            b'/' => Some(61),
+            b'~' | b'!' | b'@' | b'#' | b'$' | b'%' | b'^' | b'&' | b'*' | b'(' | b')'
+            | b'_' | b'+' | b'{' | b'}' | b'|' | b':' | b'"' | b'<' | b'>' | b'?' => Some(0),
+            _ => None,
+        };
+        if let Some(code) = punct_code {
             return Some((b as u32, code));
         }
     }
@@ -180,6 +260,7 @@ struct ImPanelIface {
     /// While set, fcitx5's show/hide echoes are our own mode-priming round trip
     /// and must not pop (or hide) the keyboard UI.
     priming: Arc<AtomicBool>,
+    ic_focus_hint: Arc<AtomicU8>,
 }
 
 #[zbus::interface(name = "org.fcitx.Fcitx5.VirtualKeyboard1")]
@@ -189,6 +270,7 @@ impl ImPanelIface {
         if self.priming.load(Ordering::Relaxed) {
             return;
         }
+        self.ic_focus_hint.store(IC_FOCUS_FOCUSED, Ordering::Relaxed);
         self.ui.send(FcitxEvent::ShowRequested { forced: false });
     }
 
@@ -197,6 +279,8 @@ impl ImPanelIface {
         if self.priming.load(Ordering::Relaxed) {
             return;
         }
+        self.ic_focus_hint
+            .store(IC_FOCUS_UNFOCUSED, Ordering::Relaxed);
         self.ui.send(FcitxEvent::HideRequested { forced: false });
     }
 
@@ -209,6 +293,7 @@ impl ImPanelIface {
         _page_index: i32,
         global_cursor_index: i32,
     ) {
+        self.ic_focus_hint.store(IC_FOCUS_FOCUSED, Ordering::Relaxed);
         if candidates.len() > MAX_CANDIDATES {
             candidates.truncate(MAX_CANDIDATES);
         }
@@ -222,6 +307,7 @@ impl ImPanelIface {
 
     #[zbus(name = "UpdatePreeditArea")]
     fn update_preedit_area(&self, preedit: String) {
+        self.ic_focus_hint.store(IC_FOCUS_FOCUSED, Ordering::Relaxed);
         self.ui.send(FcitxEvent::PreeditChanged(preedit));
     }
 
@@ -466,6 +552,9 @@ pub fn spawn_fcitx_bridge(
     // Shared with ImPanelIface: drop fcitx5's show/hide echoes while we prime the
     // on-screen mode, so priming never pops or hides the keyboard UI.
     let priming = Arc::new(AtomicBool::new(false));
+    let osk_visible = Arc::new(AtomicBool::new(false));
+    let ic_focus_hint = Arc::new(AtomicU8::new(IC_FOCUS_UNKNOWN));
+    let unfocused_checked_ms = Arc::new(AtomicU64::new(0));
     let watcher_tx = cmd_tx.clone();
     let initial_prime_tx = cmd_tx.clone();
 
@@ -481,9 +570,19 @@ pub fn spawn_fcitx_bridge(
                 .build()
                 .expect("tokio runtime");
             rt.block_on(async move {
-                let Ok(conn) = Connection::session().await else {
+                let Ok(conn) = (match zbus::connection::Builder::session() {
+                    Ok(b) => b.build().await,
+                    Err(e) => Err(e),
+                }) else {
                     eprintln!("tb520fu-osk: session D-Bus unavailable");
+                    ui.send(FcitxEvent::IcFocusChanged(false));
                     return;
+                };
+                // Dedicated signal-only D-Bus connection so bounded `MessageStream`s never
+                // stall `conn`'s `SocketReader` during outgoing RPC `.await`s.
+                let sig_conn = match zbus::connection::Builder::session() {
+                    Ok(b) => b.build().await.ok(),
+                    Err(_) => None,
                 };
 
                 // Export VirtualKeyboard, Kimpanel2 (physical keyboard Pinyin), OSK control, and sm.puri.OSK0
@@ -494,6 +593,7 @@ pub fn spawn_fcitx_bridge(
                         ImPanelIface {
                             ui: ui.clone(),
                             priming: priming.clone(),
+                            ic_focus_hint: ic_focus_hint.clone(),
                         },
                     )
                     .await;
@@ -520,7 +620,7 @@ pub fn spawn_fcitx_bridge(
 
                 // Subscribe to `org.kde.kimpanel.inputmethod` signals emitted by fcitx5
                 {
-                    let conn_k = conn.clone();
+                    let conn_k = sig_conn.as_ref().unwrap_or(&conn).clone();
                     let ui_k = ui.clone();
                     tokio::spawn(async move {
                         let Ok(rule) = zbus::MatchRule::builder()
@@ -531,7 +631,7 @@ pub fn spawn_fcitx_bridge(
                             return;
                         };
                         let Ok(mut stream) =
-                            zbus::MessageStream::for_match_rule(rule, &conn_k, Some(32)).await
+                            zbus::MessageStream::for_match_rule(rule, &conn_k, Some(64)).await
                         else {
                             return;
                         };
@@ -662,75 +762,178 @@ pub fn spawn_fcitx_bridge(
                 }
 
                 // fcitx5 resets InputMethodMode to PhysicalKeyboard on every (re)start.
-                // Watch its bus name, re-announce kimpanel, and re-prime OSK mode if detached/folded.
+                // Watch its bus name on `sig_conn` without performing sleeps/RPCs inside the stream loop!
                 {
-                    let conn_w = conn.clone();
-                    let ui_w = ui.clone();
+                    let conn_w = sig_conn.as_ref().unwrap_or(&conn).clone();
                     tokio::spawn(async move {
                         let Ok(rule) = zbus::MatchRule::builder()
                             .msg_type(zbus::message::Type::Signal)
                             .interface("org.freedesktop.DBus")
                             .and_then(|b| b.member("NameOwnerChanged"))
+                            .and_then(|b| b.arg(0, "org.fcitx.Fcitx5"))
                             .map(|b| b.build())
                         else {
                             return;
                         };
-                        let Ok(mut stream) =
-                            zbus::MessageStream::for_match_rule(rule, &conn_w, Some(16)).await
-                        else {
-                            return;
-                        };
-                        while let Some(msg) = next_bus_msg(&mut stream).await {
-                            if let Ok((name, _old, new)) =
-                                msg.body().deserialize::<(String, String, String)>()
-                            {
-                                if name == "org.fcitx.Fcitx5" && !new.is_empty() {
-                                    tokio::time::sleep(Duration::from_millis(800)).await;
-                                    announce_kimpanel_created(&conn_w).await;
-                                    if let Ok(reply) = conn_w
-                                        .call_method(
-                                            Some("org.fcitx.Fcitx5"),
-                                            "/controller",
-                                            Some("org.fcitx.Fcitx.Controller1"),
-                                            "CurrentInputMethod",
-                                            &(),
-                                        )
-                                        .await
-                                    {
-                                        if let Ok(cur) = reply.body().deserialize::<String>() {
-                                            if !cur.is_empty() {
-                                                ui_w.send(FcitxEvent::LangChanged(im_to_lang(&cur)));
-                                                ui_w.send(FcitxEvent::ImeBadgeChanged(im_to_badge(
-                                                    &cur,
-                                                )));
-                                            }
-                                        }
+                        loop {
+                            let Ok(mut stream) =
+                                zbus::MessageStream::for_match_rule(rule.clone(), &conn_w, Some(16))
+                                    .await
+                            else {
+                                tokio::time::sleep(Duration::from_millis(750)).await;
+                                continue;
+                            };
+                            while let Some(msg) = next_bus_msg(&mut stream).await {
+                                if let Ok((name, _old, new)) =
+                                    msg.body().deserialize::<(String, String, String)>()
+                                {
+                                    if name == "org.fcitx.Fcitx5" && !new.is_empty() {
+                                        let _ = watcher_tx.send(FcitxCmd::ReannounceAfterRestart);
                                     }
-                                    let _ = watcher_tx.send(FcitxCmd::PrimeOnScreenMode);
                                 }
                             }
+                            tokio::time::sleep(Duration::from_millis(500)).await;
                         }
                     });
                 }
                 let _ = initial_prime_tx.send(FcitxCmd::PrimeOnScreenMode);
 
-                while let Some(cmd) = cmd_rx.recv().await {
+                // Stamp ingress arrival time immediately so any actor backlog is measured to the µs.
+                let (stamped_tx, mut stamped_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<(u64, Instant, FcitxCmd)>();
+                tokio::spawn(async move {
+                    while let Some(c) = cmd_rx.recv().await {
+                        let seq = OskDiag::global().next_seq();
+                        if stamped_tx.send((seq, Instant::now(), c)).is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                while let Some((seq, enqueued_at, cmd)) = stamped_rx.recv().await {
+                    let queue_us = enqueued_at.elapsed().as_micros() as u64;
+                    let t_rpc0 = Instant::now();
                     match cmd {
+                        FcitxCmd::ReannounceAfterRestart => {
+                            let conn_bg = conn.clone();
+                            let ui_bg = ui.clone();
+                            let priming_bg = priming.clone();
+                            let vis_bg = osk_visible.clone();
+                            let kbd_bg = kbd.clone();
+                            // Run 800ms restart settle off the main keystroke queue so `cmd_rx` never stalls!
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(800)).await;
+                                announce_kimpanel_created(&conn_bg).await;
+                                if let Ok(reply) = conn_bg
+                                    .call_method(
+                                        Some("org.fcitx.Fcitx5"),
+                                        "/controller",
+                                        Some("org.fcitx.Fcitx.Controller1"),
+                                        "CurrentInputMethod",
+                                        &(),
+                                    )
+                                    .await
+                                {
+                                    if let Ok(cur) = reply.body().deserialize::<String>() {
+                                        if !cur.is_empty() {
+                                            ui_bg.send(FcitxEvent::LangChanged(im_to_lang(&cur)));
+                                            ui_bg.send(FcitxEvent::ImeBadgeChanged(im_to_badge(
+                                                &cur,
+                                            )));
+                                        }
+                                    }
+                                }
+                                prime_on_screen_mode(&conn_bg, &priming_bg, &vis_bg, &kbd_bg)
+                                    .await;
+                            });
+                        }
                         FcitxCmd::PrimeOnScreenMode => {
-                            prime_on_screen_mode(&conn, &priming, &kbd).await;
+                            if osk_visible.load(Ordering::Relaxed) {
+                                OskDiag::global()
+                                    .record_prime("prime_skip_visible", queue_us, 0, true);
+                                continue;
+                            }
+                            let conn_bg = conn.clone();
+                            let priming_bg = priming.clone();
+                            let vis_bg = osk_visible.clone();
+                            let kbd_bg = kbd.clone();
+                            // Detached background prime with bounded cold-boot backoff so
+                            // `tb520fu-shell.service` starting ahead of `fcitx5` achieves 100% prime_bg!
+                            tokio::spawn(async move {
+                                let t0 = Instant::now();
+                                let mut ok = false;
+                                for &delay_ms in &[0u64, 250, 600, 1400, 3000] {
+                                    if delay_ms > 0 {
+                                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                    }
+                                    if vis_bg.load(Ordering::Relaxed) {
+                                        ok = true;
+                                        break;
+                                    }
+                                    if !kbd_bg.should_prime() {
+                                        OskDiag::global().record_prime(
+                                            "prime_skip_docked",
+                                            queue_us,
+                                            t0.elapsed().as_micros() as u64,
+                                            true,
+                                        );
+                                        return;
+                                    }
+                                    if prime_on_screen_mode(&conn_bg, &priming_bg, &vis_bg, &kbd_bg)
+                                        .await
+                                    {
+                                        ok = true;
+                                        break;
+                                    }
+                                }
+                                OskDiag::global().record_prime(
+                                    "prime_bg",
+                                    queue_us,
+                                    t0.elapsed().as_micros() as u64,
+                                    ok,
+                                );
+                            });
                         }
                         FcitxCmd::EnterOnScreenMode => {
-                            let _ = conn
-                                .call_method(
-                                    Some("org.fcitx.Fcitx5"),
-                                    "/virtualkeyboard",
-                                    Some("org.fcitx.Fcitx.VirtualKeyboard1"),
-                                    "ShowVirtualKeyboard",
-                                    &(),
-                                )
-                                .await;
+                            osk_visible.store(true, Ordering::Relaxed);
+                            let ok = ensure_fcitx_osk_mode(&conn).await;
+                            let focused = if ok {
+                                query_fcitx_has_focus(&conn).await.unwrap_or(false)
+                            } else {
+                                false
+                            };
+                            ic_focus_hint.store(
+                                if focused {
+                                    IC_FOCUS_FOCUSED
+                                } else {
+                                    IC_FOCUS_UNFOCUSED
+                                },
+                                Ordering::Relaxed,
+                            );
+                            if !focused {
+                                unfocused_checked_ms.store(mono_ms64(), Ordering::Relaxed);
+                            }
+                            ui.send(FcitxEvent::IcFocusChanged(focused));
+                            OskDiag::global().record_prime(
+                                "enter_osk",
+                                queue_us,
+                                t_rpc0.elapsed().as_micros() as u64,
+                                ok,
+                            );
+                        }
+                        FcitxCmd::ReassertOnScreenMode => {
+                            priming.store(true, Ordering::Relaxed);
+                            let ok = ensure_fcitx_osk_mode(&conn).await;
+                            priming.store(false, Ordering::Relaxed);
+                            OskDiag::global().record_prime(
+                                "reassert_osk",
+                                queue_us,
+                                t_rpc0.elapsed().as_micros() as u64,
+                                ok,
+                            );
                         }
                         FcitxCmd::RequestHide => {
+                            osk_visible.store(false, Ordering::Relaxed);
                             let _ = conn
                                 .call_method(
                                     Some("org.fcitx.Fcitx5"),
@@ -742,46 +945,275 @@ pub fn spawn_fcitx_bridge(
                                 .await;
                         }
                         FcitxCmd::ClearComposition => {
-                            process_key_with_retry(&conn, 0xff1b, 9, 0, false).await;
-                            process_key_with_retry(&conn, 0xff1b, 9, 0, true).await;
+                            let _ = process_key_with_retry(&conn, 0xff1b, 9, 0, false).await;
+                            let _ = process_key_with_retry(&conn, 0xff1b, 9, 0, true).await;
                         }
                         FcitxCmd::TypeKey(name) => {
+                            let cat = classify_key_category(&name, false);
+                            let hint = ic_focus_hint.load(Ordering::Relaxed);
+                            let now_ms = mono_ms64();
+                            // Fast-path 1: recently verified unfocused (e.g. Android/non-fcitx window)
+                            // -> bypass all 3 D-Bus round-trips (0.00 ms!) and inject directly via Wayland VK.
+                            if hint == IC_FOCUS_UNFOCUSED
+                                && now_ms.saturating_sub(
+                                    unfocused_checked_ms.load(Ordering::Relaxed),
+                                ) < UNFOCUSED_CACHE_TTL_MS
+                            {
+                                ui.send(FcitxEvent::FallbackDirectKey(name));
+                                OskDiag::global().record_key_rpc(
+                                    seq,
+                                    "type_key_fast_fb",
+                                    cat,
+                                    queue_us,
+                                    t_rpc0.elapsed().as_micros() as u64,
+                                    true,
+                                );
+                                continue;
+                            }
+                            // Fast-path 2: only probe `/y700osk` `HasFocus` when focus is NOT already
+                            // known-focused (eliminates 1 synchronous D-Bus round-trip on every letter!).
+                            if hint != IC_FOCUS_FOCUSED {
+                                match query_fcitx_has_focus(&conn).await {
+                                    Some(true) => {
+                                        ic_focus_hint.store(IC_FOCUS_FOCUSED, Ordering::Relaxed);
+                                        ui.send(FcitxEvent::IcFocusChanged(true));
+                                    }
+                                    Some(false) | None => {
+                                        ic_focus_hint
+                                            .store(IC_FOCUS_UNFOCUSED, Ordering::Relaxed);
+                                        unfocused_checked_ms.store(mono_ms64(), Ordering::Relaxed);
+                                        ui.send(FcitxEvent::IcFocusChanged(false));
+                                        ui.send(FcitxEvent::FallbackDirectKey(name));
+                                        OskDiag::global().record_key_rpc(
+                                            seq,
+                                            "type_key",
+                                            cat,
+                                            queue_us,
+                                            t_rpc0.elapsed().as_micros() as u64,
+                                            true,
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
                             if let Some((sym, code)) = lookup_x11_key(&name) {
                                 let state = keysym_shift_mask(sym);
-                                process_key_with_retry(&conn, sym, code, state, false).await;
-                                process_key_with_retry(&conn, sym, code, state, true).await;
+                                let down_ok =
+                                    process_key_with_retry(&conn, sym, code, state, false).await;
+                                let up_ok =
+                                    process_key_with_retry(&conn, sym, code, state, true).await;
+                                let fb = !down_ok && !up_ok;
+                                if fb {
+                                    ic_focus_hint.store(IC_FOCUS_UNFOCUSED, Ordering::Relaxed);
+                                    unfocused_checked_ms.store(mono_ms64(), Ordering::Relaxed);
+                                    ui.send(FcitxEvent::IcFocusChanged(false));
+                                    ui.send(FcitxEvent::FallbackDirectKey(name));
+                                }
+                                OskDiag::global().record_key_rpc(
+                                    seq,
+                                    "type_key",
+                                    cat,
+                                    queue_us,
+                                    t_rpc0.elapsed().as_micros() as u64,
+                                    fb,
+                                );
+                            } else {
+                                ui.send(FcitxEvent::FallbackDirectText(name));
+                                OskDiag::global().record_key_rpc(
+                                    seq,
+                                    "type_key_text",
+                                    cat,
+                                    queue_us,
+                                    t_rpc0.elapsed().as_micros() as u64,
+                                    true,
+                                );
+                            }
+                        }
+                        FcitxCmd::ForwardKey(name) => {
+                            let cat = classify_key_category(&name, false);
+                            let hint = ic_focus_hint.load(Ordering::Relaxed);
+                            let now_ms = mono_ms64();
+                            if hint == IC_FOCUS_UNFOCUSED
+                                && now_ms.saturating_sub(
+                                    unfocused_checked_ms.load(Ordering::Relaxed),
+                                ) < UNFOCUSED_CACHE_TTL_MS
+                            {
+                                ui.send(FcitxEvent::FallbackDirectKey(name));
+                                OskDiag::global().record_key_rpc(
+                                    seq,
+                                    "fwd_key_fast_fb",
+                                    cat,
+                                    queue_us,
+                                    t_rpc0.elapsed().as_micros() as u64,
+                                    true,
+                                );
+                                continue;
+                            }
+                            let code = lookup_x11_key(&name).map(|(_, c)| c).unwrap_or(0);
+                            let down_res = tokio::time::timeout(
+                                Duration::from_millis(350),
+                                conn.call_method(
+                                    Some("org.fcitx.Fcitx5"),
+                                    "/y700osk",
+                                    Some("fyi.y700.OskCommit1"),
+                                    "ForwardKey",
+                                    &(name.as_str(), code, false),
+                                ),
+                            )
+                            .await;
+                            let forwarded = match down_res {
+                                Ok(Ok(reply)) => reply.body().deserialize::<bool>().unwrap_or(false),
+                                _ => false,
+                            };
+                            if forwarded {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(350),
+                                    conn.call_method(
+                                        Some("org.fcitx.Fcitx5"),
+                                        "/y700osk",
+                                        Some("fyi.y700.OskCommit1"),
+                                        "ForwardKey",
+                                        &(name.as_str(), code, true),
+                                    ),
+                                )
+                                .await;
+                                ic_focus_hint.store(IC_FOCUS_FOCUSED, Ordering::Relaxed);
+                                ui.send(FcitxEvent::IcFocusChanged(true));
+                                OskDiag::global().record_key_rpc(
+                                    seq,
+                                    "fwd_key",
+                                    cat,
+                                    queue_us,
+                                    t_rpc0.elapsed().as_micros() as u64,
+                                    false,
+                                );
+                            } else {
+                                ic_focus_hint.store(IC_FOCUS_UNFOCUSED, Ordering::Relaxed);
+                                unfocused_checked_ms.store(mono_ms64(), Ordering::Relaxed);
+                                ui.send(FcitxEvent::IcFocusChanged(false));
+                                ui.send(FcitxEvent::FallbackDirectKey(name));
+                                OskDiag::global().record_key_rpc(
+                                    seq,
+                                    "fwd_key",
+                                    cat,
+                                    queue_us,
+                                    t_rpc0.elapsed().as_micros() as u64,
+                                    true,
+                                );
                             }
                         }
                         FcitxCmd::CommitString(s) => {
                             if s.is_empty() {
                                 continue;
                             }
-                            // 1. Direct fcitx5 OskCommit1 addon (/y700osk) — never touches user clipboard!
-                            let addon_ok = conn
-                                .call_method(
+                            let cat = classify_key_category(&s, true);
+                            // Fast-path ONLY for pure 7-bit ASCII when verified unfocused within TTL.
+                            // Non-ASCII CJK text MUST ALWAYS probe `/y700osk` (`zwp_text_input_v3 -> zui-wm -> BridgeIME`)
+                            // so `KbMode::Side` never drops Chinese characters into dynamic XKB keymap fallback!
+                            if s.is_ascii()
+                                && ic_focus_hint.load(Ordering::Relaxed) == IC_FOCUS_UNFOCUSED
+                                && mono_ms64().saturating_sub(
+                                    unfocused_checked_ms.load(Ordering::Relaxed),
+                                ) < UNFOCUSED_CACHE_TTL_MS
+                            {
+                                ui.send(FcitxEvent::FallbackDirectText(s));
+                                OskDiag::global().record_key_rpc(
+                                    seq,
+                                    "commit_fast_fb",
+                                    cat,
+                                    queue_us,
+                                    t_rpc0.elapsed().as_micros() as u64,
+                                    true,
+                                );
+                                continue;
+                            }
+                            // 1. Direct fcitx5 OskCommit1 addon (/y700osk) — check the returned `bool`!
+                            //    `y700osk.cpp` returns `Ok(false)` whenever no `fcitx5` InputContext has focus.
+                            let addon_res = tokio::time::timeout(
+                                Duration::from_millis(400),
+                                conn.call_method(
                                     Some("org.fcitx.Fcitx5"),
                                     "/y700osk",
                                     Some("fyi.y700.OskCommit1"),
                                     "CommitString",
                                     &(s.as_str(),),
-                                )
-                                .await
-                                .is_ok();
-                            if addon_ok {
-                                continue;
-                            }
-                            // 2. Pure printable ASCII -> type directly through VirtualKeyboardBackend1
-                            if s.bytes().all(|b| (0x20..0x7f).contains(&b)) {
-                                for b in s.bytes() {
-                                    process_key_with_retry(&conn, b as u32, 0, 0, false).await;
-                                    process_key_with_retry(&conn, b as u32, 0, 0, true).await;
+                                ),
+                            )
+                            .await;
+                            match addon_res {
+                                Ok(Ok(reply)) => {
+                                    if reply.body().deserialize::<bool>().unwrap_or(false) {
+                                        ic_focus_hint.store(IC_FOCUS_FOCUSED, Ordering::Relaxed);
+                                        ui.send(FcitxEvent::IcFocusChanged(true));
+                                        OskDiag::global().record_key_rpc(
+                                            seq,
+                                            "commit_str",
+                                            cat,
+                                            queue_us,
+                                            t_rpc0.elapsed().as_micros() as u64,
+                                            false,
+                                        );
+                                        continue;
+                                    }
+                                    // `fcitx5` is running, `/y700osk` answered, and NO InputContext is focused:
+                                    // fall back directly to Wayland `zwp_virtual_keyboard_v1` (`send_vk_text`)!
+                                    ic_focus_hint.store(IC_FOCUS_UNFOCUSED, Ordering::Relaxed);
+                                    unfocused_checked_ms.store(mono_ms64(), Ordering::Relaxed);
+                                    ui.send(FcitxEvent::IcFocusChanged(false));
+                                    ui.send(FcitxEvent::FallbackDirectText(s));
+                                    OskDiag::global().record_key_rpc(
+                                        seq,
+                                        "commit_str",
+                                        cat,
+                                        queue_us,
+                                        t_rpc0.elapsed().as_micros() as u64,
+                                        true,
+                                    );
+                                    continue;
                                 }
-                            } else {
-                                // Never silently clobber the user's clipboard with wl-copy + Ctrl+V!
-                                eprintln!(
-                                    "tb520fu-osk: CommitString skipped non-ASCII (liby700osk.so unavailable or no focused IC)"
-                                );
+                                _ => {}
                             }
+                            // 2. `/y700osk` addon unavailable: try VirtualKeyboardBackend1 for ASCII if focused,
+                            //    otherwise fall back to Wayland `zwp_virtual_keyboard_v1` (`FallbackDirectText`).
+                            if s.bytes().all(|b| (0x20..0x7f).contains(&b))
+                                && query_fcitx_has_focus(&conn).await == Some(true)
+                            {
+                                let mut all_ok = true;
+                                for b in s.bytes() {
+                                    let single = [b];
+                                    let ch_str = std::str::from_utf8(&single).unwrap_or("");
+                                    let (sym, code) = lookup_x11_key(ch_str).unwrap_or((b as u32, 0));
+                                    let mask = keysym_shift_mask(sym);
+                                    let ok1 =
+                                        process_key_with_retry(&conn, sym, code, mask, false).await;
+                                    let ok2 =
+                                        process_key_with_retry(&conn, sym, code, mask, true).await;
+                                    if !ok1 && !ok2 {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                                if all_ok {
+                                    OskDiag::global().record_key_rpc(
+                                        seq,
+                                        "commit_ascii",
+                                        cat,
+                                        queue_us,
+                                        t_rpc0.elapsed().as_micros() as u64,
+                                        false,
+                                    );
+                                    continue;
+                                }
+                            }
+                            ui.send(FcitxEvent::FallbackDirectText(s));
+                            OskDiag::global().record_key_rpc(
+                                seq,
+                                "commit_fb",
+                                cat,
+                                queue_us,
+                                t_rpc0.elapsed().as_micros() as u64,
+                                true,
+                            );
                         }
                         FcitxCmd::SelectCandidate(idx) => {
                             let res = conn
@@ -813,6 +1245,14 @@ pub fn spawn_fcitx_bridge(
                                     )
                                     .await;
                             }
+                            OskDiag::global().record_key_rpc(
+                                seq,
+                                "select_cand",
+                                "cand",
+                                queue_us,
+                                t_rpc0.elapsed().as_micros() as u64,
+                                false,
+                            );
                         }
                         FcitxCmd::Page { next } => {
                             let member = if next { "NextPage" } else { "PrevPage" };
@@ -920,26 +1360,39 @@ async fn announce_kimpanel_created(conn: &Connection) {
 /// `ShowVirtualKeyboard` round trip, so we show then immediately hide, suppressing
 /// both echoes via the `priming` flag. `HideVirtualKeyboard` keeps the mode because
 /// fcitx5's `virtualKeyboardAutoShow` defaults to true.
-async fn prime_on_screen_mode(conn: &Connection, priming: &Arc<AtomicBool>, kbd: &KbdState) {
+async fn prime_on_screen_mode(
+    conn: &Connection,
+    priming: &Arc<AtomicBool>,
+    osk_visible: &Arc<AtomicBool>,
+    kbd: &KbdState,
+) -> bool {
     if !kbd.should_prime() {
         eprintln!("tb520fu-osk: prime skipped (pogo keyboard attached, not in tablet mode)");
-        return;
+        return false;
     }
-    if priming.load(Ordering::Relaxed) {
-        return;
+    if osk_visible.load(Ordering::Relaxed) {
+        return true;
+    }
+    if priming
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return true;
     }
     let Ok(dbus) = zbus::fdo::DBusProxy::new(conn).await else {
-        return;
+        priming.store(false, Ordering::Release);
+        return false;
     };
     let Ok(name) = zbus::names::BusName::try_from("org.fcitx.Fcitx5") else {
-        return;
+        priming.store(false, Ordering::Release);
+        return false;
     };
     if !matches!(dbus.name_has_owner(name).await, Ok(true)) {
+        priming.store(false, Ordering::Release);
         eprintln!("tb520fu-osk: prime skipped (fcitx5 not on the bus yet)");
-        return;
+        return false;
     }
 
-    priming.store(true, Ordering::Relaxed);
     eprintln!("tb520fu-osk: priming fcitx5 on-screen keyboard mode");
     let call = |member: &'static str| {
         conn.call_method(
@@ -954,24 +1407,27 @@ async fn prime_on_screen_mode(conn: &Connection, priming: &Arc<AtomicBool>, kbd:
         tokio::time::timeout(Duration::from_secs(2), call("ShowVirtualKeyboard")).await,
         Ok(Ok(_))
     );
-    if !ok {
+    if !ok && !osk_visible.load(Ordering::Relaxed) {
         // fcitx5 may still be initializing its virtualkeyboard addon; retry once.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
         ok = matches!(
             tokio::time::timeout(Duration::from_secs(2), call("ShowVirtualKeyboard")).await,
             Ok(Ok(_))
         );
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), call("HideVirtualKeyboard")).await;
-    // Let any in-flight echoes drain while suppression is still active.
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    priming.store(false, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Never hide if the user opened the OSK while background priming was in flight!
+    if !osk_visible.load(Ordering::Relaxed) {
+        let _ = tokio::time::timeout(Duration::from_secs(1), call("HideVirtualKeyboard")).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    priming.store(false, Ordering::Release);
     if ok {
         eprintln!("tb520fu-osk: fcitx5 on-screen keyboard mode primed");
     } else {
         eprintln!("tb520fu-osk: prime failed (ShowVirtualKeyboard error)");
     }
+    ok
 }
 
 /// Drain a `zbus::MessageStream` without a `futures-util` dependency (same pattern
@@ -988,39 +1444,91 @@ async fn next_bus_msg(stream: &mut zbus::MessageStream) -> Option<zbus::Message>
     }
 }
 
-async fn process_key_with_retry(conn: &Connection, sym: u32, code: u32, state: u32, release: bool) {
-    if sym == 0 && code == 0 {
-        return;
-    }
-    let res = conn
-        .call_method(
-            Some("org.fcitx.Fcitx5"),
-            "/virtualkeyboard",
-            Some("org.fcitx.Fcitx5.VirtualKeyboardBackend1"),
-            "ProcessKeyEvent",
-            &(sym, code, state, release, now_ms32()),
-        )
-        .await;
-    if res.is_err() {
-        let _ = conn
-            .call_method(
+async fn ensure_fcitx_osk_mode(conn: &Connection) -> bool {
+    let show_ok = matches!(
+        tokio::time::timeout(
+            Duration::from_millis(400),
+            conn.call_method(
                 Some("org.fcitx.Fcitx5"),
                 "/virtualkeyboard",
                 Some("org.fcitx.Fcitx.VirtualKeyboard1"),
                 "ShowVirtualKeyboard",
                 &(),
-            )
-            .await;
-        let _ = conn
-            .call_method(
+            ),
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    let _ = tokio::time::timeout(
+        Duration::from_millis(250),
+        conn.call_method(
+            Some("org.fcitx.Fcitx5"),
+            "/virtualkeyboard",
+            Some("org.fcitx.Fcitx5.VirtualKeyboardBackend1"),
+            "ProcessVisibilityEvent",
+            &(true,),
+        ),
+    )
+    .await;
+    show_ok
+}
+
+async fn query_fcitx_has_focus(conn: &Connection) -> Option<bool> {
+    let reply = tokio::time::timeout(
+        Duration::from_millis(250),
+        conn.call_method(
+            Some("org.fcitx.Fcitx5"),
+            "/y700osk",
+            Some("fyi.y700.OskCommit1"),
+            "HasFocus",
+            &(),
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    reply.body().deserialize::<bool>().ok()
+}
+
+async fn process_key_with_retry(
+    conn: &Connection,
+    sym: u32,
+    code: u32,
+    state: u32,
+    release: bool,
+) -> bool {
+    if sym == 0 && code == 0 {
+        return false;
+    }
+    let res = tokio::time::timeout(
+        Duration::from_millis(400),
+        conn.call_method(
+            Some("org.fcitx.Fcitx5"),
+            "/virtualkeyboard",
+            Some("org.fcitx.Fcitx5.VirtualKeyboardBackend1"),
+            "ProcessKeyEvent",
+            &(sym, code, state, release, now_ms32()),
+        ),
+    )
+    .await;
+    if matches!(res, Ok(Ok(_))) {
+        return true;
+    }
+    let _ = ensure_fcitx_osk_mode(conn).await;
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(400),
+            conn.call_method(
                 Some("org.fcitx.Fcitx5"),
                 "/virtualkeyboard",
                 Some("org.fcitx.Fcitx5.VirtualKeyboardBackend1"),
                 "ProcessKeyEvent",
                 &(sym, code, state, release, now_ms32()),
-            )
-            .await;
-    }
+            ),
+        )
+        .await,
+        Ok(Ok(_))
+    )
 }
 
 /// Automatically prefer whichever Chinese engine (`rime`, `pinyin`, `shuangpin`) is configured in fcitx5!
@@ -1170,6 +1678,7 @@ mod tests {
         let iface = ImPanelIface {
             ui: UiNotifier { tx, wakeup_fd: None },
             priming: priming.clone(),
+            ic_focus_hint: Arc::new(AtomicU8::new(IC_FOCUS_UNKNOWN)),
         };
 
         // Priming suppresses show/hide echoes
@@ -1258,6 +1767,33 @@ mod tests {
                 assert_eq!(candidates.len(), 3);
             }
             other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v2_regression_shifted_ascii_symbols_and_at_sign_carry_shift_mask_and_safe_evdev_none() {
+        // Bug #2: `type_text("@")` ("at" / "@") and all US-QWERTY shifted symbols must carry ShiftMask (1)
+        // while keeping `keycode = 0` (`lookup_evdev_code == None`) so unfocused fallback never types `'2'`.
+        assert_eq!(lookup_x11_key("at"), Some((0x40, 0)));
+        assert_eq!(lookup_x11_key("@"), Some((0x40, 0)));
+        assert_eq!(lookup_evdev_code("at"), None);
+        for ch in [
+            '~', '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '{', '}', '|', ':',
+            '"', '<', '>', '?',
+        ] {
+            let s = ch.to_string();
+            let (sym, code) = lookup_x11_key(&s).unwrap_or_else(|| panic!("missing key {ch}"));
+            assert_eq!(sym, ch as u32);
+            assert_eq!(code, 0, "shifted symbol {ch} must keep keycode=0 for safe evdev fallback");
+            assert_eq!(lookup_evdev_code(&s), None);
+            assert_eq!(keysym_shift_mask(sym), 1, "{ch} must set ShiftMask = 1");
+        }
+        for unshifted in ['`', '-', '=', '[', ']', '\\', ';', '\'', ',', '.', '/'] {
+            let s = unshifted.to_string();
+            let (sym, code) = lookup_x11_key(&s).unwrap();
+            assert!(code > 8);
+            assert!(lookup_evdev_code(&s).is_some());
+            assert_eq!(keysym_shift_mask(sym), 0, "{unshifted} must have ShiftMask = 0");
         }
     }
 }

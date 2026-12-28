@@ -162,7 +162,7 @@ impl AppMenuColumn {
         let mut cy = panel.y + 4.0;
 
         // 1. Top Row: Dark Inset Search Bar + 3-Way Launch Mode Segmented Pill (`[新列] [并列] [新工作区]`)
-        let mode_seg_w = 204.0_f32.min(iw * 0.44);
+        let mode_seg_w = 152.0_f32.min(iw * 0.36);
         let search_w = (iw - mode_seg_w - 10.0).max(120.0);
         let top_h = 40.0;
 
@@ -249,7 +249,7 @@ impl AppMenuColumn {
             self.hits.push((sr, MenuHit::SearchBox));
         }
 
-        // 3-Way Launch Mode Segmented Pill (`[新列] [并列] [新工作区]`)
+        // 2-Way Launch Mode Segmented Pill (`[新列] [新工作区]`)
         let mr_h = 36.0;
         let mr = RectF::new(
             sr.x + sr.w + 10.0,
@@ -260,7 +260,7 @@ impl AppMenuColumn {
         canvas.fill_round_rect(mr, 18.0, inset_well);
         canvas.stroke_round_rect(mr, 18.0, 1.0, pal.sep.with_alpha(alpha));
         let seg_inner = mr.inset(3.0, 3.0);
-        let seg_weights = [0.29_f32, 0.29, 0.42];
+        let seg_weights = [0.42_f32, 0.58];
         let mut sx_cur = seg_inner.x;
         for (mi, m) in LaunchMode::ALL.into_iter().enumerate() {
             let each_w = seg_inner.w * seg_weights[mi];

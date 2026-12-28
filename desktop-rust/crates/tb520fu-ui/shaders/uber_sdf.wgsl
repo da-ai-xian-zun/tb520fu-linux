@@ -250,13 +250,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let blurred = textureSampleLevel(tex_glass, samp_linear, wp_uv, 0.0).rgb;
         let local_v = clamp((p.y - in.rect.y) / max(in.rect.w, 1.0), 0.0, 1.0);
 
-        // Blend frosted saturated wallpaper with Liquid Glass surface tint
+        // Blend frosted linear-blurred wallpaper with surface tint
         var rgb = mix(blurred, in.color0.rgb, in.color0.a);
-        // Top Liquid Glass specular sheen
-        let sheen = (1.0 - local_v) * (1.0 - local_v) * in.params.w;
-        rgb = clamp(rgb + vec3<f32>(sheen, sheen, sheen), vec3<f32>(0.0), vec3<f32>(1.0));
 
-        // Crisp 1.1px inner refraction rim highlight from color1
+        // Subtle low-glare inner rim (`color1.a <= 0.10`)
         let d_rim = abs(d + 0.65) - 0.65;
         let rim_cov = clamp(0.5 - d_rim, 0.0, 1.0) * in.color1.a;
         rgb = mix(rgb, in.color1.rgb, rim_cov);
@@ -265,25 +262,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(rgb * panel_alpha, panel_alpha);
     }
 
-    // 11 = TINT_GLASS: translucent tint + sheen + rim. What shows through is the compositor's blur
-    // of whatever is behind this surface (requested with ext-background-effect-v1 for the same shape).
+    // 11 = TINT_GLASS: translucent premultiplied tint + subtle non-opaque rim.
     if mode == 11 {
         let d = sd_round_box(p, in.rect, in.radii);
         let cov = clamp(0.5 - d, 0.0, 1.0) * clip_cov;
         if cov <= 0.001 {
             discard;
         }
-        let local_v = clamp((p.y - in.rect.y) / max(in.rect.w, 1.0), 0.0, 1.0);
-        let sheen = (1.0 - local_v) * (1.0 - local_v) * in.params.w;
-        // premultiplied tint, lightened a little towards the top
-        var a = in.color0.a;
-        var rgb = in.color0.rgb * a + vec3<f32>(sheen, sheen, sheen);
-        a = clamp(a + sheen, 0.0, 1.0);
-        // 1.1px inner rim highlight
+        let a = in.color0.a;
+        var rgb = in.color0.rgb * a;
         let d_rim = abs(d + 0.65) - 0.65;
         let rim_cov = clamp(0.5 - d_rim, 0.0, 1.0) * in.color1.a;
-        rgb = mix(rgb, in.color1.rgb, rim_cov);
-        a = mix(a, 1.0, rim_cov);
+        rgb = mix(rgb, in.color1.rgb * a, rim_cov);
         let k = clamp(in.params.z, 0.0, 1.0) * cov;
         return vec4<f32>(rgb * k, a * k);
     }

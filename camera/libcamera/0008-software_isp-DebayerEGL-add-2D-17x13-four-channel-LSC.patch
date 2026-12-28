@@ -1,0 +1,373 @@
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 300c3f2..ea519da 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -50,6 +50,32 @@ struct DebayerParams {
+ 	}();
+ 	alignas(4) LscLookupTable lscLut = identityLscLut;
+ 	uint64_t lscLutVersion = 0;
++
++	/**
++	 * 2D per-Bayer-phase lens shading grid (B2 Chromatix V5 `lsc50` mesh layout).
++	 *
++	 * 17 columns x 13 rows x 4 channels (R, Gr, Gb, B), row-major, quantised to
++	 * UQ<2, 6> (1.0 == 64, matching the hardware LSC register format and the
++	 * existing 17x17 grid LUT). Each row is 17 * 4 = 68 bytes, so the default
++	 * GL_UNPACK_ALIGNMENT of 4 is satisfied without padding. The GPU shader
++	 * bilinearly samples this texture (`GL_LINEAR`) and selects R / Gr|Gb / B
++	 * per pixel according to its Bayer phase.
++	 */
++	static constexpr unsigned int kLsc2dGridWidth = 17;
++	static constexpr unsigned int kLsc2dGridHeight = 13;
++	static constexpr unsigned int kLsc2dChannels = 4;
++	static constexpr unsigned int kLsc2dRowBytes =
++		kLsc2dGridWidth * kLsc2dChannels;
++	using Lsc2dLookupTable =
++		std::array<uint8_t, kLsc2dGridHeight * kLsc2dRowBytes>;
++	static constexpr auto identityLsc2dLut = [] {
++		Lsc2dLookupTable lut = {};
++		for (size_t i = 0; i < lut.size(); i++)
++			lut[i] = 64; /* UQ<2, 6>(1.0f).quantized() for R/Gr/Gb/B */
++		return lut;
++	}();
++	alignas(4) Lsc2dLookupTable lscLut2d = identityLsc2dLut;
++	uint64_t lscLut2dVersion = 0;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/lsc.cpp b/src/ipa/softisp/algorithms/lsc.cpp
+index 308939f..8ba9103 100644
+--- a/src/ipa/softisp/algorithms/lsc.cpp
++++ b/src/ipa/softisp/algorithms/lsc.cpp
+@@ -5,6 +5,9 @@
+ 
+ #include "lsc.h"
+ 
++#include <algorithm>
++#include <cmath>
++
+ #include <libcamera/base/log.h>
+ 
+ namespace libcamera {
+@@ -13,6 +16,52 @@ namespace ipa::softisp::algorithms {
+ 
+ LOG_DEFINE_CATEGORY(IPASoftIspLsc)
+ 
++namespace {
++
++/**
++ * \brief Vertical 17 -> 13 resample of a 17x17 UQ<2, 6> tuning grid into the
++ *        GPU debayer 17x13x4 per-Bayer-phase LSC mesh.
++ *
++ * B2's generated softisp YAML stores `lsc50` 17x13 meshes resampled vertically
++ * to libcamera's 17x17 grid. Mapping sample row `i` of the 13-row mesh to
++ * source row `i * (17 - 1) / (13 - 1)` = `i * 4 / 3` with linear interpolation
++ * recovers the original 13-row positions. Tuning YAML only carries one green
++ * mesh (`g`), so it is written to both the Gr and Gb channels; YAMLs that do
++ * provide separate `gr`/`gb` keys can be handled by extending the keys in
++ * Lsc::init().
++ */
++void fillLsc2dFromTuningGrid(DebayerParams::Lsc2dLookupTable &dst,
++			     const uint8_t *r, const uint8_t *g, const uint8_t *b)
++{
++	constexpr unsigned int inSize = DebayerParams::kLscGridSize; /* 17 */
++	constexpr unsigned int outRows = DebayerParams::kLsc2dGridHeight; /* 13 */
++	constexpr unsigned int outCols = DebayerParams::kLsc2dGridWidth; /* 17 */
++
++	for (unsigned int oy = 0; oy < outRows; oy++) {
++		const unsigned int num = oy * (inSize - 1);
++		const unsigned int y0 = num / (outRows - 1);
++		const unsigned int y1 = std::min(y0 + 1, inSize - 1);
++		const float fy = static_cast<float>(num % (outRows - 1)) /
++				 static_cast<float>(outRows - 1);
++
++		for (unsigned int x = 0; x < outCols; x++) {
++			auto interp = [&](const uint8_t *plane) {
++				float v0 = plane[y0 * inSize + x];
++				float v1 = plane[y1 * inSize + x];
++				return static_cast<uint8_t>(std::lround(v0 + (v1 - v0) * fy));
++			};
++
++			uint8_t *cell = &dst[(oy * outCols + x) * 4];
++			cell[0] = interp(r); /* R */
++			cell[1] = interp(g); /* Gr */
++			cell[2] = interp(g); /* Gb */
++			cell[3] = interp(b); /* B */
++		}
++	}
++}
++
++} /* namespace */
++
+ int Lsc::init(IPAContext &context, const ValueNode &tuningData)
+ {
+ 	static constexpr unsigned int kGridSize = DebayerParams::kLscGridSize;
+@@ -53,10 +102,13 @@ void Lsc::prepare([[maybe_unused]] IPAContext &context,
+ 		if (lastAppliedCt_ != 0) {
+ 			params->lscLut = DebayerParams::identityLscLut;
+ 			params->lscLutVersion++;
++			params->lscLut2d = DebayerParams::identityLsc2dLut;
++			params->lscLut2dVersion++;
+ 			lastAppliedCt_ = 0;
+ 
+ 			LOG(IPASoftIspLsc, Debug)
+-				<< "LSC disabled (version " << params->lscLutVersion << ")";
++				<< "LSC disabled (version " << params->lscLutVersion
++				<< ", 2d version " << params->lscLut2dVersion << ")";
+ 		}
+ 		return;
+ 	}
+@@ -80,8 +132,18 @@ void Lsc::prepare([[maybe_unused]] IPAContext &context,
+ 	}
+ 	params->lscLutVersion++;
+ 
++	/*
++	 * 2D 17x13x4 per-Bayer-phase mesh for the GPU debayer (`APPLY_LSC_2D`):
++	 * resample the 17x17 tuning grid down to the original 13 rows and split
++	 * green across the Gr/Gb channels.
++	 */
++	fillLsc2dFromTuningGrid(params->lscLut2d, red.data(), green.data(),
++				blue.data());
++	params->lscLut2dVersion++;
++
+ 	LOG(IPASoftIspLsc, Debug)
+ 		<< "LSC updated to version " << params->lscLutVersion
++		<< " (2d " << params->lscLut2dVersion << ")"
+ 		<< " and temperature " << ct << " (was " << lastAppliedCt_ << ")";
+ 
+ 	lastAppliedCt_ = ct;
+diff --git a/src/ipa/softisp/softisp.cpp b/src/ipa/softisp/softisp.cpp
+index 635885f..16552a9 100644
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
+@@ -175,6 +175,8 @@ int IPASoftIsp::init(const IPASettings &settings,
+ 		params_->gains = { { 1.0, 1.0, 1.0 } };
+ 		params_->lscLutVersion = 0;
+ 		params_->lscLut = DebayerParams::identityLscLut;
++		params_->lscLut2dVersion = 0;
++		params_->lscLut2d = DebayerParams::identityLsc2dLut;
+ 		/* combinedMatrix is reset for each frame. */
+ 	}
+ 
+diff --git a/src/libcamera/shaders/bayer_1x_packed.frag b/src/libcamera/shaders/bayer_1x_packed.frag
+index e613340..d7af891 100644
+--- a/src/libcamera/shaders/bayer_1x_packed.frag
++++ b/src/libcamera/shaders/bayer_1x_packed.frag
+@@ -71,7 +71,7 @@ uniform vec3 blacklevel;
+ uniform float gamma;
+ uniform float contrastExp;
+ 
+-#if defined(APPLY_LSC)
++#if defined(APPLY_LSC) || defined(APPLY_LSC_2D)
+ uniform sampler2D lsc_tex;
+ #endif
+ 
+@@ -236,7 +236,24 @@ void main(void)
+ 	 */
+ 	rgb = (rgb - blacklevel) / (1.0 - blacklevel);
+ 
+-#if defined(APPLY_LSC)
++#if defined(APPLY_LSC_2D)
++        /* 2D per-Bayer-phase LSC (17 columns x 13 rows x 4 channels R/Gr/Gb/B,
++         * UQ<2, 6> bytes: 1.0 == 64). The texture is GL_LINEAR sampled bilinearly
++         * at the pixel centre, clamped to the mesh edges, then the channel is
++         * selected by the pixel's Bayer phase:
++         *   red phase          -> R (texture r)
++         *   green phase        -> Gr (texture g) on even rows, Gb (texture b) on odd rows
++         *   blue phase         -> B (texture a)
++         * UQ<2, 6> byte -> float: byte/255 * 255/64 = byte * 3.984375.
++         */
++        vec2 lsc_uv = clamp(center_pixel / max(tex_size - vec2(1.0), vec2(1.0)),
++                            vec2(0.0), vec2(1.0));
++        vec4 lsc_gain = texture2D(lsc_tex, lsc_uv) * (255.0 / 64.0);
++        vec3 lsc_rgb_gain = vec3(lsc_gain.r,
++                                 even_row ? lsc_gain.g : lsc_gain.b,
++                                 lsc_gain.a);
++        rgb = rgb * lsc_rgb_gain;
++#elif defined(APPLY_LSC)
+         /* Multiple by 4.0 for UQ<2, 6> -> float conversion:
+          * texture2D(...) = original_float * 2^6 (quantization) * 1/2^8 (texture byte to float)
+          * => original_float = texture2D(...) / 2^6 * 2^8 = texture2D(...) * 2^2
+diff --git a/src/libcamera/shaders/bayer_unpacked.frag b/src/libcamera/shaders/bayer_unpacked.frag
+index be2f89d..674fa4a 100644
+--- a/src/libcamera/shaders/bayer_unpacked.frag
++++ b/src/libcamera/shaders/bayer_unpacked.frag
+@@ -30,9 +30,16 @@ uniform vec3            blacklevel;
+ uniform float           gamma;
+ uniform float           contrastExp;
+ 
+-#if defined(APPLY_LSC)
++#if defined(APPLY_LSC) || defined(APPLY_LSC_2D)
+ uniform sampler2D lsc_tex;
+ #endif
++#if defined(APPLY_LSC_2D)
++/* Shared with the vertex shader (same program) to map the pixel centre to the
++ * 17x13 LSC mesh coordinates.
++ */
++uniform vec2 tex_size;
++uniform vec2 tex_bayer_first_red;
++#endif
+ 
+ float apply_contrast(float value)
+ {
+@@ -139,7 +146,20 @@ void main(void) {
+      */
+     rgb = (rgb - blacklevel) / (1.0 - blacklevel);
+ 
+-#if defined(APPLY_LSC)
++#if defined(APPLY_LSC_2D)
++    /* 2D per-Bayer-phase LSC (17x13x4 R/Gr/Gb/B, UQ<2, 6> bytes: 1.0 == 64).
++     * `center.zw` holds the pixel position offset by `tex_bayer_first_red`, so
++     * subtract it back before normalising to [0, 1] across the mesh edges.
++     */
++    vec2 lsc_pixel = center.zw - tex_bayer_first_red;
++    vec2 lsc_uv = clamp(lsc_pixel / max(tex_size - vec2(1.0), vec2(1.0)),
++                        vec2(0.0), vec2(1.0));
++    vec4 lsc_gain = texture2D(lsc_tex, lsc_uv) * (255.0 / 64.0);
++    vec3 lsc_rgb_gain = vec3(lsc_gain.r,
++                             (alternate.y == 0.0) ? lsc_gain.g : lsc_gain.b,
++                             lsc_gain.a);
++    rgb = rgb * lsc_rgb_gain;
++#elif defined(APPLY_LSC)
+     /* Multiple by 4.0 for UQ<2, 6> -> float conversion */
+     rgb = rgb * (texture2D(lsc_tex, center.xy).rgb * 4.0);
+ #endif
+diff --git a/src/libcamera/software_isp/debayer.cpp b/src/libcamera/software_isp/debayer.cpp
+index 4f66590..a411ca0 100644
+--- a/src/libcamera/software_isp/debayer.cpp
++++ b/src/libcamera/software_isp/debayer.cpp
+@@ -84,6 +84,17 @@ namespace libcamera {
+  * \brief Incremented on each \a lscLut change
+  */
+ 
++/**
++ * \var DebayerParams::lscLut2d
++ * \brief 17x13 four-channel (R, Gr, Gb, B) UQ<2, 6> per-Bayer-phase LSC mesh
++ *        consumed by the GPU debayer (`APPLY_LSC_2D`) extension.
++ */
++
++/**
++ * \var DebayerParams::lscLut2dVersion
++ * \brief Incremented on each \a lscLut2d change
++ */
++
+ /**
+  * \class Debayer
+  * \brief Base debayering class
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 33933b1..0f6b65b 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include <algorithm>
+ #include <assert.h>
++#include <cstdlib>
++#include <cstring>
+ #include <memory>
+ #include <span>
+ #include <stdlib.h>
+@@ -147,7 +149,8 @@ int DebayerEGL::initBayerShaders(PixelFormat inputFormat, PixelFormat outputForm
+ 	egl_.pushEnv(shaderEnv, "#extension GL_OES_EGL_image_external: enable");
+ 
+ 	if (lscEnabled_)
+-		egl_.pushEnv(shaderEnv, "#define APPLY_LSC");
++		egl_.pushEnv(shaderEnv, lsc2dEnabled_ ? "#define APPLY_LSC_2D"
++						     : "#define APPLY_LSC");
+ 
+ 	/*
+ 	 * Tell shaders how to re-order output taking account of how the pixels
+@@ -301,6 +304,12 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 	}
+ 
+ 	lscEnabled_ = lscEnabled;
++	/* 2D 17x13x4 per-Bayer-phase LSC mesh (`APPLY_LSC_2D`) is the default when
++	 * LSC is enabled; set LIBCAMERA_SOFTISP_LSC2D=0 to fall back to the legacy
++	 * 17x17 grid shader path.
++	 */
++	const char *lsc2dEnv = std::getenv("LIBCAMERA_SOFTISP_LSC2D");
++	lsc2dEnabled_ = lscEnabled && (!lsc2dEnv || std::strcmp(lsc2dEnv, "0") != 0);
+ 
+ 	inputConfig_.stride = inputCfg.stride;
+ 	inputPixelFormat_ = inputCfg.pixelFormat;
+@@ -478,7 +487,13 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	glUniformMatrix3fv(ccmUniformDataIn_, 1, GL_FALSE, ccm.data().data());
+ 	LOG(Debayer, Debug) << " ccmUniformDataIn_ " << ccmUniformDataIn_ << " data " << params.combinedMatrix;
+ 
+-	if (lscEnabled_ && params.lscLutVersion != lscLutVersion_) {
++	if (lscEnabled_ && lsc2dEnabled_ && params.lscLut2dVersion != lscLut2dVersion_) {
++		egl_.updateTexture2D(*eglImageLscLookup_, params.lscLut2d.data());
++		lscLut2dVersion_ = params.lscLut2dVersion;
++		glUniform1i(textureUniformLsc_, eglImageLscLookup_->texture_unit_uniform_id_);
++		LOG(Debayer, Debug) << "LSC 2D 17x13 texture updated to version "
++				    << lscLut2dVersion_.value_or(-1);
++	} else if (lscEnabled_ && !lsc2dEnabled_ && params.lscLutVersion != lscLutVersion_) {
+ 		egl_.updateTexture2D(*eglImageLscLookup_, params.lscLut.data());
+ 		lscLutVersion_ = params.lscLutVersion;
+ 		glUniform1i(textureUniformLsc_, eglImageLscLookup_->texture_unit_uniform_id_);
+@@ -692,14 +707,29 @@ int DebayerEGL::start()
+ 		return -EINVAL;
+ 
+ 	if (lscEnabled_) {
+-		constexpr unsigned int gridSize = DebayerParams::kLscGridSize;
+-		constexpr unsigned int stride = gridSize * DebayerParams::kLscBytesPerCell;
+-		eglImageLscLookup_.emplace(GL_RGBA,
+-					   gridSize,
+-					   gridSize,
+-					   stride,
+-					   GL_TEXTURE2,
+-					   2);
++		if (lsc2dEnabled_) {
++			/* 17x13 RGBA8 mesh: R, Gr, Gb, B as UQ<2, 6> bytes (1.0 == 64).
++			 * Row stride 17 * 4 = 68 bytes keeps GL_UNPACK_ALIGNMENT == 4 valid.
++			 */
++			constexpr unsigned int width = DebayerParams::kLsc2dGridWidth;
++			constexpr unsigned int height = DebayerParams::kLsc2dGridHeight;
++			constexpr unsigned int stride = DebayerParams::kLsc2dRowBytes;
++			eglImageLscLookup_.emplace(GL_RGBA,
++						   width,
++						   height,
++						   stride,
++						   GL_TEXTURE2,
++						   2);
++		} else {
++			constexpr unsigned int gridSize = DebayerParams::kLscGridSize;
++			constexpr unsigned int stride = gridSize * DebayerParams::kLscBytesPerCell;
++			eglImageLscLookup_.emplace(GL_RGBA,
++						   gridSize,
++						   gridSize,
++						   stride,
++						   GL_TEXTURE2,
++						   2);
++		}
+ 		egl_.createTexture2D(*eglImageLscLookup_, nullptr, GL_LINEAR);
+ 	}
+ 
+@@ -713,6 +743,7 @@ void DebayerEGL::stop()
+ 
+ 	eglImageLscLookup_.reset();
+ 	lscLutVersion_.reset();
++	lscLut2dVersion_.reset();
+ 
+ 	if (programId_)
+ 		glDeleteProgram(programId_);
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index cbbc6a4..6b06fa7 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -85,8 +85,15 @@ private:
+ 
+ 	/* LSC lookup table */
+ 	bool lscEnabled_;
++	/* When true the shader uses the 2D 17x13x4 per-Bayer-phase mesh
++	 * (`APPLY_LSC_2D` / `DebayerParams::lscLut2d`) instead of the legacy
++	 * 17x17 grid (`APPLY_LSC` / `DebayerParams::lscLut`). Selected at
++	 * configure() time from `LIBCAMERA_SOFTISP_LSC2D` (default on).
++	 */
++	bool lsc2dEnabled_ = false;
+ 	std::optional<eGLImage> eglImageLscLookup_;
+ 	std::optional<uint64_t> lscLutVersion_;
++	std::optional<uint64_t> lscLut2dVersion_;
+ 
+ 	/* Shader parameters */
+ 	float firstRed_x_;

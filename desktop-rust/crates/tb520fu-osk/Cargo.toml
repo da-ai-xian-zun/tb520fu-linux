@@ -13,6 +13,7 @@ name = "tb520fu-osk"
 path = "src/main.rs"
 
 [dependencies]
+tb520fu-asr = { path = "../tb520fu-asr" }
 tb520fu-ui = { path = "../tb520fu-ui" }
 tb520fu-sys = { path = "../tb520fu-sys" }
 libc.workspace = true

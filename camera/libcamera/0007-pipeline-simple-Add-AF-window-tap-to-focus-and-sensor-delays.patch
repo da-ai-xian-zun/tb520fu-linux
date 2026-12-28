@@ -1,0 +1,646 @@
+From 3e2dd73b6ddb8b03ebc8e295ea944e30fbe95137 Mon Sep 17 00:00:00 2001
+From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:17:54 +0000
+Subject: [PATCH] pipeline: simple: Add movable AfWindows tap-to-focus and
+ sensor delays
+
+Extend the softisp FocusFoM statistics from a fixed centre window to a
+16x12 grid of horizontal luminance gradient and luminance sums.  The IPA
+selects the grid cells inside the requested AfMetering/AfWindows rectangle
+(still defaulting to the centre half) and reports the same normalised FoM,
+so the autofocus state machine now optimises contrast in a movable ROI.
+
+SimpleAutoFocus accepts AfMetering and AfWindows, and restarts the contrast
+scan when the ROI changes, implementing tap-to-focus on top of the 0006
+contrast scan.  The simple pipeline control map exposes both controls.
+
+Register CameraSensorProperties sensorDelays for GC13A0, GC13A2 and SC202CS
+so libcamera has exposure/gain/vblank/hblank frame delays instead of logging
+'No sensor delays found'.  The two-frame delays match the GalaxyCore peer
+entries in the upstream database and the softisp statistics cadence (which
+already waits four frames for exposure changes).
+---
+ .../internal/software_isp/swisp_stats.h       |  27 +++--
+ .../internal/software_isp/swstats_cpu.h       |   8 +-
+ src/ipa/softisp/ipa_context.h                 |  10 ++
+ src/ipa/softisp/softisp.cpp                   | 114 ++++++++++++++++--
+ src/libcamera/pipeline/simple/autofocus.cpp   |  58 ++++++++-
+ src/libcamera/pipeline/simple/autofocus.h     |   5 +
+ .../sensor/camera_sensor_properties.cpp       |  36 ++++++
+ src/libcamera/software_isp/swstats_cpu.cpp    |  83 ++++++++-----
+ 8 files changed, 287 insertions(+), 54 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index 44ce25a..61eb502 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -45,21 +45,30 @@ struct SwIspStats {
+ 	 */
+ 	uint64_t numPixels_;
+ 	/**
+-	 * \brief Sum of absolute horizontal luminance differences in the focus
+-	 *        window, used to measure focus
++	 * \brief Focus grid geometry (columns, rows and total cells)
++	 *
++	 * The stats engine accumulates the horizontal luminance gradient and the
++	 * luminance sum for every grid cell.  The IPA can then combine any subset
++	 * of cells, allowing the autofocus ROI to be moved with AfWindows.
++	 */
++	static constexpr unsigned int kFocusGridCols = 16;
++	static constexpr unsigned int kFocusGridRows = 12;
++	static constexpr unsigned int kFocusGridCells =
++		kFocusGridCols * kFocusGridRows;
++	/**
++	 * \brief Per-cell sum of absolute horizontal luminance differences
+ 	 */
+-	uint64_t focusSum_;
++	std::array<uint64_t, kFocusGridCells> focusSum_;
+ 	/**
+-	 * \brief Sum of the luminance samples in the focus window, used to
+-	 *        normalise \a focusSum_ against brightness changes
++	 * \brief Per-cell luminance sum used to normalise \a focusSum_
+ 	 */
+-	uint64_t focusLumaSum_;
++	std::array<uint64_t, kFocusGridCells> focusLumaSum_;
+ 	/**
+-	 * \brief Whether the line being processed is inside the focus window
++	 * \brief Scratch: focus grid row being processed by the stats engine
+ 	 *
+-	 * Scratch state for the statistics engine, not meaningful to readers.
++	 * Not meaningful to readers of the shared statistics.
+ 	 */
+-	bool focusRow_;
++	uint8_t focusGridRow_;
+ 	/**
+ 	 * \brief Number of bins in the yHistogram
+ 	 */
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 6857901..bde8324 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -68,7 +68,7 @@ public:
+ 			return;
+ 
+ 		SwIspStats &stats = stats_[statsBufferIndex];
+-		stats.focusRow_ = y >= focusYStart_ && y < focusYEnd_;
++		stats.focusGridRow_ = focusGridRow(y);
+ 		(this->*stats0_)(src, stats);
+ 	}
+ 
+@@ -82,7 +82,7 @@ public:
+ 			return;
+ 
+ 		SwIspStats &stats = stats_[statsBufferIndex];
+-		stats.focusRow_ = y >= focusYStart_ && y < focusYEnd_;
++		stats.focusGridRow_ = focusGridRow(y);
+ 		(this->*stats2_)(src, stats);
+ 	}
+ 
+@@ -93,6 +93,7 @@ private:
+ 	using processFrameFn = void (SwStatsCpu::*)(MappedFrameBuffer &in);
+ 
+ 	int setupStandardBayerOrder(BayerFormat::Order order);
++	unsigned int focusGridRow(unsigned int y) const;
+ 	/* Bayer 8 bpp unpacked */
+ 	void statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats);
+ 	/* Bayer 10 bpp unpacked */
+@@ -118,9 +119,6 @@ private:
+ 	unsigned int ySkipMask_;
+ 
+ 	Rectangle window_;
+-	/* Lines [focusYStart_, focusYEnd_) of the centre focus window */
+-	unsigned int focusYStart_ = 0;
+-	unsigned int focusYEnd_ = 0;
+ 
+ 	Size patternSize_;
+ 
+diff --git a/src/ipa/softisp/ipa_context.h b/src/ipa/softisp/ipa_context.h
+index 1c5db17..b82360f 100644
+--- a/src/ipa/softisp/ipa_context.h
++++ b/src/ipa/softisp/ipa_context.h
+@@ -92,6 +92,16 @@ struct IPAContext {
+ 	bool ccmEnabled = false;
+ 	bool lscEnabled = false;
+ 	ipa::lsc::ActiveState lsc;
++
++	/*
++	 * Movable autofocus focus window (AfMetering/AfWindows).  The statistics
++	 * engine exposes a focus grid; the IPA sums the cells inside this
++	 * rectangle when computing FocusFoM.
++	 */
++	struct {
++		bool useWindows = false;
++		Rectangle window;
++	} focus;
+ };
+ 
+ } /* namespace ipa::softisp */
+diff --git a/src/ipa/softisp/softisp.cpp b/src/ipa/softisp/softisp.cpp
+index 991311c..635885f 100644
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <cmath>
+ #include <limits>
+ #include <stdint.h>
+ #include <sys/mman.h>
+@@ -19,6 +20,7 @@
+ 
+ #include <libcamera/control_ids.h>
+ #include <libcamera/controls.h>
++#include <libcamera/geometry.h>
+ 
+ #include <libcamera/ipa/ipa_interface.h>
+ #include <libcamera/ipa/ipa_module_info.h>
+@@ -78,6 +80,8 @@ protected:
+ 
+ private:
+ 	void updateExposure(double exposureMSV);
++	int32_t calculateFocusFoM() const;
++	Size focusImageSize() const;
+ 
+ 	DebayerParams *params_;
+ 	SwIspStats *stats_;
+@@ -201,6 +205,7 @@ int IPASoftIsp::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCo
+ 	/* Clear the IPA context before the streaming session. */
+ 	context_.configuration = {};
+ 	context_.activeState = {};
++	context_.focus = {};
+ 	context_.frameContexts.clear();
+ 
+ 	for (const auto &algo : algorithms()) {
+@@ -228,6 +233,28 @@ void IPASoftIsp::queueRequest(const uint32_t frame, const ControlList &controls)
+ {
+ 	IPAFrameContext &frameContext = context_.frameContexts.alloc(frame);
+ 
++	/*
++	 * Track the requested focus metering mode and ROI.  AfWindows uses
++	 * pixels relative to the scaler crop maximum, which for the simple
++	 * pipeline handler is the full sensor output image.
++	 */
++	const auto metering = controls.get(controls::AfMetering);
++	if (metering)
++		context_.focus.useWindows =
++			*metering == controls::AfMeteringWindows;
++
++	const auto windows = controls.get(controls::AfWindows);
++	if (windows) {
++		context_.focus.window = {};
++		for (const Rectangle &rect : *windows) {
++			if (rect.width > 0 && rect.height > 0) {
++				context_.focus.window = rect;
++				context_.focus.useWindows = true;
++				break;
++			}
++		}
++	}
++
+ 	for (const auto &algo : algorithms())
+ 		algo->queueRequest(context_, frame, frameContext, controls);
+ }
+@@ -244,6 +271,79 @@ void IPASoftIsp::computeParams(const uint32_t frame)
+ 	paramsComputed.emit(frame);
+ }
+ 
++Size IPASoftIsp::focusImageSize() const
++{
++	if (!context_.sensorInfo.outputSize.isNull())
++		return context_.sensorInfo.outputSize;
++
++	return context_.sensorInfo.activeArea.size();
++}
++
++int32_t IPASoftIsp::calculateFocusFoM() const
++{
++	const Size imageSize = focusImageSize();
++	if (imageSize.isNull())
++		return -1;
++
++	constexpr unsigned int cols = SwIspStats::kFocusGridCols;
++	constexpr unsigned int rows = SwIspStats::kFocusGridRows;
++
++	/*
++	 * Default to the centre half of the image, matching the original
++	 * fixed 0005 focus window.  AfWindows replaces it with a movable ROI.
++	 */
++	double x0 = 0.25, x1 = 0.75;
++	double y0 = 0.25, y1 = 0.75;
++
++	if (context_.focus.useWindows && !context_.focus.window.isNull()) {
++		const Rectangle &win = context_.focus.window;
++		const double width = imageSize.width;
++		const double height = imageSize.height;
++		x0 = std::clamp(static_cast<double>(win.x) / width, 0.0, 1.0);
++		y0 = std::clamp(static_cast<double>(win.y) / height, 0.0, 1.0);
++		x1 = std::clamp((static_cast<double>(win.x) +
++				 static_cast<double>(win.width)) /
++					width,
++				0.0, 1.0);
++		y1 = std::clamp((static_cast<double>(win.y) +
++				 static_cast<double>(win.height)) /
++					height,
++				0.0, 1.0);
++		if (x1 <= x0 || y1 <= y0) {
++			x0 = 0.25;
++			x1 = 0.75;
++			y0 = 0.25;
++			y1 = 0.75;
++		}
++	}
++
++	const unsigned int col0 = std::min(
++		cols - 1, static_cast<unsigned int>(x0 * cols));
++	const unsigned int row0 = std::min(
++		rows - 1, static_cast<unsigned int>(y0 * rows));
++	const unsigned int col1 = std::clamp(
++		static_cast<unsigned int>(std::ceil(x1 * cols)), col0 + 1, cols);
++	const unsigned int row1 = std::clamp(
++		static_cast<unsigned int>(std::ceil(y1 * rows)), row0 + 1, rows);
++
++	uint64_t focusSum = 0;
++	uint64_t focusLumaSum = 0;
++	for (unsigned int row = row0; row < row1; row++) {
++		for (unsigned int col = col0; col < col1; col++) {
++			const unsigned int index = row * cols + col;
++			focusSum += stats_->focusSum_[index];
++			focusLumaSum += stats_->focusLumaSum_[index];
++		}
++	}
++
++	if (!focusLumaSum)
++		return -1;
++
++	const uint64_t fom = focusSum * 100000 / focusLumaSum;
++	return static_cast<int32_t>(std::min<uint64_t>(
++		fom, std::numeric_limits<int32_t>::max()));
++}
++
+ void IPASoftIsp::processStats(const uint32_t frame,
+ 			      [[maybe_unused]] const uint32_t bufferId,
+ 			      const ControlList &sensorControls)
+@@ -257,16 +357,10 @@ void IPASoftIsp::processStats(const uint32_t frame,
+ 	for (const auto &algo : algorithms())
+ 		algo->process(context_, frame, frameContext, stats_, metadata);
+ 
+-	/*
+-	 * Focus figure of merit: mean absolute luminance gradient over the
+-	 * centre of the image relative to its mean luminance, so that an
+-	 * exposure change alone does not look like a focus change.
+-	 */
+-	if (stats_->valid && stats_->focusLumaSum_) {
+-		const uint64_t fom = stats_->focusSum_ * 100000 / stats_->focusLumaSum_;
+-		metadata.set(controls::FocusFoM,
+-			     static_cast<int32_t>(std::min<uint64_t>(
+-				     fom, std::numeric_limits<int32_t>::max())));
++	if (stats_->valid) {
++		const int32_t fom = calculateFocusFoM();
++		if (fom >= 0)
++			metadata.set(controls::FocusFoM, fom);
+ 	}
+ 
+ 	metadataReady.emit(frame, metadata);
+diff --git a/src/libcamera/pipeline/simple/autofocus.cpp b/src/libcamera/pipeline/simple/autofocus.cpp
+index 65c4d1f..97a111a 100644
+--- a/src/libcamera/pipeline/simple/autofocus.cpp
++++ b/src/libcamera/pipeline/simple/autofocus.cpp
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <cstdlib>
+ #include <limits>
++#include <span>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -79,7 +80,8 @@ SimpleAutoFocus::SimpleAutoFocus(CameraLens *lens, const ControlInfo &range)
+ 	  mode_(controls::AfModeContinuous), state_(controls::AfStateIdle),
+ 	  phase_(Phase::Idle), lastFrame_(0), moveFrame_(0), warmup_(0),
+ 	  target_(0), bestPosition_(position_), bestFoM_(0), lockedFoM_(0),
+-	  lastFoM_(0), lowCount_(0), disturbed_(false)
++	  lastFoM_(0), lowCount_(0), disturbed_(false),
++	  focusWindow_(), focusWindowActive_(false)
+ {
+ }
+ 
+@@ -99,6 +101,12 @@ void SimpleAutoFocus::addControls(ControlInfoMap::Map &controls) const
+ 	controls[&controls::AfTrigger] =
+ 		ControlInfo(controls::AfTriggerValues,
+ 			    ControlValue(controls::AfTriggerStart));
++	controls[&controls::AfMetering] =
++		ControlInfo(controls::AfMeteringValues);
++	controls[&controls::AfWindows] =
++		ControlInfo(Rectangle{},
++			    Rectangle(65535, 65535, 65535, 65535),
++			    std::span<const Rectangle, 1>{ { Rectangle{} } });
+ 	controls[&controls::draft::FocusAbsolute] =
+ 		ControlInfo(min_, max_, position_);
+ }
+@@ -299,6 +307,54 @@ int SimpleAutoFocus::queueRequest(const ControlList &controls)
+ 		}
+ 	}
+ 
++	/*
++	 * Tap-to-focus: track AfMetering/AfWindows.  A changed, non-empty ROI
++	 * restarts the contrast scan so the lens converges on the selected
++	 * region (the IPA computes FocusFoM over the matching grid cells).
++	 */
++	bool roiChanged = false;
++	const auto metering = controls.get(controls::AfMetering);
++	if (metering && *metering == controls::AfMeteringAuto &&
++	    focusWindowActive_) {
++		focusWindow_ = {};
++		focusWindowActive_ = false;
++		roiChanged = true;
++	}
++
++	const auto windows = controls.get(controls::AfWindows);
++	if (windows) {
++		Rectangle selected;
++		bool found = false;
++		for (const Rectangle &rect : *windows) {
++			if (rect.width > 0 && rect.height > 0) {
++				selected = rect;
++				found = true;
++				break;
++			}
++		}
++
++		if (found) {
++			if (!focusWindowActive_ || selected != focusWindow_) {
++				focusWindow_ = selected;
++				focusWindowActive_ = true;
++				roiChanged = true;
++			}
++		} else if (focusWindowActive_) {
++			focusWindow_ = {};
++			focusWindowActive_ = false;
++			roiChanged = true;
++		}
++	}
++
++	if (roiChanged && mode_ != controls::AfModeManual) {
++		LOG(SimplePipeline, Debug)
++			<< "Focus ROI changed ("
++			<< (focusWindowActive_ ? focusWindow_.toString()
++					       : std::string("centre half"))
++			<< "), refocusing";
++		startScan();
++	}
++
+ 	const auto position = controls.get(controls::draft::FocusAbsolute);
+ 	if (position && mode_ == controls::AfModeManual)
+ 		return moveTo(*position);
+diff --git a/src/libcamera/pipeline/simple/autofocus.h b/src/libcamera/pipeline/simple/autofocus.h
+index 718460b..a7091e9 100644
+--- a/src/libcamera/pipeline/simple/autofocus.h
++++ b/src/libcamera/pipeline/simple/autofocus.h
+@@ -8,6 +8,7 @@
+ #include <stdint.h>
+ #include <vector>
+ 
++#include <libcamera/geometry.h>
+ #include <libcamera/controls.h>
+ 
+ namespace libcamera {
+@@ -65,6 +66,10 @@ private:
+ 	int32_t lastFoM_;
+ 	unsigned int lowCount_;
+ 	bool disturbed_;
++
++	/* Movable AfWindows ROI requested by the application (tap-to-focus). */
++	Rectangle focusWindow_;
++	bool focusWindowActive_;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index 20cfd0b..4013062 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -132,6 +132,42 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 				.hblankDelay = 2
+ 			},
+ 		} },
++		/*
++		 * GalaxyCore GC13A0 (TB520FU rear main), GC13A2 (front) and SmartSens
++		 * SC202CS (macro).  Exposure and gain take effect two frames after the
++		 * controls are applied; vblank/hblank use the same conservative value.
++		 * The unit cell size is not published in the Android tuning blobs.
++		 */
++		{ "gc13a0", {
++			.unitCellSize = { 0, 0 },
++			.testPatternModes = { },
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
++		{ "gc13a2", {
++			.unitCellSize = { 0, 0 },
++			.testPatternModes = { },
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
++		{ "sc202cs", {
++			.unitCellSize = { 0, 0 },
++			.testPatternModes = { },
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "hi846", {
+ 			.unitCellSize = { 1120, 1120 },
+ 			.testPatternModes = {
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index d03c2f0..7c152ca 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
++#include <algorithm>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/stream.h>
+@@ -180,10 +182,11 @@ static constexpr unsigned int kGreenYMul = 150; /* 0.587 * 256 */
+ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 
+ /*
+- * The focus measure is the sum of absolute luminance differences between
+- * horizontally adjacent samples in the centre half of the image (in both
+- * directions), with the luminance sum of the same samples to normalise it.
+- * \a limit is the end of the x loop, in the units the loop counts in.
++ * The focus measure accumulates the absolute luminance difference between
++ * horizontally adjacent samples of every focus grid cell, together with the
++ * luminance sum of the same samples.  Splitting the image into cells lets the
++ * IPA select a movable AfWindows ROI later; gradients across cell borders are
++ * not counted.  \a limit is the end of the x loop in the loop's units.
+  */
+ #define SWSTATS_START_LINE_STATS(pixel_t, limit)          \
+ 	pixel_t r, g, g2, b;                              \
+@@ -194,11 +197,11 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	uint64_t sumB = 0;                                \
+ 	uint64_t nSamples = 0;                            \
+                                                           \
+-	const bool focusRow = stats.focusRow_;            \
+-	const unsigned int focusX0 = (limit) / 4;         \
+-	const unsigned int focusX1 = (limit) * 3 / 4;     \
+-	uint64_t focusSum = 0;                            \
+-	uint64_t focusLumaSum = 0;                        \
++	const unsigned int focusRowIndex = stats.focusGridRow_; \
++	const unsigned int focusLimit = (limit);          \
++	uint64_t focusCellSum[SwIspStats::kFocusGridCols] = {}; \
++	uint64_t focusCellLuma[SwIspStats::kFocusGridCols] = {}; \
++	unsigned int focusPrevCol = SwIspStats::kFocusGridCols; \
+ 	uint64_t focusPrevY = 0;                          \
+ 	bool focusHavePrev = false;
+ 
+@@ -217,14 +220,18 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	yVal += b * kBlueYMul;                  \
+ 	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++; \
+                                                 \
+-	if (focusRow && x >= focusX0 && x < focusX1) { \
++	if (x < focusLimit) {                   \
++		const unsigned int focusCol =   \
++			static_cast<unsigned int>(x) * \
++			SwIspStats::kFocusGridCols / focusLimit; \
+ 		const uint64_t focusY = yVal / (div);  \
+-		if (focusHavePrev)                     \
+-			focusSum += focusY > focusPrevY ? focusY - focusPrevY \
+-							: focusPrevY - focusY; \
+-		focusLumaSum += focusY;                \
+-		focusPrevY = focusY;                   \
+-		focusHavePrev = true;                  \
++		if (focusHavePrev && focusPrevCol == focusCol) \
++			focusCellSum[focusCol] += focusY > focusPrevY ? \
++				focusY - focusPrevY : focusPrevY - focusY; \
++		focusCellLuma[focusCol] += focusY;      \
++		focusPrevY = focusY;                    \
++		focusPrevCol = focusCol;                \
++		focusHavePrev = true;                   \
+ 	}
+ 
+ #define SWSTATS_FINISH_LINE_STATS() \
+@@ -232,8 +239,14 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	stats.sum_.g() += sumG;     \
+ 	stats.sum_.b() += sumB;     \
+ 	stats.numPixels_ += nSamples;  \
+-	stats.focusSum_ += focusSum;   \
+-	stats.focusLumaSum_ += focusLumaSum;
++	{                                                       \
++		const unsigned int focusBase =                \
++			focusRowIndex * SwIspStats::kFocusGridCols; \
++		for (unsigned int c = 0; c < SwIspStats::kFocusGridCols; c++) { \
++			stats.focusSum_[focusBase + c] += focusCellSum[c]; \
++			stats.focusLumaSum_[focusBase + c] += focusCellLuma[c]; \
++		}                                             \
++	}
+ 
+ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
+ {
+@@ -433,8 +446,8 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 	for (auto &s : stats_) {
+ 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		s.numPixels_ = 0;
+-		s.focusSum_ = 0;
+-		s.focusLumaSum_ = 0;
++		s.focusSum_.fill(0);
++		s.focusLumaSum_.fill(0);
+ 		s.yHistogram.fill(0);
+ 	}
+ }
+@@ -453,14 +466,16 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 	if (valid) {
+ 		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		sharedStats_->numPixels_ = 0;
+-		sharedStats_->focusSum_ = 0;
+-		sharedStats_->focusLumaSum_ = 0;
++		sharedStats_->focusSum_.fill(0);
++		sharedStats_->focusLumaSum_.fill(0);
+ 		sharedStats_->yHistogram.fill(0);
+ 		for (const auto &s : stats_) {
+ 			sharedStats_->sum_ += s.sum_;
+ 			sharedStats_->numPixels_ += s.numPixels_;
+-			sharedStats_->focusSum_ += s.focusSum_;
+-			sharedStats_->focusLumaSum_ += s.focusLumaSum_;
++			for (unsigned int j = 0; j < SwIspStats::kFocusGridCells; j++) {
++				sharedStats_->focusSum_[j] += s.focusSum_[j];
++				sharedStats_->focusLumaSum_[j] += s.focusLumaSum_[j];
++			}
+ 			for (unsigned int j = 0; j < SwIspStats::kYHistogramSize; j++)
+ 				sharedStats_->yHistogram[j] += s.yHistogram[j];
+ 		}
+@@ -620,10 +635,21 @@ void SwStatsCpu::setWindow(const Rectangle &window)
+ 	window_.width = (window_.width > xShift_ ? window_.width - xShift_ : 0);
+ 	window_.width &= ~(patternSize_.width - 1);
+ 	window_.height &= ~(patternSize_.height - 1);
++}
++
++unsigned int SwStatsCpu::focusGridRow(unsigned int y) const
++{
++	if (window_.height == 0)
++		return 0;
++
++	const unsigned int start = static_cast<unsigned int>(window_.y);
++	const unsigned int relative = y > start ? y - start : 0;
++	const unsigned int row =
++		static_cast<unsigned int>(static_cast<uint64_t>(relative) *
++					  SwIspStats::kFocusGridRows /
++					  window_.height);
+ 
+-	/* The focus measure uses the centre half of the window. */
+-	focusYStart_ = window_.y + window_.height / 4;
+-	focusYEnd_ = window_.y + window_.height * 3 / 4;
++	return std::min(row, SwIspStats::kFocusGridRows - 1);
+ }
+ 
+ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+@@ -643,8 +669,7 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ 		/* linePointers[0] is not used by any stats0_ functions */
+ 		linePointers[1] = src;
+ 		linePointers[2] = src + stride_;
+-		stats_[0].focusRow_ = window_.y + y >= focusYStart_ &&
+-				      window_.y + y < focusYEnd_;
++		stats_[0].focusGridRow_ = focusGridRow(window_.y + y);
+ 		(this->*stats0_)(linePointers, stats_[0]);
+ 		src += stride_ * 2;
+ 	}
+-- 
+2.47.3
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1683,7 +1683,19 @@
+ 	} else {
+ 		ipa::softisp::IPAConfigInfo configInfo;
+ 		configInfo.sensorControls = data->sensor_->controls();
+-		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo, &data->controlInfo_);
++		ret = data->swIsp_->configure(inputCfg, outputCfgs, configInfo, &data->controlInfo_);
++		if (ret)
++			return ret;
++
++		if (data->autoFocus_) {
++			ControlInfoMap::Map controlsMap(data->controlInfo_.begin(),
++							data->controlInfo_.end());
++			data->autoFocus_->addControls(controlsMap);
++			data->controlInfo_ = ControlInfoMap(std::move(controlsMap),
++							    controls::controls);
++		}
++
++		return 0;
+ 	}
+ }
+ 

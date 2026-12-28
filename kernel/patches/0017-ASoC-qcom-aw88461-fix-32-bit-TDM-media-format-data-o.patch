@@ -1,0 +1,295 @@
+From f75fab10468532e84bc85c4f60ac1921ae8b2dfd Mon Sep 17 00:00:00 2001
+From: tb520fu-builder <builder@local>
+Date: Fri, 25 Dec 2026 12:53:09 -0500
+Subject: [PATCH] ASoC: qcom, aw88461: fix 32-bit TDM media format, data-out OE
+ and 6-PA stereo RX slots
+
+---
+ sound/soc/codecs/aw88461.c              | 51 ++++++++++++++++++++++---
+ sound/soc/qcom/qdsp6/audioreach.c       |  2 +-
+ sound/soc/qcom/qdsp6/q6apm-lpass-dais.c | 47 ++++++++++++++++++++++-
+ sound/soc/qcom/qdsp6/topology.c         | 16 ++++++--
+ sound/soc/qcom/sc8280xp.c               | 17 ++++++++-
+ 5 files changed, 120 insertions(+), 13 deletions(-)
+
+diff --git a/sound/soc/codecs/aw88461.c b/sound/soc/codecs/aw88461.c
+index d103485df..d0b2777fe 100644
+--- a/sound/soc/codecs/aw88461.c
++++ b/sound/soc/codecs/aw88461.c
+@@ -6,6 +6,7 @@
+  * hardware attenuation ceiling protection, and native ASoC S3 suspend/resume.
+  */
+ 
++#include <linux/bitfield.h>
+ #include <linux/bitops.h>
+ #include <linux/cleanup.h>
+ #include <linux/delay.h>
+@@ -37,6 +38,7 @@
+ #define AW88461_SYSINTM_REG		0x03
+ #define AW88461_SYSCTRL_REG		0x04
+ #define AW88461_SYSCTRL2_REG		0x05
++#define AW88461_I2SCTRL2_REG		0x07
+ #define AW88461_DBGCTRL_REG		0x1f
+ #define AW88461_NGCTRL3_REG		0x5e
+ #define AW88461_REG_MAX			0xff
+@@ -78,6 +80,12 @@
+ #define AW88461_MUTE_VOL		1023
+ #define AW88461_DEFAULT_ATTEN		200	/* ~-18.8 dB safe power-on default */
+ 
++/* I2SCTRL2 (0x07): [7:4] RXR TDM slot, [3:0] RXL TDM slot */
++#define AW88461_I2S_RXR_SLOT_MASK	GENMASK(7, 4)
++#define AW88461_I2S_RXL_SLOT_MASK	GENMASK(3, 0)
++#define AW88461_I2S_RX_SLOT_MASK	(AW88461_I2S_RXR_SLOT_MASK | \
++					 AW88461_I2S_RXL_SLOT_MASK)
++
+ /* DBGCTRL (0x1f) */
+ #define AW88461_DBGCTRL_CCO_MUX		BIT(13)	/* 0 = divided, 1 = bypass */
+ 
+@@ -115,6 +123,7 @@ struct aw88461 {
+ 	struct delayed_work start_work;
+ 	unsigned int ctl_atten;
+ 	unsigned int intmask_val;
++	unsigned int rx_mask;
+ 	bool amppd_st;
+ 	bool txen_st;
+ 	bool sw_enable;
+@@ -339,6 +348,34 @@ static int aw88461_dev_fw_update(struct aw88461 *aw)
+ 	return 0;
+ }
+ 
++static void aw88461_apply_rx_slots_locked(struct aw88461 *aw)
++{
++	unsigned int rxl, rxr, rem;
++
++	/*
++	 * Stock ACF profiles assign individual TDM RX slots 0..5 for the
++	 * vendor 6-channel ADSP speaker-protection graph. When the DAI link
++	 * runs in 1- or 2-slot stereo TDM mode (e.g. rx_mask = 0x03), map
++	 * RXL to the first active RX slot and RXR to the second active RX slot
++	 * while preserving SLOT_NUM and each PA's unique IV-sense TX slot in
++	 * bits [15:8]; each PA's ACF CHSEL (LEFT vs RIGHT) then selects its
++	 * stereo side so all 6 speakers play without TX bus contention.
++	 */
++	if (!aw->rx_mask || hweight32(aw->rx_mask) > 2)
++		return;
++
++	rxl = __ffs(aw->rx_mask);
++	rem = aw->rx_mask & ~BIT(rxl);
++	rxr = rem ? __ffs(rem) : rxl;
++	if (rxl >= 16 || rxr >= 16)
++		return;
++
++	regmap_update_bits(aw->regmap, AW88461_I2SCTRL2_REG,
++			   AW88461_I2S_RX_SLOT_MASK,
++			   FIELD_PREP(AW88461_I2S_RXR_SLOT_MASK, rxr) |
++			   FIELD_PREP(AW88461_I2S_RXL_SLOT_MASK, rxl));
++}
++
+ static int aw88461_dev_start_locked(struct aw88461 *aw)
+ {
+ 	struct aw_device *aw_dev = aw->aw_pa;
+@@ -347,6 +384,8 @@ static int aw88461_dev_start_locked(struct aw88461 *aw)
+ 	if (aw_dev->status == AW88461_PW_ON)
+ 		return 0;
+ 
++	aw88461_apply_rx_slots_locked(aw);
++
+ 	aw88461_dev_pwd(aw, false);
+ 	usleep_range(2000, 2100);
+ 
+@@ -478,18 +517,18 @@ static int aw88461_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
+ 	return 0;
+ }
+ 
+-/*
+- * The TDM frame layout (slot count, slot width, which slot this PA plays) is
+- * part of the register profile loaded from the ACF firmware, so there is
+- * nothing to program here. Accept the configuration the machine driver
+- * passes for the shared link, and reject only what the PA cannot receive.
+- */
+ static int aw88461_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
+ 				unsigned int rx_mask, int slots, int slot_width)
+ {
++	struct aw88461 *aw = snd_soc_component_get_drvdata(dai->component);
++
+ 	if (slot_width != 16 && slot_width != 24 && slot_width != 32)
+ 		return -EINVAL;
++	if (slots < 0 || slots > 16)
++		return -EINVAL;
+ 
++	guard(mutex)(&aw->lock);
++	aw->rx_mask = rx_mask;
+ 	return 0;
+ }
+ 
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index 20f8b5a12..c352cba67 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -1138,7 +1138,7 @@ static int audioreach_tdm_set_media_format(struct q6apm_graph *graph,
+ 	param_data->param_size = ep_sz - APM_MODULE_PARAM_DATA_SIZE;
+ 
+ 	hw_cfg->mf.sample_rate = cfg->sample_rate;
+-	hw_cfg->mf.bit_width = cfg->bit_width;
++	hw_cfg->mf.bit_width = cfg->slot_width ? cfg->slot_width : cfg->bit_width;
+ 	hw_cfg->mf.num_channels = cfg->num_channels;
+ 	hw_cfg->mf.data_format = module->data_format;
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
+index 47c740bb3..9671bd38e 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
++++ b/sound/soc/qcom/qdsp6/q6apm-lpass-dais.c
+@@ -208,6 +208,48 @@ static int q6dma_hw_params(struct snd_pcm_substream *substream,
+ 	return 0;
+ }
+ 
++static int q6tdm_hw_params(struct snd_pcm_substream *substream,
++			   struct snd_pcm_hw_params *params, struct snd_soc_dai *dai)
++{
++	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
++	struct audioreach_module_config *cfg = &dai_data->module_config[dai->id];
++	int ret;
++
++	ret = q6dma_hw_params(substream, params, dai);
++	if (ret)
++		return ret;
++
++	if (cfg->slot_width)
++		cfg->bit_width = cfg->slot_width;
++
++	return 0;
++}
++
++static void q6apm_tdm_fixup_graph(struct q6apm_graph *graph,
++				  struct audioreach_module_config *cfg)
++{
++	struct audioreach_graph_info *info = graph ? graph->info : NULL;
++	struct audioreach_sub_graph *sgs;
++	struct audioreach_container *container;
++	struct audioreach_module *module;
++
++	if (cfg->slot_width)
++		cfg->bit_width = cfg->slot_width;
++
++	if (!info)
++		return;
++
++	list_for_each_entry(sgs, &info->sg_list, node) {
++		list_for_each_entry(container, &sgs->container_list, node) {
++			list_for_each_entry(module, &container->modules_list, node) {
++				if (module->module_id == MODULE_ID_TDM_SINK &&
++				    !module->ctrl_data_out_enable)
++					module->ctrl_data_out_enable = 1;
++			}
++		}
++	}
++}
++
+ static void q6apm_lpass_dai_shutdown(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+ {
+ 	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
+@@ -286,6 +328,9 @@ static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct s
+ 	}
+ 
+ 	cfg->direction = substream->stream;
++	if ((dai->id >= PRIMARY_TDM_RX_0 && dai->id <= QUINARY_TDM_TX_7) ||
++	    (dai->id >= AIF_TDM_RX_0 && dai->id <= AIF_TDM_TX_12))
++		q6apm_tdm_fixup_graph(dai_data->graph[dai->id], cfg);
+ 	rc = q6apm_graph_media_format_pcm(dai_data->graph[dai->id], cfg);
+ 	if (rc) {
+ 		dev_err(dai->dev, "Failed to set media format %d\n", rc);
+@@ -474,7 +519,7 @@ static const struct snd_soc_dai_ops q6tdm_ops = {
+ 	.startup	= q6apm_lpass_dai_startup,
+ 	.shutdown	= q6i2s_lpass_dai_shutdown,
+ 	.set_tdm_slot	= q6tdm_set_tdm_slot,
+-	.hw_params	= q6dma_hw_params,
++	.hw_params	= q6tdm_hw_params,
+ 	.set_fmt	= q6i2s_set_fmt,
+ 	.set_sysclk	= q6i2s_set_sysclk,
+ 	.trigger	= q6apm_lpass_dai_trigger,
+diff --git a/sound/soc/qcom/qdsp6/topology.c b/sound/soc/qcom/qdsp6/topology.c
+index 4406f27fb..b38c40945 100644
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -789,6 +789,15 @@ static int audioreach_widget_audio_if_module_load(struct audioreach_module *mod,
+ 		case AR_TKN_U32_MODULE_HW_IF_IDX:
+ 			mod->hw_interface_idx = val;
+ 			break;
++		case AR_TKN_U32_MODULE_HW_IF_TYPE:
++			mod->hw_interface_type = val;
++			break;
++		case AR_TKN_U32_MODULE_SD_LINE_IDX:
++			mod->sd_line_idx = val;
++			break;
++		case AR_TKN_U32_MODULE_WS_SRC:
++			mod->ws_src = val;
++			break;
+ 		case AR_TKN_U32_MODULE_FMT_DATA:
+ 			mod->data_format = val;
+ 			break;
+@@ -922,11 +931,12 @@ static int audioreach_widget_load_buffer(struct snd_soc_component *component,
+ 		break;
+ 	case MODULE_ID_I2S_SINK:
+ 	case MODULE_ID_I2S_SOURCE:
+-	/* TDM ports carry the same interface tokens (index, type, data format) */
+-	case MODULE_ID_TDM_SINK:
+-	case MODULE_ID_TDM_SOURCE:
+ 		audioreach_widget_i2s_module_load(mod, mod_array);
+ 		break;
++	case MODULE_ID_TDM_SINK:
++		mod->ctrl_data_out_enable = 1;
++		fallthrough;
++	case MODULE_ID_TDM_SOURCE:
+ 	case MODULE_ID_AUDIO_IF_SINK:
+ 	case MODULE_ID_AUDIO_IF_SOURCE:
+ 		ret = audioreach_widget_audio_if_module_load(mod, mod_array);
+diff --git a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
+index 42a7c86f8..d312231f8 100644
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
+@@ -190,6 +190,9 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
+ 		}
+ 	}
+ 
++	if (!codec_cfg.rx_mask && !codec_cfg.tx_mask && !(cpu_dai->id & 0x1))
++		codec_cfg.rx_mask = cpu_cfg.rx_mask;
++
+ 	ret = qcom_snd_apply_dai_tdm_slots_cfg(rtd, &cpu_cfg, &codec_cfg);
+ 	if (ret)
+ 		return ret;
+@@ -299,9 +302,9 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 	struct snd_interval *channels = hw_param_interval(params,
+ 					SNDRV_PCM_HW_PARAM_CHANNELS);
+ 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
++	snd_pcm_format_t be_fmt = SNDRV_PCM_FORMAT_S16_LE;
+ 
+ 	rate->min = rate->max = 48000;
+-	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+ 	channels->min = 2;
+ 	channels->max = 2;
+ 	switch (cpu_dai->id) {
+@@ -311,10 +314,20 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 	case TX_CODEC_DMA_TX_3:
+ 		channels->min = 1;
+ 		break;
++	case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
++	case AIF_TDM_RX_0 ... AIF_TDM_TX_12: {
++		struct qcom_snd_tdm_slot_cfg cpu_cfg, codec_cfg;
++
++		if (!qcom_snd_get_dai_tdm_slots(rtd, &cpu_cfg, &codec_cfg) &&
++		    cpu_cfg.slot_width == 32)
++			be_fmt = SNDRV_PCM_FORMAT_S32_LE;
++		break;
++	}
+ 	default:
+ 		break;
+ 	}
+-
++	snd_mask_none(fmt);
++	snd_mask_set_format(fmt, be_fmt);
+ 
+ 	return 0;
+ }
+-- 
+2.98.0
+

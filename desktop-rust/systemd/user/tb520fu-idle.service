@@ -6,6 +6,7 @@ ConditionUser=!@system
 
 [Service]
 Type=simple
+Slice=background.slice
 ExecStart=/usr/bin/swayidle -w timeout 300 'loginctl lock-session' before-sleep 'loginctl lock-session'
 Restart=always
 RestartSec=2

@@ -10,6 +10,7 @@
 - GPU 为 Adreno 750，使用 Mesa 的 Freedreno（OpenGL）和 Turnip（Vulkan），支持参数化比例调频。
 - 暂不支持 144Hz：触摸屏的手写笔功能只针对 120Hz 标定，在 90Hz、144Hz 下没有笔坐标。
 - 背光高亮模式：`/sys/class/backlight/ktz8866-backlight/hbm` 写入 `0`/`1`/`2`。超时、熄屏或休眠后会自动回到 `0`。
+- 四向重力自动旋转：`tb520fu-shell` 跟随 `iio-sensor-proxy` 的方向把 Niri 输出旋转到 `0`/`90`/`180`/`270`，竖屏时把非浮动平铺列全部按 100% 宽度排版，回横屏恢复 50%。
 - **不要读取** `/sys/kernel/debug/dri/1/crtc-0/state`，它会访问受保护的寄存器。
 
 ## HDR
@@ -44,9 +45,10 @@ hwdec=vaapi
 
 ## 音频
 
-- 音频内核栈保持上游 `v7.3.6` 原样并仅附带少量主题补丁（AudioReach TDM sink/source 与干净的 S3 挂起停图/放时钟恢复）。六颗 Awinic AW88461 功放（主线风格 `aw88461` 驱动，复用主线 `aw88395_lib` 并在 I2C probe 单次解析固件）和两个内置麦克风通过 ALSA UCM 配置（[`audio/`](../audio/)）工作，播流态合盖也能正常休眠、ADSP 深睡并在唤醒后续播。
+- 音频内核栈保持上游 `v7.4` 原样并仅附带少量主题补丁（AudioReach TDM sink/source 与干净的 S3 挂起停图/放时钟恢复）。六颗 Awinic AW88461 功放（主线风格 `aw88461` 驱动，复用主线 `aw88395_lib` 并在 I2C probe 单次解析固件）和两个内置麦克风通过 ALSA UCM 配置（[`audio/`](../audio/)）工作，播流态合盖也能正常休眠、ADSP 深睡并在唤醒后续播。
 - 驱动层默认实施硬件衰减天花板保护（`min_atten_reg=128`，约 `-12 dB`）；[`system/`](../system/) 里同时配有 PipeWire 扬声器保护（软件音量不超过 0 dB，200 Hz 高通滤波）。
 - 支持蓝牙 LE Audio 耳机和 USB 声卡。
+- 多机并肩时，[`desktop-rust/crates/tb520fu-link`](../desktop-rust/README.md) 的音频矩阵可把多台设备的扬声器合成一组：亚毫秒锁相齐奏、Windows 式统一音量合成器与每设备延迟补偿，并用 `900–6500 Hz` 扫频 chirp 做一键声学对齐（实测两轮重复误差 `< 0.15 ms`）。
 
 ## 触摸屏、手写笔、键盘
 
@@ -78,11 +80,11 @@ Android 和 Linux 使用同一个蓝牙地址，所以手写笔的配对可以�
 ## USB‑C
 
 - 自动切换主机和设备模式：接 U 盘、键盘接收器、USB 声卡等外设时作为主机（USB 3），接电脑时作为设备。
-- 作为设备时为 USB 2 速率，同时提供串口控制台（ACM）与点对点 USB 网卡（NCM，`usb0`），供并肩键鼠/剪贴板共享及故障日志导出使用。
+- 作为设备时接全功能 USB 3.x 数据线最高可达 `SuperSpeed Plus`（`10 Gbps`）速率，同时提供串口控制台（ACM）与点对点高速 USB 网卡（NCM，`usb0`），供并肩键鼠/剪贴板/文件共享及故障日志导出使用。
 
 ## 传感器
 
-加速度计（自动旋转）和环境光（自动亮度）可用。它们由 ADSP 上的传感器中枢提供，需要 `hexagonrpcd`、`libssc` 和带 libssc 支持的 `iio-sensor-proxy`。陀螺仪、接近传感器等暂未接入。
+加速度计（四向重力自动旋转）和环境光（自动亮度）可用。它们由 ADSP 上的传感器中枢提供，需要 `hexagonrpcd`、`libssc` 和带 libssc 支持的 `iio-sensor-proxy`。陀螺仪、接近传感器等暂未接入。
 
 ## 相机
 

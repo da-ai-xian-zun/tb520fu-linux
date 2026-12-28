@@ -126,13 +126,17 @@ pub fn resolve_system_capture_target(
 
     let pactl_is_builtin = pactl_default_sink.is_some_and(|s| {
         let sl = s.trim().to_ascii_lowercase();
-        sl.contains("hifi__speaker__sink") || sl.contains(SPEAKER_PROTECT_NODE)
+        sl.contains("hifi__speaker__sink")
+            || sl.contains(SPEAKER_PROTECT_NODE)
+            || sl.contains("tb520fu_link_matrix")
     });
 
     if let Some((sink_id, sink_name)) = default_sink {
         let nl = sink_name.to_ascii_lowercase();
-        let is_builtin =
-            (nl.contains("built-in") && nl.contains("speaker")) || pactl_is_builtin;
+        let is_builtin = (nl.contains("built-in") && nl.contains("speaker"))
+            || nl.contains(SPEAKER_PROTECT_NODE)
+            || nl.contains("tb520fu_link_matrix")
+            || pactl_is_builtin;
         if is_builtin && has_speaker_protect {
             return SystemCaptureTarget::PreSpeakerProtect;
         }
@@ -218,7 +222,7 @@ fn build_pw_record_args(source: AudioSource, sys_target: &SystemCaptureTarget) -
     ];
     if source == AudioSource::System {
         args.push("-P".into());
-        args.push("stream.capture.sink=true".into());
+        args.push("{ stream.capture.sink = true node.passive = true }".into());
         match sys_target {
             SystemCaptureTarget::PreSpeakerProtect => {
                 args.push("--target".into());
@@ -276,6 +280,14 @@ fn spawn_pcm_child(program: &str, args: &[String]) -> Result<CaptureStream, Stri
         .stdout
         .take()
         .ok_or_else(|| format!("{program} stdout pipe missing"))?;
+    // Expand kernel pipe buffer to 256 KiB (~8.2s of 16 kHz mono s16le) so cold-start ONNX
+    // loading (~2.3s) never stalls `pw-record` or drops the user's opening words.
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = libc::fcntl(stdout.as_raw_fd(), libc::F_SETPIPE_SZ, 262_144);
+        }
+    }
     Ok(CaptureStream {
         reader: Box::new(stdout),
         sample_rate: CAPTURE_SAMPLE_RATE,
@@ -336,7 +348,9 @@ Video
 
         let pw_args = build_pw_record_args(AudioSource::System, &target);
         assert!(pw_args.windows(2).any(|w| w == ["--target", "tb520fu.speaker-protect"]));
-        assert!(pw_args.windows(2).any(|w| w == ["-P", "stream.capture.sink=true"]));
+        assert!(pw_args
+            .windows(2)
+            .any(|w| w[0] == "-P" && w[1].contains("stream.capture.sink") && w[1].contains("node.passive")));
 
         let pa_args = build_parec_args(AudioSource::System, &target);
         assert!(pa_args.iter().any(|a| a == "--device=tb520fu.speaker-protect.monitor"));
@@ -362,5 +376,19 @@ Audio
         );
         let pw_args = build_pw_record_args(AudioSource::System, &target);
         assert!(pw_args.windows(2).any(|w| w == ["--target", "72"]));
+    }
+
+    #[test]
+    fn system_source_targets_pre_speaker_protect_when_p2p_link_matrix_is_default() {
+        let matrix_wpctl = "\
+Audio
+ ├─ Sinks:
+ │      51. Built-in Audio Speakers             [vol: 0.28]
+ │  *  109. tb520fu_link_matrix Audio/Sink sink [vol: 1.00]
+ ├─ Filters:
+ │      41. tb520fu.speaker-protect                                      [Audio/Sink]
+";
+        let target = resolve_system_capture_target(matrix_wpctl, Some("tb520fu_link_matrix"));
+        assert_eq!(target, SystemCaptureTarget::PreSpeakerProtect);
     }
 }

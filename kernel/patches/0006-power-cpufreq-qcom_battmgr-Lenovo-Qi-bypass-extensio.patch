@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 468074b01066ed5e60bdbee3384dd06d9b39b2ae Mon Sep 17 00:00:00 2001
 From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 12:00:00 +0000
-Subject: [PATCH] power & cpufreq: qcom_battmgr Lenovo Qi/bypass extensions and
- EPSS X4 boost
+Subject: [PATCH 06/16] power & cpufreq: qcom_battmgr Lenovo Qi/bypass
+ extensions and EPSS X4 boost
 
 Add Lenovo 0x60 battery manager bypass-charging and stylus Qi charging
 extensions and qcom-cpufreq-hw EPSS boost support.
@@ -12,7 +12,7 @@ extensions and qcom-cpufreq-hw EPSS boost support.
  2 files changed, 457 insertions(+), 18 deletions(-)
 
 diff --git a/drivers/cpufreq/qcom-cpufreq-hw.c b/drivers/cpufreq/qcom-cpufreq-hw.c
-index 060a46071..df92797ff 100644
+index 2f731ec31..4f3dc5d48 100644
 --- a/drivers/cpufreq/qcom-cpufreq-hw.c
 +++ b/drivers/cpufreq/qcom-cpufreq-hw.c
 @@ -43,6 +43,7 @@ struct qcom_cpufreq_soc_data {
@@ -188,7 +188,7 @@ index 060a46071..df92797ff 100644
  
  static unsigned long qcom_cpufreq_hw_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
 diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
-index 636d6f6ac..ceb76968d 100644
+index 58e238e6f..3c37103ec 100644
 --- a/drivers/power/supply/qcom_battmgr.c
 +++ b/drivers/power/supply/qcom_battmgr.c
 @@ -9,7 +9,9 @@
@@ -759,3 +759,6 @@ index 636d6f6ac..ceb76968d 100644
  };
  
  module_auxiliary_driver(qcom_battmgr_driver);
+-- 
+2.98.0
+

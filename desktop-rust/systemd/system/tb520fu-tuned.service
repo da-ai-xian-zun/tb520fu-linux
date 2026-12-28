@@ -3,7 +3,7 @@
 Description=TB520FU Policy, SM8650 Scheduler, PowerProfiles & Sensor Daemon (EAS/EPSS, ALS, EDR/HBM, 120/60/30Hz)
 After=tb520fu-safetyd.service systemd-udevd.service dbus.service systemd-logind.service systemd-backlight@backlight:ktz8866-backlight.service iio-sensor-proxy.service
 Wants=tb520fu-safetyd.service dbus.service iio-sensor-proxy.service
-Conflicts=power-profiles-daemon.service tb520fu-daemon.service
+Conflicts=tb520fu-daemon.service
 
 [Service]
 Type=notify

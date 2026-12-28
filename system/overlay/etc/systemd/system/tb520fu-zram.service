@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+# Declarative elastic zram0 (zstd) swap for TB520FU. No kernel rebuild / flash required:
+# kernel-port/config-7.3.6-tb8 already has CONFIG_ZRAM=y, CONFIG_ZRAM_BACKEND_ZSTD=y and
+# CONFIG_ZRAM_DEF_COMP="zstd". Size defaults to 3/8 of RAM clamped to 4–6 GiB.
+#
+# Rollback: `sudo tb520fu-zram rollback` (same as `systemctl stop`) swaps off + resets zram0
+# and restores vm.swappiness / vm.page-cluster; disable permanently with
+# `sudo systemctl disable --now tb520fu-zram.service`.
+[Unit]
+Description=TB520FU elastic zram0 zstd swap (4-6 GiB, swappiness=180, page-cluster=0)
+After=local-fs.target systemd-udevd.service
+ConditionPathExists=/sys/block/zram0/disksize
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/tb520fu-zram start
+ExecStop=-/usr/local/sbin/tb520fu-zram stop
+# Operational failures inside the script log a WARN and exit 0, so boot never blocks; the `-`
+# on ExecStop keeps shutdown resilient too.
+SuccessExitStatus=0
+TimeoutStartSec=30s
+TimeoutStopSec=20s
+Nice=-5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=4
+
+[Install]
+WantedBy=multi-user.target

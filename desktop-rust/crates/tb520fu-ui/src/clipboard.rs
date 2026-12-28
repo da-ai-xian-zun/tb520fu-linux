@@ -104,6 +104,19 @@ struct OfferEntry {
     has_utf8: bool,
     has_plain: bool,
     has_png: bool,
+    from_clipd: bool,
+}
+
+impl OfferEntry {
+    fn observe(&mut self, mime: &str) {
+        match mime {
+            "text/plain;charset=utf-8" | "UTF8_STRING" => self.has_utf8 = true,
+            "text/plain" | "STRING" => self.has_plain = true,
+            "image/png" => self.has_png = true,
+            "application/x-tb520fu-clipd-origin" => self.from_clipd = true,
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,7 +143,7 @@ struct ClipWlState {
     active_source: Option<zwlr_data_control_source_v1::ZwlrDataControlSourceV1>,
     active_bytes: Vec<u8>,
     offers: HashMap<u32, (zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, OfferEntry)>,
-    pending_read: Option<(zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, PendingMime)>,
+    pending_read: Option<(zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, PendingMime, bool)>,
     send_tx: mpsc::SyncSender<(OwnedFd, Vec<u8>)>,
     accept_images: bool,
 }
@@ -339,7 +352,7 @@ impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for Clip
                         None
                     };
                     if let Some(m) = mime {
-                        state.pending_read = Some((obj, m));
+                        state.pending_read = Some((obj, m, info.from_clipd));
                     } else {
                         obj.destroy();
                     }
@@ -368,13 +381,7 @@ impl Dispatch<zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, ()> for ClipWl
     ) {
         if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
             if let Some((_, entry)) = state.offers.get_mut(&proxy.id().protocol_id()) {
-                if mime_type == "text/plain;charset=utf-8" || mime_type == "UTF8_STRING" {
-                    entry.has_utf8 = true;
-                } else if mime_type == "text/plain" || mime_type == "STRING" {
-                    entry.has_plain = true;
-                } else if mime_type == "image/png" {
-                    entry.has_png = true;
-                }
+                entry.observe(&mime_type);
             }
         }
     }
@@ -415,7 +422,7 @@ pub fn spawn_native_clipboard(
     wakeup_fd: Option<i32>,
 ) -> ClipboardCtl {
     let (item_tx, item_rx) = mpsc::channel::<ClipboardItem>();
-    let ctl = spawn_clipboard_impl(item_tx, wakeup_fd, false);
+    let ctl = spawn_clipboard_impl(move |item, _| { let _ = item_tx.send(item); }, wakeup_fd, false);
     let _ = std::thread::Builder::new()
         .name("tb520fu-clip-txt-fwd".into())
         .spawn(move || {
@@ -435,11 +442,21 @@ pub fn spawn_native_clipboard_rich(
     on_item: mpsc::Sender<ClipboardItem>,
     wakeup_fd: Option<i32>,
 ) -> ClipboardCtl {
-    spawn_clipboard_impl(on_item, wakeup_fd, true)
+    spawn_clipboard_impl(move |item, _| { let _ = on_item.send(item); }, wakeup_fd, true)
+}
+
+/// The optional clipd MIME is a display hint only, never proof of identity.
+pub fn spawn_native_clipboard_with_origin(
+    on_item: mpsc::Sender<(ClipboardItem, bool)>,
+    wakeup_fd: Option<i32>,
+) -> ClipboardCtl {
+    spawn_clipboard_impl(move |item, from_clipd| {
+        let _ = on_item.send((item, from_clipd));
+    }, wakeup_fd, true)
 }
 
 fn spawn_clipboard_impl(
-    on_item: mpsc::Sender<ClipboardItem>,
+    on_item: impl Fn(ClipboardItem, bool) + Send + 'static,
     wakeup_fd: Option<i32>,
     accept_images: bool,
 ) -> ClipboardCtl {
@@ -531,7 +548,7 @@ fn spawn_clipboard_impl(
                 }
 
                 // 2. Drain incoming selection offers cleanly via non-blocking bounded pipe
-                if let Some((offer, mime)) = state.pending_read.take() {
+                if let Some((offer, mime, from_clipd)) = state.pending_read.take() {
                     let mut fds = [0i32; 2];
                     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
                         let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
@@ -553,7 +570,7 @@ fn spawn_clipboard_impl(
                                         && buf.starts_with(b"\x89PNG\r\n\x1a\n")
                                         && buf.len() < MAX_IMAGE_BYTES
                                     {
-                                        let h = content_hash(2, &buf);
+                                        let h = content_hash(if from_clipd { 4 } else { 2 }, &buf);
                                         if h != last_hash {
                                             last_hash = h;
                                             Some(ClipboardItem::ImagePng(buf))
@@ -568,7 +585,7 @@ fn spawn_clipboard_impl(
                                     if let Ok(s) = String::from_utf8(buf) {
                                         let trimmed = s.trim().to_string();
                                         if !trimmed.is_empty() {
-                                            let h = content_hash(1, trimmed.as_bytes());
+                                            let h = content_hash(if from_clipd { 3 } else { 1 }, trimmed.as_bytes());
                                             if h != last_hash {
                                                 last_hash = h;
                                                 Some(ClipboardItem::Text(trimmed))
@@ -584,7 +601,7 @@ fn spawn_clipboard_impl(
                                 }
                             };
                             if let Some(item) = item_opt {
-                                let _ = on_item.send(item);
+                                on_item(item, from_clipd);
                                 if let Some(wfd) = wakeup_fd {
                                     let one: u64 = 1;
                                     unsafe {
@@ -773,14 +790,23 @@ mod tests {
         // Unsupported MIMEs (HTML, JPEG, arbitrary binary) leave OfferEntry all-false
         let mut entry = OfferEntry::default();
         for bad_mime in ["text/html", "image/jpeg", "application/x-TB520FU", ""] {
-            if bad_mime == "text/plain;charset=utf-8" || bad_mime == "UTF8_STRING" {
-                entry.has_utf8 = true;
-            } else if bad_mime == "text/plain" || bad_mime == "STRING" {
-                entry.has_plain = true;
-            } else if bad_mime == "image/png" {
-                entry.has_png = true;
-            }
+            entry.observe(bad_mime);
         }
-        assert!(!entry.has_utf8 && !entry.has_plain && !entry.has_png);
+        assert!(!entry.has_utf8 && !entry.has_plain && !entry.has_png && !entry.from_clipd);
+    }
+
+    #[test]
+    fn clipd_origin_is_per_offer_and_does_not_select_a_payload() {
+        let mut offer = OfferEntry::default();
+        offer.observe("application/x-tb520fu-clipd-origin");
+        assert!(offer.from_clipd && !offer.has_png && !offer.has_utf8 && !offer.has_plain);
+        offer.observe("image/png");
+        assert!(offer.has_png && offer.from_clipd);
+        let mut plain = OfferEntry::default();
+        plain.observe("text/plain");
+        assert!(plain.has_plain && !plain.from_clipd);
+        plain.observe("application/x-tb520fu-clipd-origin");
+        assert!(plain.has_plain && plain.from_clipd);
+        assert_ne!(content_hash(1, b"same"), content_hash(3, b"same"));
     }
 }

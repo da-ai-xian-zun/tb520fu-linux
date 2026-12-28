@@ -1,7 +1,7 @@
 struct BlurParams {
     texel: vec2<f32>,
     offset: f32,
-    sat_boost: f32,
+    _pad: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: BlurParams;
@@ -51,10 +51,6 @@ fn fs_up(in: VsOut) -> @location(0) vec4<f32> {
     sum += textureSampleLevel(src_tex, samp, in.uv + vec2<f32>(0.0, -hp.y * 2.0), 0.0);
     sum += textureSampleLevel(src_tex, samp, in.uv + vec2<f32>(-hp.x, -hp.y), 0.0) * 2.0;
 
-    var rgb = (sum / 12.0).rgb;
-    if abs(params.sat_boost - 1.0) > 0.01 {
-        let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        rgb = clamp(mix(vec3<f32>(luma, luma, luma), rgb, params.sat_boost), vec3<f32>(0.0), vec3<f32>(1.0));
-    }
+    let rgb = (sum / 12.0).rgb;
     return vec4<f32>(rgb, 1.0);
 }

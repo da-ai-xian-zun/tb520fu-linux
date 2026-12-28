@@ -6,6 +6,7 @@
  * hardware attenuation ceiling protection, and native ASoC S3 suspend/resume.
  */
 
+#include <linux/bitfield.h>
 #include <linux/bitops.h>
 #include <linux/cleanup.h>
 #include <linux/delay.h>
@@ -37,6 +38,7 @@
 #define AW88461_SYSINTM_REG		0x03
 #define AW88461_SYSCTRL_REG		0x04
 #define AW88461_SYSCTRL2_REG		0x05
+#define AW88461_I2SCTRL2_REG		0x07
 #define AW88461_DBGCTRL_REG		0x1f
 #define AW88461_NGCTRL3_REG		0x5e
 #define AW88461_REG_MAX			0xff
@@ -78,6 +80,12 @@
 #define AW88461_MUTE_VOL		1023
 #define AW88461_DEFAULT_ATTEN		200	/* ~-18.8 dB safe power-on default */
 
+/* I2SCTRL2 (0x07): [7:4] RXR TDM slot, [3:0] RXL TDM slot */
+#define AW88461_I2S_RXR_SLOT_MASK	GENMASK(7, 4)
+#define AW88461_I2S_RXL_SLOT_MASK	GENMASK(3, 0)
+#define AW88461_I2S_RX_SLOT_MASK	(AW88461_I2S_RXR_SLOT_MASK | \
+					 AW88461_I2S_RXL_SLOT_MASK)
+
 /* DBGCTRL (0x1f) */
 #define AW88461_DBGCTRL_CCO_MUX		BIT(13)	/* 0 = divided, 1 = bypass */
 
@@ -115,6 +123,7 @@ struct aw88461 {
 	struct delayed_work start_work;
 	unsigned int ctl_atten;
 	unsigned int intmask_val;
+	unsigned int rx_mask;
 	bool amppd_st;
 	bool txen_st;
 	bool sw_enable;
@@ -339,6 +348,34 @@ static int aw88461_dev_fw_update(struct aw88461 *aw)
 	return 0;
 }
 
+static void aw88461_apply_rx_slots_locked(struct aw88461 *aw)
+{
+	unsigned int rxl, rxr, rem;
+
+	/*
+	 * Stock ACF profiles assign individual TDM RX slots 0..5 for the
+	 * vendor 6-channel ADSP speaker-protection graph. When the DAI link
+	 * runs in 1- or 2-slot stereo TDM mode (e.g. rx_mask = 0x03), map
+	 * RXL to the first active RX slot and RXR to the second active RX slot
+	 * while preserving SLOT_NUM and each PA's unique IV-sense TX slot in
+	 * bits [15:8]; each PA's ACF CHSEL (LEFT vs RIGHT) then selects its
+	 * stereo side so all 6 speakers play without TX bus contention.
+	 */
+	if (!aw->rx_mask || hweight32(aw->rx_mask) > 2)
+		return;
+
+	rxl = __ffs(aw->rx_mask);
+	rem = aw->rx_mask & ~BIT(rxl);
+	rxr = rem ? __ffs(rem) : rxl;
+	if (rxl >= 16 || rxr >= 16)
+		return;
+
+	regmap_update_bits(aw->regmap, AW88461_I2SCTRL2_REG,
+			   AW88461_I2S_RX_SLOT_MASK,
+			   FIELD_PREP(AW88461_I2S_RXR_SLOT_MASK, rxr) |
+			   FIELD_PREP(AW88461_I2S_RXL_SLOT_MASK, rxl));
+}
+
 static int aw88461_dev_start_locked(struct aw88461 *aw)
 {
 	struct aw_device *aw_dev = aw->aw_pa;
@@ -346,6 +383,8 @@ static int aw88461_dev_start_locked(struct aw88461 *aw)
 
 	if (aw_dev->status == AW88461_PW_ON)
 		return 0;
+
+	aw88461_apply_rx_slots_locked(aw);
 
 	aw88461_dev_pwd(aw, false);
 	usleep_range(2000, 2100);
@@ -478,18 +517,18 @@ static int aw88461_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 	return 0;
 }
 
-/*
- * The TDM frame layout (slot count, slot width, which slot this PA plays) is
- * part of the register profile loaded from the ACF firmware, so there is
- * nothing to program here. Accept the configuration the machine driver
- * passes for the shared link, and reject only what the PA cannot receive.
- */
 static int aw88461_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
 				unsigned int rx_mask, int slots, int slot_width)
 {
+	struct aw88461 *aw = snd_soc_component_get_drvdata(dai->component);
+
 	if (slot_width != 16 && slot_width != 24 && slot_width != 32)
 		return -EINVAL;
+	if (slots < 0 || slots > 16)
+		return -EINVAL;
 
+	guard(mutex)(&aw->lock);
+	aw->rx_mask = rx_mask;
 	return 0;
 }
 

@@ -1,213 +1,24 @@
 // SPDX-License-Identifier: MIT
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+pub use tb520fu_sys::system_info::zeroize_bytes;
 
-// ---------------- Linux-PAM (`libpam.so.0`) Dynamic Verifier ----------------
-
-const PAM_SUCCESS: libc::c_int = 0;
-const PAM_CONV_ERR: libc::c_int = 19;
-const PAM_PROMPT_ECHO_OFF: libc::c_int = 1;
-
-pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-#[repr(C)]
-struct PamHandle {
-    _priv: [u8; 0],
-}
-
-#[repr(C)]
-struct PamMessage {
-    msg_style: libc::c_int,
-    msg: *const libc::c_char,
-}
-
-#[repr(C)]
-struct PamResponse {
-    resp: *mut libc::c_char,
-    resp_retcode: libc::c_int,
-}
-
-type PamConvFn = unsafe extern "C" fn(
-    num_msg: libc::c_int,
-    msg: *mut *const PamMessage,
-    resp: *mut *mut PamResponse,
-    appdata_ptr: *mut libc::c_void,
-) -> libc::c_int;
-
-#[repr(C)]
-struct PamConv {
-    conv: PamConvFn,
-    appdata_ptr: *mut libc::c_void,
-}
-
-unsafe extern "C" fn pam_conv_cb(
-    num_msg: libc::c_int,
-    msg: *mut *const PamMessage,
-    resp: *mut *mut PamResponse,
-    appdata_ptr: *mut libc::c_void,
-) -> libc::c_int {
-    if num_msg <= 0 || msg.is_null() || resp.is_null() || appdata_ptr.is_null() {
-        return PAM_CONV_ERR;
-    }
-    let pw_cstr = &*(appdata_ptr as *const CString);
-    let arr = libc::calloc(num_msg as usize, std::mem::size_of::<PamResponse>()) as *mut PamResponse;
-    if arr.is_null() {
-        return PAM_CONV_ERR;
-    }
-
-    for i in 0..(num_msg as usize) {
-        let m_ptr = *msg.add(i);
-        if m_ptr.is_null() {
-            continue;
-        }
-        let style = (*m_ptr).msg_style;
-        // Never send secret password bytes to ECHO_ON (visible) prompts.
-        if style == PAM_PROMPT_ECHO_OFF {
-            let dup = libc::strdup(pw_cstr.as_ptr());
-            if dup.is_null() {
-                for j in 0..i {
-                    let prev = (*arr.add(j)).resp;
-                    if !prev.is_null() {
-                        let n = libc::strlen(prev);
-                        zeroize_bytes(std::slice::from_raw_parts_mut(prev as *mut u8, n));
-                        libc::free(prev as *mut libc::c_void);
-                    }
-                }
-                libc::free(arr as *mut libc::c_void);
-                return PAM_CONV_ERR;
-            }
-            (*arr.add(i)).resp = dup;
-            (*arr.add(i)).resp_retcode = 0;
-        }
-    }
-
-    *resp = arr;
-    PAM_SUCCESS
-}
-
-type PamStartFn = unsafe extern "C" fn(
-    *const libc::c_char,
-    *const libc::c_char,
-    *const PamConv,
-    *mut *mut PamHandle,
-) -> libc::c_int;
-type PamAuthFn = unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> libc::c_int;
-type PamEndFn = unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> libc::c_int;
-type PamStrerrFn = unsafe extern "C" fn(*mut PamHandle, libc::c_int) -> *const libc::c_char;
-
-struct PamApi {
-    /// Kept resident for the lifetime of the process — never `dlclose`d so PAM modules
-    /// with thread-local destructors cannot segfault after returning.
-    _lib: libloading::Library,
-    pam_start: PamStartFn,
-    pam_authenticate: PamAuthFn,
-    pam_acct_mgmt: PamAuthFn,
-    pam_end: PamEndFn,
-    pam_strerror: Option<PamStrerrFn>,
-}
-
-// SAFETY: `PamApi` holds a resident `dlopen` handle and resolved C function pointers.
-unsafe impl Send for PamApi {}
-unsafe impl Sync for PamApi {}
-
-fn pam_api() -> Result<&'static PamApi, String> {
-    static PAM: std::sync::OnceLock<Result<PamApi, String>> = std::sync::OnceLock::new();
-    match PAM.get_or_init(|| unsafe {
-        let lib = libloading::Library::new("libpam.so.0")
-            .or_else(|_| libloading::Library::new("/lib/aarch64-linux-gnu/libpam.so.0"))
-            .or_else(|_| libloading::Library::new("/lib/x86_64-linux-gnu/libpam.so.0"))
-            .map_err(|e| format!("无法加载 libpam.so.0: {e}"))?;
-        let pam_start: PamStartFn = *lib
-            .get::<PamStartFn>(b"pam_start\0")
-            .map_err(|e| e.to_string())?;
-        let pam_authenticate: PamAuthFn = *lib
-            .get::<PamAuthFn>(b"pam_authenticate\0")
-            .map_err(|e| e.to_string())?;
-        let pam_acct_mgmt: PamAuthFn = *lib
-            .get::<PamAuthFn>(b"pam_acct_mgmt\0")
-            .map_err(|e| e.to_string())?;
-        let pam_end: PamEndFn = *lib
-            .get::<PamEndFn>(b"pam_end\0")
-            .map_err(|e| e.to_string())?;
-        let pam_strerror: Option<PamStrerrFn> = lib
-            .get::<PamStrerrFn>(b"pam_strerror\0")
-            .ok()
-            .map(|s| *s);
-        Ok(PamApi {
-            _lib: lib,
-            pam_start,
-            pam_authenticate,
-            pam_acct_mgmt,
-            pam_end,
-            pam_strerror,
-        })
-    }) {
-        Ok(api) => Ok(api),
-        Err(e) => Err(e.clone()),
-    }
-}
-
-/// Authenticate `username` + `password` against standard Linux PAM (`login` stack -> `pam_unix.so` / `unix_chkpwd`),
-/// followed by `pam_acct_mgmt` account validity verification.
+/// Authenticate `username` + `password` via Linux-PAM's official upstream `unix_chkpwd`
+/// (zero `dlopen("libpam.so.0")`, zero `unsafe` C conversation callbacks, zero `pam_faillock` DoS).
 pub fn verify_pam_password(username: &str, password: &str) -> Result<(), String> {
-    let c_service = CString::new("login").map_err(|e| e.to_string())?;
-    let c_user = CString::new(username).map_err(|e| e.to_string())?;
-    let c_pass = CString::new(password).map_err(|_| "密码包含非法空字符".to_string())?;
+    tb520fu_sys::system_info::verify_current_user_password_unix_chkpwd(username, password)
+}
 
-    let api = pam_api()?;
-    let res = unsafe {
-        let conv = PamConv {
-            conv: pam_conv_cb,
-            appdata_ptr: (&c_pass as *const CString) as *mut libc::c_void,
-        };
-        let mut pamh: *mut PamHandle = std::ptr::null_mut();
-        let rc_start = (api.pam_start)(c_service.as_ptr(), c_user.as_ptr(), &conv, &mut pamh);
-        if rc_start != PAM_SUCCESS || pamh.is_null() {
-            Err(format!("PAM 初始化失败 ({rc_start})"))
-        } else {
-            let rc_auth = (api.pam_authenticate)(pamh, 0);
-            let rc_final = if rc_auth == PAM_SUCCESS {
-                (api.pam_acct_mgmt)(pamh, 0)
-            } else {
-                rc_auth
-            };
-            let err_msg = if rc_final != PAM_SUCCESS {
-                let detail = api
-                    .pam_strerror
-                    .map(|f| f(pamh, rc_final))
-                    .filter(|p| !p.is_null())
-                    .map(|p| CStr::from_ptr(p).to_string_lossy().into_owned())
-                    .unwrap_or_else(|| format!("code {rc_final}"));
-                Some(detail)
-            } else {
-                None
-            };
-            let _ = (api.pam_end)(pamh, rc_final);
-
-            if let Some(_detail) = err_msg {
-                Err("密码错误，请重试".into())
-            } else {
-                Ok(())
-            }
-        }
-    };
-
-    let mut pw_bytes = c_pass.into_bytes_with_nul();
-    zeroize_bytes(&mut pw_bytes);
-    res
+fn is_greeter_system_account(name: &str) -> bool {
+    matches!(name, "_greetd" | "greeter" | "nobody")
 }
 
 /// Detect current desktop username from kernel UID (`getpwuid_r(getuid())`) FIRST,
-/// never trusting `$USER` over the real process UID for PAM session locking.
+/// never trusting `$USER` over the real process UID for session locking.
 pub fn current_username() -> String {
     let uid = unsafe { libc::getuid() };
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
@@ -231,15 +42,16 @@ pub fn current_username() -> String {
             let s = unsafe { CStr::from_ptr(pwd.pw_name) }
                 .to_string_lossy()
                 .into_owned();
-            if !s.is_empty() && s != "_greetd" {
+            if !s.is_empty() && !is_greeter_system_account(&s) {
                 return s;
             }
         }
         break;
     }
     if let Ok(u) = std::env::var("USER") {
-        if !u.trim().is_empty() && u != "_greetd" {
-            return u;
+        let trimmed = u.trim();
+        if !trimmed.is_empty() && !is_greeter_system_account(trimmed) {
+            return trimmed.to_string();
         }
     }
     discover_default_login_user()
@@ -262,7 +74,7 @@ pub fn parse_default_login_user_from_passwd(contents: &str) -> Option<String> {
         let _gecos = cols.next();
         let _home = cols.next();
         let shell = cols.next().unwrap_or("");
-        if name.is_empty() || name == "_greetd" || name == "nobody" {
+        if name.is_empty() || is_greeter_system_account(name) {
             continue;
         }
         let Ok(uid) = uid_str.parse::<u32>() else {
@@ -324,28 +136,37 @@ enum GreetdResp {
 }
 
 fn greetd_send(stream: &mut UnixStream, req: &GreetdReq<'_>) -> Result<GreetdResp, String> {
-    let payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
-    let len = (payload.len() as u32).to_ne_bytes();
-    stream.write_all(&len).map_err(|e| format!("greetd 写入失败: {e}"))?;
-    stream
-        .write_all(&payload)
-        .map_err(|e| format!("greetd 写入失败: {e}"))?;
-    stream.flush().ok();
+    let mut payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<GreetdResp, String> {
+        let len = (payload.len() as u32).to_ne_bytes();
+        stream.write_all(&len).map_err(|e| format!("greetd 写入失败: {e}"))?;
+        stream
+            .write_all(&payload)
+            .map_err(|e| format!("greetd 写入失败: {e}"))?;
+        stream.flush().ok();
 
-    let mut rlen_buf = [0u8; 4];
-    stream
-        .read_exact(&mut rlen_buf)
-        .map_err(|e| format!("greetd 读取失败: {e}"))?;
-    let rlen = u32::from_ne_bytes(rlen_buf) as usize;
-    if rlen > 1024 * 1024 {
-        return Err("greetd 响应异常过大".into());
-    }
-    let mut rbuf = vec![0u8; rlen];
-    stream
-        .read_exact(&mut rbuf)
-        .map_err(|e| format!("greetd 读取负载失败: {e}"))?;
-    serde_json::from_slice(&rbuf).map_err(|e| format!("greetd JSON 解析失败: {e}"))
+        let mut rlen_buf = [0u8; 4];
+        stream
+            .read_exact(&mut rlen_buf)
+            .map_err(|e| format!("greetd 读取失败: {e}"))?;
+        let rlen = u32::from_ne_bytes(rlen_buf) as usize;
+        if rlen > 1024 * 1024 {
+            return Err("greetd 响应异常过大".into());
+        }
+        let mut rbuf = vec![0u8; rlen];
+        stream
+            .read_exact(&mut rbuf)
+            .map_err(|e| format!("greetd 读取负载失败: {e}"))?;
+        serde_json::from_slice(&rbuf).map_err(|e| format!("greetd JSON 解析失败: {e}"))
+    })();
+    // Scrub the serialized payload (contains the plaintext password for AuthMessage responses)
+    // on both success and every error path before the heap buffer is freed.
+    zeroize_bytes(&mut payload);
+    result
 }
+
+/// Hard cap on `AuthMessage` round-trips so a broken/malicious greetd cannot loop forever.
+const GREETD_MAX_AUTH_ROUNDS: usize = 8;
 
 /// Authenticate `username` + `password` with `greetd` over `$GREETD_SOCK` and start `session_cmd`!
 pub fn greetd_login(
@@ -355,17 +176,32 @@ pub fn greetd_login(
 ) -> Result<(), String> {
     let sock_path =
         std::env::var("GREETD_SOCK").map_err(|_| "未检测到 GREETD_SOCK 环境变量".to_string())?;
+    greetd_login_at(&sock_path, username, password, session_cmd)
+}
+
+fn greetd_login_at(
+    sock_path: &str,
+    username: &str,
+    password: &str,
+    session_cmd: &[String],
+) -> Result<(), String> {
     let mut stream =
-        UnixStream::connect(&sock_path).map_err(|e| format!("连接 GREETD_SOCK 失败: {e}"))?;
+        UnixStream::connect(sock_path).map_err(|e| format!("连接 GREETD_SOCK 失败: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let mut resp = greetd_send(&mut stream, &GreetdReq::CreateSession { username })?;
+    let mut auth_rounds = 0usize;
     loop {
         match resp {
             GreetdResp::AuthMessage {
                 auth_message_type, ..
             } => {
+                auth_rounds += 1;
+                if auth_rounds > GREETD_MAX_AUTH_ROUNDS {
+                    let _ = greetd_send(&mut stream, &GreetdReq::CancelSession);
+                    return Err("greetd 认证轮次超限".into());
+                }
                 // Only transmit the secret password to `"secret"` prompts; never leak it into `"visible"` prompts.
                 let answer = match auth_message_type.as_str() {
                     "secret" => Some(password),
@@ -429,4 +265,84 @@ bob:x:1001:1001:Bob:/home/bob:/bin/bash
             None
         );
     }
+
+    #[test]
+    fn greetd_login_caps_infinite_auth_messages_and_cancels_session() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        fn send_resp(stream: &mut UnixStream, json: &str) {
+            let bytes = json.as_bytes();
+            stream
+                .write_all(&(bytes.len() as u32).to_ne_bytes())
+                .unwrap();
+            stream.write_all(bytes).unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!("tb520fu-greetd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("greetd.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let counts = Arc::new(Mutex::new((0usize, 0usize, 0usize))); // auth_req, cancel, post
+        let counts_srv = counts.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            for _ in 0..64 {
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).is_err() {
+                    break;
+                }
+                let len = u32::from_ne_bytes(len_buf) as usize;
+                let mut buf = vec![0u8; len];
+                if stream.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                let req: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+                match req.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                    "create_session" => {
+                        counts_srv.lock().unwrap().0 += 1;
+                        send_resp(
+                            &mut stream,
+                            r#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password:"}"#,
+                        );
+                    }
+                    "post_auth_message_response" => {
+                        counts_srv.lock().unwrap().2 += 1;
+                        // Never send Success: keep prompting forever like a broken server.
+                        send_resp(
+                            &mut stream,
+                            r#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password:"}"#,
+                        );
+                    }
+                    "cancel_session" => {
+                        counts_srv.lock().unwrap().1 += 1;
+                        send_resp(&mut stream, r#"{"type":"success"}"#);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let res = greetd_login_at(
+            sock.to_str().unwrap(),
+            "alice",
+            "hunter2",
+            &["/bin/true".into()],
+        );
+        assert!(res.is_err(), "infinite AuthMessage loop must be capped");
+        let _ = server.join();
+        let (auth_req, cancel, post) = *counts.lock().unwrap();
+        assert_eq!(auth_req, 1);
+        assert_eq!(cancel, 1, "client must send CancelSession on limit");
+        assert_eq!(
+            post, GREETD_MAX_AUTH_ROUNDS,
+            "client must stop posting passwords at the round cap"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

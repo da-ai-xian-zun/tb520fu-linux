@@ -6,6 +6,7 @@ ConditionUser=!@system
 
 [Service]
 Type=simple
+Slice=background.slice
 ExecStart=/usr/local/bin/tb520fu-clipd --peer 10.52.0.2:4243 --allow-ip 10.52.0.2
 Restart=on-failure
 RestartSec=2

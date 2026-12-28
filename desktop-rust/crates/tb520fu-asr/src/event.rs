@@ -85,6 +85,64 @@ impl AsrErrorMsg {
     }
 }
 
+pub const MAX_ASR_LINE_BYTES: usize = 16 * 1024;
+
+/// Canonical decoded client message shared by `tb520fu-osk` and `tb520fu-shell` live captions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AsrClientMsg {
+    Partial { text: String, seq: u64 },
+    Final { text: String, seq: u64 },
+    State { running: bool, source: String },
+    Error(String),
+    ConnectFailed(String),
+    Disconnected,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireEnvelope {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
+    running: bool,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    msg: String,
+}
+
+/// Single-source parser for JSON wire lines emitted by `tb520fu-asr` over Unix domain socket.
+pub fn parse_wire_line(line: &str) -> Option<AsrClientMsg> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let env: WireEnvelope = serde_json::from_str(trimmed).ok()?;
+    match env.kind.as_str() {
+        "partial" => Some(AsrClientMsg::Partial {
+            text: env.text,
+            seq: env.seq,
+        }),
+        "final" => Some(AsrClientMsg::Final {
+            text: env.text,
+            seq: env.seq,
+        }),
+        "state" => Some(AsrClientMsg::State {
+            running: env.running,
+            source: env.source,
+        }),
+        "error" => Some(AsrClientMsg::Error(if env.msg.is_empty() {
+            "ASR error".into()
+        } else {
+            env.msg
+        })),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

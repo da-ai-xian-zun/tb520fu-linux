@@ -18,7 +18,6 @@ wayland-protocols.workspace = true
 wayland-protocols-wlr.workspace = true
 wayland-protocols-misc.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 
 [build-dependencies]
 naga = { version = "23", default-features = false, features = ["wgsl-in", "spv-out"] }

@@ -14,6 +14,10 @@ const BAT_DIR: &str = "/sys/class/power_supply/qcom-battmgr-bat";
 const USB_DIR: &str = "/sys/class/power_supply/qcom-battmgr-usb";
 const UCSI_USB_DIR: &str = "/sys/class/power_supply/ucsi-source-psy-pmic_glink.ucsi.01";
 const BACKLIGHT_DIR: &str = "/sys/class/backlight/ktz8866-backlight";
+/// `spmi-adc5-gen3` PMIC ADC exposing 15 on-board NTC/die temperature channels.
+pub const IIO_ADC_DIR: &str = "/sys/bus/iio/devices/iio:device0";
+/// World-readable thermal guard state published by `tb520fu-safetyd`.
+pub const THERMAL_STATE_PATH: &str = "/run/tb520fu-safetyd/thermal-state.json";
 const PEN_QI_DIR: &str = "/sys/class/power_supply/lenovo-pen";
 
 fn default_max_hbm() -> u8 {
@@ -73,6 +77,45 @@ pub struct DaemonStatus {
     pub pen_action_seq: u64,
     #[serde(default)]
     pub pen_action_code: u16,
+    /// Active Dolby sound-field profile (`landscape-music`, `portrait-movie`, ...).
+    #[serde(default)]
+    pub field_profile: Option<String>,
+    /// Dual-tone lamp request (0..=100 %) from `tb520fu-safetyd` (`white:flash-1` +
+    /// `yellow:flash-0`).
+    #[serde(default)]
+    pub lamp_level_pct: u8,
+    /// Requested lamp colour temperature in Kelvin (default 5000 K = B2 D50).
+    #[serde(default = "default_lamp_cct_k")]
+    pub lamp_cct_k: u16,
+    /// Applied duty pair written to sysfs (0..=255).
+    #[serde(default)]
+    pub lamp_cool: u8,
+    #[serde(default)]
+    pub lamp_warm: u8,
+    /// Thermal derate cap currently applied (100 / 50 / 0).
+    #[serde(default = "default_lamp_cap_pct")]
+    pub lamp_cap_pct: u8,
+    /// Flash NTC latch state (`nominal` / `warning` / `critical` / `sensor_fault`).
+    #[serde(default = "default_flash_state")]
+    pub flash_state: String,
+    /// Last `pm8550_cam_flash_therm` reading in degrees Celsius, if sampled.
+    #[serde(default)]
+    pub flash_temp_c: Option<f64>,
+    /// True while a pre-flash / main pulse is in flight.
+    #[serde(default)]
+    pub preflash_active: bool,
+}
+
+fn default_lamp_cct_k() -> u16 {
+    5000
+}
+
+fn default_lamp_cap_pct() -> u8 {
+    100
+}
+
+fn default_flash_state() -> String {
+    "nominal".into()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -118,6 +161,29 @@ enum DaemonReq<'a> {
     SetHighRefresh { enabled: bool },
     SetPowerProfile { profile: &'a str },
     RebootAndroid,
+    #[serde(rename = "set_field_profile")]
+    SetFieldProfile {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        orientation: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scene: Option<&'a str>,
+    },
+    SetLamp {
+        brightness_pct: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cct_k: Option<u16>,
+    },
+    Preflash {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preflash_ms: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        main_ms: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cct_k: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        brightness_pct: Option<u8>,
+    },
+    CancelPreflash,
 }
 
 fn send_req(req: &DaemonReq<'_>) -> Result<DaemonStatus, String> {
@@ -252,12 +318,91 @@ pub fn set_power_profile(profile: &str) -> Result<DaemonStatus, String> {
     send_req(&DaemonReq::SetPowerProfile { profile: norm })
 }
 
+/// Ask `tb520fu-tuned` to hot-switch the Dolby sound-field profile (C2).  The daemon
+/// resolves `orientation`/`scene` into a fixed manifest profile, writes a zero-pop
+/// control-ramp plan under `/run/tb520fu-audio-field/` and reports the new profile back.
+pub fn set_field_profile(
+    orientation: Option<&str>,
+    scene: Option<&str>,
+) -> Result<DaemonStatus, String> {
+    send_req(&DaemonReq::SetFieldProfile { orientation, scene })
+}
+
 pub fn set_high_refresh(enabled: bool) -> Result<DaemonStatus, String> {
     send_req(&DaemonReq::SetHighRefresh { enabled })
 }
 
 pub fn reboot_android() -> Result<DaemonStatus, String> {
     send_req(&DaemonReq::RebootAndroid)
+}
+
+/// Dual-tone lamp control: total brightness 0..=100 % plus optional Kelvin CCT
+/// (clamped 1500..=10000 K; `None` keeps the daemon's current CCT). `0 %` turns the lamp off.
+pub fn set_lamp(brightness_pct: u8, cct_k: Option<u16>) -> Result<DaemonStatus, String> {
+    send_req(&DaemonReq::SetLamp {
+        brightness_pct: brightness_pct.min(100),
+        cct_k: cct_k.map(|k| k.clamp(1500, 10000)),
+    })
+}
+
+/// Fast pooled-socket dual-tone lamp update for slider drags in settings/control centre.
+pub fn set_lamp_fast(brightness_pct: u8, cct_k: Option<u16>) {
+    let p = brightness_pct.min(100);
+    match cct_k.map(|k| k.clamp(1500, 10000)) {
+        Some(k) => {
+            let _ = call_json(&format!(
+                "{{\"cmd\":\"set_lamp\",\"brightness_pct\":{p},\"cct_k\":{k}}}"
+            ));
+        }
+        None => {
+            let _ = call_json(&format!(
+                "{{\"cmd\":\"set_lamp\",\"brightness_pct\":{p}}}"
+            ));
+        }
+    }
+}
+
+/// Camera/document-scan pre-flash interface: metering pulse + optional main pulse. Durations
+/// are clamped server-side (pre-flash <= 300 ms, main <= 200 ms) and the daemon applies the
+/// `pm8550_cam_flash_therm` thermal cap; the lamp returns to its steady level afterwards.
+pub fn preflash(
+    preflash_ms: Option<u16>,
+    main_ms: Option<u16>,
+    cct_k: Option<u16>,
+    brightness_pct: Option<u8>,
+) -> Result<DaemonStatus, String> {
+    send_req(&DaemonReq::Preflash {
+        preflash_ms,
+        main_ms,
+        cct_k: cct_k.map(|k| k.clamp(1500, 10000)),
+        brightness_pct: brightness_pct.map(|p| p.min(100)),
+    })
+}
+
+/// Fire-and-forget pre-flash for camera HAL / document-scan callers (pooled socket).
+pub fn preflash_fast(preflash_ms: u16, cct_k: u16, brightness_pct: u8) {
+    let _ = call_json(&format!(
+        "{{\"cmd\":\"preflash\",\"preflash_ms\":{},\"cct_k\":{},\"brightness_pct\":{}}}",
+        preflash_ms.min(300),
+        cct_k.clamp(1500, 10000),
+        brightness_pct.min(100)
+    ));
+}
+
+/// Pre-flash at the lamp's current CCT and level (daemon defaults: 150 ms pre-flash +
+/// 60 ms main pulse), for document-scan / camera UI buttons that do not carry a CCT.
+pub fn preflash_current_fast() {
+    let _ = call_json("{\"cmd\":\"preflash\",\"preflash_ms\":150}");
+}
+
+/// Cancel an in-flight pre-flash immediately (typed request; restores the steady lamp).
+pub fn cancel_preflash() -> Result<DaemonStatus, String> {
+    send_req(&DaemonReq::CancelPreflash)
+}
+
+/// Cancel an in-flight pre-flash immediately (cuts the lamp unless a steady level is set).
+pub fn cancel_preflash_fast() {
+    let _ = call_json("{\"cmd\":\"cancel_preflash\"}");
 }
 
 /// Fast pooled-socket status query (`350ms` timeout, reuses persistent UnixStream).
@@ -401,6 +546,14 @@ pub fn compute_bat_charging(
     if !usb_online {
         return false;
     }
+    // A weak source (e.g. a PC SDP port capped at 100 mA) still makes the charger report
+    // `"Charging"` while the cell is net-discharging. Trust the measured current over the
+    // status string: below −50 mA the pack is delivering energy, not absorbing it. This is
+    // what made the top bar render `+1.8W` (looked like input wattage) while the battery was
+    // actually draining.
+    if current_ua.is_some_and(|ua| ua < -50_000) {
+        return false;
+    }
     if charge_limit > 0 && charge_limit < 100 {
         if bat_pct >= charge_limit {
             return false;
@@ -423,6 +576,11 @@ pub fn compute_bypass_active(
     current_ua: Option<i64>,
 ) -> bool {
     if !usb_online || charge_limit == 0 || charge_limit >= 100 {
+        return false;
+    }
+    // Net-discharging means the external supply cannot carry the load, which is the opposite of
+    // bypass: the adapter is not powering the system directly, the cell is.
+    if current_ua.is_some_and(|ua| ua < -50_000) {
         return false;
     }
     if bat_pct >= charge_limit {
@@ -600,6 +758,177 @@ pub fn read_thermal_snapshot() -> ThermalSnapshot {
     read_thermal_zones_from_dir(
         Path::new("/sys/class/thermal"),
         Some(Path::new(&bat_temp_file)),
+    )
+}
+
+/// Board-level NTC observability for the settings power/health page: the five guarded probes
+/// (`pm8550b_usb1_conn_therm`, `pm8550b_ufs_therm`, `pm8550_quiet_therm`,
+/// `pm8550_cam_flash_therm`, `pm8550_wlan_therm`), the PMIC die temperatures, every channel the
+/// IIO device exposes, and the guard latches published by `tb520fu-safetyd`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BoardThermalSnapshot {
+    pub usb_conn_c: Option<f32>,
+    pub ufs_c: Option<f32>,
+    pub skin_c: Option<f32>,
+    pub flash_c: Option<f32>,
+    pub wlan_c: Option<f32>,
+    pub charger_die_c: Option<f32>,
+    pub pmic_die_c: Option<f32>,
+    pub channels: Vec<(String, f32)>,
+    /// True when `tb520fu-safetyd` published a guard report (`thermal-state.json`).
+    pub guard_online: bool,
+    pub usb_conn_state: String,
+    pub flash_state: String,
+    pub skin_state: String,
+    pub ufs_state: String,
+    pub wlan_state: String,
+    pub charge_blocked: bool,
+    pub torch_cap_pct: u8,
+    pub hbm_cap: u8,
+    pub alert: Option<String>,
+}
+
+pub const PROBE_LABEL_USB_CONN: &str = "pm8550b_usb1_conn_therm";
+pub const PROBE_LABEL_UFS: &str = "pm8550b_ufs_therm";
+pub const PROBE_LABEL_SKIN: &str = "pm8550_quiet_therm";
+pub const PROBE_LABEL_FLASH: &str = "pm8550_cam_flash_therm";
+pub const PROBE_LABEL_WLAN: &str = "pm8550_wlan_therm";
+const PROBE_LABEL_DIE_PM8550: &str = "pm8550_die_temp";
+const PROBE_LABEL_DIE_PM8550B: &str = "pm8550b_die_temp";
+const PROBE_LABEL_FAST_CHG: &str = "pm8550_fast_chg_therm";
+
+fn default_torch_cap_pct() -> u8 {
+    100
+}
+
+fn default_hbm_cap() -> u8 {
+    2
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct SafetydThermalState {
+    #[serde(default)]
+    usb_conn_state: String,
+    #[serde(default)]
+    flash_state: String,
+    #[serde(default)]
+    skin_state: String,
+    #[serde(default)]
+    ufs_state: String,
+    #[serde(default)]
+    wlan_state: String,
+    #[serde(default)]
+    charge_blocked: bool,
+    #[serde(default = "default_torch_cap_pct")]
+    torch_cap_pct: u8,
+    #[serde(default = "default_hbm_cap")]
+    hbm_cap: u8,
+    #[serde(default)]
+    alert: Option<String>,
+}
+
+/// Parse one IIO `in_tempN_input` millidegree-Celsius value into °C (0.1 resolution).
+/// Out-of-range (`-40..=150 °C`) and unparseable strings are rejected.
+pub fn parse_iio_temp_c(raw: &str) -> Option<f32> {
+    let mc: i64 = raw.trim().parse().ok()?;
+    let c = (mc as f64) * 0.001;
+    if (-40.0..=150.0).contains(&c) {
+        Some(((c * 10.0).round() * 0.1) as f32)
+    } else {
+        None
+    }
+}
+
+/// Read all labelled `in_temp*_input` channels under an IIO device dir, sorted by label.
+pub fn read_iio_temps_from_dir(dir: &Path) -> Vec<(String, f32)> {
+    let mut out: Vec<(String, f32)> = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let fname = e.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        let Some(stem) = name.strip_suffix("_input") else {
+            continue;
+        };
+        if !stem.starts_with("in_temp") {
+            continue;
+        }
+        let label = fs::read_to_string(dir.join(format!("{stem}_label")))
+            .ok()
+            .or_else(|| fs::read_to_string(dir.join(format!("{stem}_name"))).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| stem.to_string());
+        let raw = fs::read_to_string(e.path()).unwrap_or_default();
+        if let Some(t) = parse_iio_temp_c(&raw) {
+            out.push((label, t));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn read_safetyd_thermal_state(path: &Path) -> Option<SafetydThermalState> {
+    let s = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<SafetydThermalState>(&s).ok()
+}
+
+/// Assemble the board thermal snapshot from an explicit IIO dir / state path (testable offline).
+pub fn read_board_thermal_snapshot_from(
+    iio_dir: &Path,
+    state_path: Option<&Path>,
+) -> BoardThermalSnapshot {
+    let channels = read_iio_temps_from_dir(iio_dir);
+    let pick = |label: &str| -> Option<f32> {
+        channels
+            .iter()
+            .find(|(l, _)| l == label)
+            .map(|(_, t)| *t)
+    };
+    let die_max = [PROBE_LABEL_DIE_PM8550, PROBE_LABEL_DIE_PM8550B]
+        .iter()
+        .filter_map(|l| pick(l))
+        .fold(None::<f32>, |acc, t| Some(acc.map_or(t, |a| a.max(t))));
+    let mut snap = BoardThermalSnapshot {
+        usb_conn_c: pick(PROBE_LABEL_USB_CONN),
+        ufs_c: pick(PROBE_LABEL_UFS),
+        skin_c: pick(PROBE_LABEL_SKIN),
+        flash_c: pick(PROBE_LABEL_FLASH),
+        wlan_c: pick(PROBE_LABEL_WLAN),
+        charger_die_c: pick(PROBE_LABEL_FAST_CHG),
+        pmic_die_c: die_max,
+        channels,
+        guard_online: false,
+        usb_conn_state: String::new(),
+        flash_state: String::new(),
+        skin_state: String::new(),
+        ufs_state: String::new(),
+        wlan_state: String::new(),
+        charge_blocked: false,
+        torch_cap_pct: default_torch_cap_pct(),
+        hbm_cap: default_hbm_cap(),
+        alert: None,
+    };
+    if let Some(st) = state_path.and_then(read_safetyd_thermal_state) {
+        snap.guard_online = true;
+        snap.usb_conn_state = st.usb_conn_state;
+        snap.flash_state = st.flash_state;
+        snap.skin_state = st.skin_state;
+        snap.ufs_state = st.ufs_state;
+        snap.wlan_state = st.wlan_state;
+        snap.charge_blocked = st.charge_blocked;
+        snap.torch_cap_pct = st.torch_cap_pct.min(100);
+        snap.hbm_cap = st.hbm_cap.min(2);
+        snap.alert = st.alert;
+    }
+    snap
+}
+
+pub fn read_board_thermal_snapshot() -> BoardThermalSnapshot {
+    read_board_thermal_snapshot_from(
+        Path::new(IIO_ADC_DIR),
+        Some(Path::new(THERMAL_STATE_PATH)),
     )
 }
 
@@ -805,6 +1134,14 @@ mod tests {
         assert!(compute_bat_charging("Charging", true, 50, 0, Some(2_000_000)));
         assert!(!compute_bypass_active(true, 50, 0, Some(2_000_000)));
         assert!(!compute_bypass_active(true, 88, 90, Some(-1_500_000)));
+
+        // 构造样例：弱供电（电脑 SDP 口限流 100 mA）时 charger 仍报 "Charging"，但电池净放电
+        // —— 旧逻辑会报充电并画出 +1.8W 的假输入功率，实际电量在掉
+        assert!(!compute_bat_charging("Charging", true, 44, 90, Some(-464_000)));
+        assert!(!compute_bypass_active(true, 44, 90, Some(-464_000)));
+        // ±50 mA 噪声带内维持原有滞回行为不变
+        assert!(compute_bat_charging("Charging", true, 78, 90, Some(-40_000)));
+        assert!(!compute_bypass_active(true, 78, 90, Some(-40_000)));
     }
 
     #[test]
@@ -925,5 +1262,108 @@ mod tests {
         assert_eq!(th.thermal_throttled, Some(true));
         assert!(parse_millideg_temp_c("250000").is_none());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn board_thermal_snapshot_reads_iio_labels_and_safetyd_state() {
+        assert_eq!(parse_iio_temp_c("37600\n"), Some(37.6));
+        assert_eq!(parse_iio_temp_c("-10500"), Some(-10.5));
+        assert_eq!(parse_iio_temp_c("250000"), None);
+        assert_eq!(parse_iio_temp_c("bogus"), None);
+
+        let tmp = std::env::temp_dir().join(format!("tb520fu_board_therm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let iio = tmp.join("iio");
+        fs::create_dir_all(&iio).unwrap();
+        for (stem, label, val) in [
+            ("in_temp747", PROBE_LABEL_USB_CONN, "36800"),
+            ("in_temp74b", PROBE_LABEL_UFS, "41200"),
+            ("in_temp14b", PROBE_LABEL_SKIN, "39500"),
+            ("in_temp145", PROBE_LABEL_FLASH, "31000"),
+            ("in_temp146", PROBE_LABEL_WLAN, "42000"),
+            ("in_temp103", PROBE_LABEL_DIE_PM8550, "40100"),
+            ("in_temp703", PROBE_LABEL_DIE_PM8550B, "42300"),
+            ("in_temp14d", PROBE_LABEL_FAST_CHG, "44500"),
+        ] {
+            fs::write(iio.join(format!("{stem}_input")), format!("{val}\n")).unwrap();
+            fs::write(iio.join(format!("{stem}_label")), format!("{label}\n")).unwrap();
+        }
+        // Corrupt channel is skipped, never fatal.
+        fs::write(iio.join("in_temp999_input"), "garbage\n").unwrap();
+        fs::write(iio.join("in_temp999_label"), "pm8550_broken\n").unwrap();
+
+        // Without the safetyd state file the raw temperatures still render.
+        let raw = read_board_thermal_snapshot_from(&iio, None);
+        assert_eq!(raw.usb_conn_c, Some(36.8));
+        assert_eq!(raw.ufs_c, Some(41.2));
+        assert_eq!(raw.skin_c, Some(39.5));
+        assert_eq!(raw.flash_c, Some(31.0));
+        assert_eq!(raw.wlan_c, Some(42.0));
+        assert_eq!(raw.charger_die_c, Some(44.5));
+        assert_eq!(raw.pmic_die_c, Some(42.3));
+        assert_eq!(raw.channels.len(), 8);
+        assert!(!raw.guard_online && raw.torch_cap_pct == 100 && raw.hbm_cap == 2);
+        assert!(raw.alert.is_none() && !raw.charge_blocked);
+
+        // With a safetyd report the latches and alert flow through.
+        let state = tmp.join("thermal-state.json");
+        fs::write(
+            &state,
+            r#"{"usb_conn_c":60.0,"usb_conn_state":"critical","flash_c":46.0,"flash_state":"warning","skin_c":44.0,"skin_state":"critical","ufs_c":71.0,"ufs_state":"warning","wlan_c":45.0,"wlan_state":"nominal","charge_blocked":true,"torch_cap_pct":50,"hbm_cap":0,"alert":"USB-C 接口过热：已停止充电"}"#,
+        )
+        .unwrap();
+        let with_state = read_board_thermal_snapshot_from(&iio, Some(&state));
+        assert!(with_state.guard_online);
+        assert_eq!(with_state.usb_conn_state, "critical");
+        assert_eq!(with_state.ufs_state, "warning");
+        assert!(with_state.charge_blocked);
+        assert_eq!(with_state.torch_cap_pct, 50);
+        assert_eq!(with_state.hbm_cap, 0);
+        assert_eq!(with_state.alert.as_deref(), Some("USB-C 接口过热：已停止充电"));
+
+        // Corrupt / missing paths degrade to an empty snapshot.
+        fs::write(&state, "{broken").unwrap();
+        let bad = read_board_thermal_snapshot_from(&iio.join("nope"), Some(&state));
+        assert!(bad.channels.is_empty() && !bad.guard_online && bad.ufs_c.is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn daemon_status_lamp_fields_default_on_old_json_and_parse_new() {
+        let legacy = r#"{"ok":true,"autobright":false,"lux":0.0,"factor":1.0,"brightness_pct":50,"torch":false,"charge_limit":90,"pen_docked":false,"pen_tx":false,"pen_level":-1,"pen_iin_ma":0}"#;
+        let st: DaemonStatus = serde_json::from_str(legacy).unwrap();
+        assert_eq!(st.lamp_level_pct, 0);
+        assert_eq!(st.lamp_cct_k, 5000);
+        assert_eq!(st.lamp_cool, 0);
+        assert_eq!(st.lamp_warm, 0);
+        assert_eq!(st.lamp_cap_pct, 100);
+        assert_eq!(st.flash_state, "nominal");
+        assert!(!st.preflash_active);
+
+        let new = r#"{"ok":true,"autobright":false,"lux":0.0,"factor":1.0,"brightness_pct":50,"torch":true,"charge_limit":90,"pen_docked":false,"pen_tx":false,"pen_level":-1,"pen_iin_ma":0,"lamp_level_pct":80,"lamp_cct_k":4500,"lamp_cool":110,"lamp_warm":94,"lamp_cap_pct":50,"flash_state":"warning","preflash_active":true}"#;
+        let st: DaemonStatus = serde_json::from_str(new).unwrap();
+        assert_eq!(st.lamp_level_pct, 80);
+        assert_eq!(st.lamp_cct_k, 4500);
+        assert_eq!((st.lamp_cool, st.lamp_warm), (110, 94));
+        assert_eq!(st.lamp_cap_pct, 50);
+        assert_eq!(st.flash_state, "warning");
+        assert!(st.preflash_active);
+
+        // Wire compatibility: request JSON matches the daemon's `DaemonReq` shapes.
+        let lamp = serde_json::to_string(&DaemonReq::SetLamp {
+            brightness_pct: 60,
+            cct_k: Some(4200),
+        })
+        .unwrap();
+        assert_eq!(lamp, r#"{"cmd":"set_lamp","brightness_pct":60,"cct_k":4200}"#);
+        let pf = serde_json::to_string(&DaemonReq::Preflash {
+            preflash_ms: Some(150),
+            main_ms: None,
+            cct_k: Some(5000),
+            brightness_pct: None,
+        })
+        .unwrap();
+        assert!(!pf.contains("main_ms"), "{pf}");
+        assert!(pf.contains("\"cmd\":\"preflash\""));
     }
 }

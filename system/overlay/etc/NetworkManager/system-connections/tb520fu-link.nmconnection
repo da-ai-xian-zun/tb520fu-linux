@@ -14,6 +14,7 @@ method=manual
 never-default=true
 
 [ipv6]
-method=disabled
+addr-gen-mode=stable-privacy
+method=link-local
 
 [proxy]

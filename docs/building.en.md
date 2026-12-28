@@ -9,7 +9,7 @@ The build scripts in this repository were written for the maintainer's own setup
 Cross-compile the kernel and U-Boot on an x86_64 Linux host (Debian 13 recommended):
 
 ```bash
-sudo apt install gcc-aarch64-linux-gnu make bc flex bison libssl-dev python3 device-tree-compiler git fastboot
+sudo apt install gcc-aarch64-linux-gnu make bc xxd flex bison libssl-dev python3 device-tree-compiler git fastboot rustc rust-src bindgen clang libclang-dev
 ```
 
 Packing the boot image also requires AOSP's `mkbootimg`, `avbtool`, and the AOSP test key `testkey_rsa4096.pem` (found under `external/avb/test/data/` in an AOSP tree).
@@ -18,12 +18,12 @@ Niri and the camera stack are built natively inside Debian on the tablet.
 
 ## Kernel
 
-The kernel is based on upstream Linux `v7.3.6`:
+The kernel is based on upstream Linux `v7.4` (with mainline Rust Binder `CONFIG_ANDROID_BINDER_IPC_RUST=y` enabled):
 
 | Directory | Contents |
 |---|---|
-| [`kernel/patches/`](../kernel/patches/) | 11 subsystem topic patches (`0001`–`0011`, ~1.09 MiB; see [`kernel/patches/README.md`](../kernel/patches/README.md)) |
-| [`kernel/configs/`](../kernel/configs/) | Kernel config, currently `config-7.3.6-tb8` |
+| [`kernel/patches/`](../kernel/patches/) | 17 subsystem topic patches (`0001`–`0017`; see [`kernel/patches/README.md`](../kernel/patches/README.md)) |
+| [`kernel/configs/`](../kernel/configs/) | Kernel config, currently `config-7.4.0-tb12` |
 | [`kernel/initramfs/`](../kernel/initramfs/) | Built-in initramfs source |
 | [`kernel/scripts/`](../kernel/scripts/) | `set-bdaddr.sh` for patching the Bluetooth address into the DTB |
 | [`kernel/dts/`](../kernel/dts/), [`kernel/drivers/`](../kernel/drivers/) | Standalone copies of the device tree and key drivers for convenient reading (already included in the patches) |
@@ -31,10 +31,10 @@ The kernel is based on upstream Linux `v7.3.6`:
 Prepare the source tree:
 
 ```bash
-tar -xf linux-7.3.6.tar.xz && cd linux-7.3.6
-git init -q && git add -A && git commit -q -m "Linux 7.3.6"
+tar -xf linux-7.4.tar.xz && cd linux-7.4
+git init -q && git add -A && git commit -q -m "Linux 7.4"
 git am <repo>/kernel/patches/*.patch
-cp <repo>/kernel/configs/config-7.3.6-tb8 .config
+cp <repo>/kernel/configs/config-7.4.0-tb12 .config
 ```
 
 `CONFIG_INITRAMFS_SOURCE` in the kernel config points to `initramfs.cpio` at the root of the kernel tree; generate it from [`kernel/initramfs/`](../kernel/initramfs/) first.
@@ -106,7 +106,7 @@ Internal panel HDR also has to be enabled in the Niri config; see [Hardware Note
 
 ## Cameras
 
-[`camera/libcamera/build.sh`](../camera/libcamera/build.sh) runs as the desktop user on the tablet: it checks out a pinned upstream libcamera commit, applies patches, and installs into `/opt/libcamera-tb520fu`. It then rebuilds PipeWire's libcamera SPA plugin against the installed PipeWire version and points the user systemd unit at the new plugin without overwriting system packages. Hold the PipeWire package before running `apt upgrade` (or re-run this script afterward) so the SPA plugin ABI stays matched. Tuning files live in [`camera/tuning/`](../camera/tuning/).
+[`camera/libcamera/build.sh`](../camera/libcamera/build.sh) runs as the desktop user on the tablet: it checks out a pinned upstream libcamera commit, applies patches, and installs into `/opt/libcamera-tb520fu`. It then rebuilds PipeWire's libcamera SPA plugin against the installed PipeWire version and points the user systemd unit at the new plugin without overwriting system packages. Hold the PipeWire package before running `apt upgrade` (or re-run this script afterward) so the SPA plugin ABI stays matched. Tuning files default to [`camera/tuning-chromatix/`](../camera/tuning-chromatix/) (with the older non-LSC baseline kept in [`camera/tuning/`](../camera/tuning/)).
 
 ## Video Hardware Decoding
 
@@ -123,3 +123,5 @@ cargo build --release --target aarch64-unknown-linux-gnu
 Cross-builds link through `scripts/aarch64-linker.sh`; if arm64 system libraries are needed, place the sysroot at `.arm64-sysroot` in the repository root (or point `TB520FU_ARM64_SYSROOT_LIB` at its library directory). See [Desktop](desktop.en.md) for installation.
 
 `tb520fu-asr` loads `libsherpa-onnx-c-api.so` at runtime via `dlopen`, so building the workspace and running offline unit tests require no speech SDK at compile time. To enable on-device speech dictation on the tablet, run [`desktop-rust/crates/tb520fu-asr/scripts/fetch-model.sh`](../desktop-rust/crates/tb520fu-asr/scripts/fetch-model.sh) to download the model weights separately (no model binaries are stored in this repository).
+
+The same workspace also builds the side-by-side console `tb520fu-link-panel` (see [`desktop-rust/crates/tb520fu-link`](../desktop-rust/README.en.md)), which pairs with `tb520fu-clipd --mesh`; the installer does not install it, take it from the build output when needed.

@@ -1,0 +1,131 @@
+From 3ae5e9684a3c2165942ed7d26206557abf9fffa4 Mon Sep 17 00:00:00 2001
+From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 07:30:00 -0800
+Subject: [PATCH 14/16] arm64: setup: sync Gunyah RM capids from bootloader FDT
+
+Qualcomm's commercial EL2 Gunyah hypervisor (51/v1) randomizes the
+primary VM's message-queue C-Space capability IDs (and the unit-address
+suffix of /hypervisor/qcom,resource-manager-rpc@<tx_capid>) in ABL's
+runtime FDT on every cold boot.  A static built-in FDT therefore hits
+GH_ERROR_ARG_INVAL (1 / -EINVAL) on gh_hypercall_msgq_send() as soon as
+any subsequent boot generates a new 64-bit C-Space salt.
+
+Since U-Boot's androidboot passes ABL's untouched FDT in x0 and
+builtin_fdt_with_memory() already maps and validates it to splice
+/memory, also copy the live 16-byte reg (<tx_capid rx_capid>), optional
+3->4 cell GICv3 interrupts, qcom,free-irq-start, qcom,vmid, and node
+unit-address name into the built-in FDT's /hypervisor subnodes at early
+boot.
+---
+ arch/arm64/kernel/setup.c | 88 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 88 insertions(+)
+
+diff --git a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
+index 2007c6a9e..80d5d513a 100644
+--- a/arch/arm64/kernel/setup.c
++++ b/arch/arm64/kernel/setup.c
+@@ -172,6 +172,93 @@ static void __init smp_build_mpidr_hash(void)
+ #ifdef CONFIG_ARM64_BUILTIN_FDT
+ extern char __builtin_fdt[], __builtin_fdt_end[];
+ 
++/*
++ * Gunyah's EL2 Resource Manager randomizes the primary VM's message-queue
++ * capability IDs (and unit-address suffix) in ABL's runtime FDT on every cold
++ * boot.  When booting with a built-in FDT that carries a /hypervisor node,
++ * splice the live 16-byte reg (<tx_capid rx_capid>), optional 3->4 cell GICv3
++ * interrupts, qcom,free-irq-start, and qcom,vmid from the bootloader's FDT.
++ */
++static void __init builtin_fdt_sync_gunyah(void *fdt, const void *boot_fdt)
++{
++	int shyp, dhyp, sub, srm = -1, drm = -1, svm = -1, dvm = -1;
++	const void *sprop, *dprop;
++	const fdt32_t *sirq;
++	const char *sname;
++	int slen, dlen;
++
++	shyp = fdt_path_offset(boot_fdt, "/hypervisor");
++	dhyp = fdt_path_offset(fdt, "/hypervisor");
++	if (shyp < 0 || dhyp < 0)
++		return;
++
++	fdt_for_each_subnode(sub, boot_fdt, shyp) {
++		if (srm < 0 &&
++		    !fdt_node_check_compatible(boot_fdt, sub, "gunyah-resource-manager"))
++			srm = sub;
++		if (svm < 0 &&
++		    !fdt_node_check_compatible(boot_fdt, sub, "qcom,gunyah-vm-id"))
++			svm = sub;
++	}
++	fdt_for_each_subnode(sub, fdt, dhyp) {
++		if (drm < 0 &&
++		    !fdt_node_check_compatible(fdt, sub, "gunyah-resource-manager"))
++			drm = sub;
++		if (dvm < 0 &&
++		    !fdt_node_check_compatible(fdt, sub, "qcom,gunyah-vm-id"))
++			dvm = sub;
++	}
++
++	if (svm >= 0 && dvm >= 0) {
++		sprop = fdt_getprop(boot_fdt, svm, "qcom,vmid", &slen);
++		dprop = fdt_getprop(fdt, dvm, "qcom,vmid", &dlen);
++		if (sprop && dprop && slen == 4 && dlen == 4)
++			fdt_setprop_inplace(fdt, dvm, "qcom,vmid", sprop, 4);
++	}
++
++	if (srm < 0 || drm < 0)
++		return;
++
++	sprop = fdt_getprop(boot_fdt, srm, "reg", &slen);
++	dprop = fdt_getprop(fdt, drm, "reg", &dlen);
++	if (!sprop || !dprop || slen != 16 || dlen != 16) {
++		pr_warn("builtin FDT: Gunyah RM reg size mismatch (%d vs %d)\n",
++			slen, dlen);
++		return;
++	}
++	if (fdt_setprop_inplace(fdt, drm, "reg", sprop, 16)) {
++		pr_warn("builtin FDT: cannot write Gunyah RM reg\n");
++		return;
++	}
++
++	sprop = fdt_getprop(boot_fdt, srm, "qcom,free-irq-start", &slen);
++	dprop = fdt_getprop(fdt, drm, "qcom,free-irq-start", &dlen);
++	if (sprop && dprop && slen == 4 && dlen == 4)
++		fdt_setprop_inplace(fdt, drm, "qcom,free-irq-start", sprop, 4);
++
++	sirq = fdt_getprop(boot_fdt, srm, "interrupts", &slen);
++	dprop = fdt_getprop(fdt, drm, "interrupts", &dlen);
++	if (sirq && dprop && slen == 24 && dlen == 32) {
++		fdt32_t irqs4[8] = {
++			sirq[0], sirq[1],
++			cpu_to_fdt32(fdt32_to_cpu(sirq[2]) & 0xf), cpu_to_fdt32(0),
++			sirq[3], sirq[4],
++			cpu_to_fdt32(fdt32_to_cpu(sirq[5]) & 0xf), cpu_to_fdt32(0),
++		};
++
++		fdt_setprop_inplace(fdt, drm, "interrupts", irqs4, sizeof(irqs4));
++	} else if (sirq && dprop && slen == 32 && dlen == 32) {
++		fdt_setprop_inplace(fdt, drm, "interrupts", sirq, 32);
++	}
++
++	sname = fdt_get_name(boot_fdt, srm, NULL);
++	if (sname)
++		fdt_set_name(fdt, drm, sname);
++
++	pr_info("builtin FDT: took Gunyah RM capids from the bootloader (%d bytes of reg)\n",
++		16);
++}
++
+ /*
+  * Copy /memory from the bootloader's tree: the bootloader computes it around
+  * the carve-outs it has handed to firmware.
+@@ -231,6 +318,7 @@ static void * __init builtin_fdt_with_memory(void *boot_fdt)
+ 
+ 	pr_info("builtin FDT: took /memory from the bootloader (%d bytes of reg)\n",
+ 		len);
++	builtin_fdt_sync_gunyah(fdt, boot_fdt);
+ 	return fdt;
+ }
+ #endif /* CONFIG_ARM64_BUILTIN_FDT */
+-- 
+2.98.0
+

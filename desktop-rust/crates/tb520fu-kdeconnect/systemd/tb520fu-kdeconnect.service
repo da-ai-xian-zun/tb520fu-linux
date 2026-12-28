@@ -7,6 +7,7 @@ ConditionUser=!@system
 
 [Service]
 Type=simple
+Slice=background.slice
 ExecStart=/usr/local/bin/tb520fu-kdeconnect daemon
 Restart=on-failure
 RestartSec=2

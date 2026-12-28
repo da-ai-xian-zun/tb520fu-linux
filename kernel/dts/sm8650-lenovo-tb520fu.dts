@@ -659,6 +659,35 @@
 			};
 		};
 	};
+
+	hypervisor {
+		compatible = "qcom,gunyah-hypervisor-1.0", "qcom,gunyah-hypervisor",
+			     "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		qcom,gunyah-vm {
+			compatible = "qcom,gunyah-vm-id-1.0", "qcom,gunyah-vm-id";
+			qcom,vmid = <0x03>;
+			qcom,vendor = "Qualcomm";
+		};
+
+		qcom,resource-manager-rpc@33d19172fa7e7642 {
+			compatible = "gunyah-resource-manager", "qcom,resource-manager-1-0",
+				     "qcom,resource-manager", "qcom,gunyah-message-queue",
+				     "qcom,gunyah-capability";
+			reg = <0x33d19172 0xfa7e7642 0x33d19172 0xfa7e5059>;
+			interrupt-parent = <&intc>;
+			interrupts = <GIC_SPI 0x3a0 IRQ_TYPE_EDGE_RISING 0>,
+				     <GIC_SPI 0x3a1 IRQ_TYPE_EDGE_RISING 0>;
+			qcom,free-irq-start = <0x3c0>;
+			qcom,is-full-duplex;
+			qcom,tx-message-size = <0xf0>;
+			qcom,rx-message-size = <0xf0>;
+			qcom,tx-queue-depth = <0x08>;
+			qcom,rx-queue-depth = <0x08>;
+		};
+	};
 };
 
 &apps_rsc {
@@ -1935,56 +1964,16 @@
  * Preserves 629 MHz @ SVS_L0 (144) above the measured hardware ACD clock-stretch boundary.
  */
 &gpu_opp_table {
+	/*
+	 * Default to upstream/stock Qualcomm OPP voltages across 231..834 MHz for
+	 * out-of-the-box silicon-lottery stability; per-board undervolting is opt-in.
+	 * Only add the 155 MHz desktop-idle floor and 903 MHz stock TURBO bin.
+	 */
 	opp-155000000 {
 		opp-hz = /bits/ 64 <155000000>;
 		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D2>;
 		opp-peak-kBps = <2136718>;
 		qcom,opp-acd-level = <0xc82f5ffd>;
-	};
-
-	opp-310000000 {
-		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D2>;
-		qcom,opp-acd-level = <0xc82f5ffd>;
-	};
-
-	opp-366000000 {
-		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D1>;
-		qcom,opp-acd-level = <0xc82c5ffd>;
-	};
-
-	opp-422000000 {
-		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D1>;
-		qcom,opp-acd-level = <0xc82c5ffd>;
-	};
-
-	opp-500000000 {
-		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
-		qcom,opp-acd-level = <0xc02d5ffd>;
-	};
-
-	opp-578000000 {
-		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_L1>;
-		qcom,opp-acd-level = <0xc02a5ffd>;
-	};
-
-	opp-680000000 {
-		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L0>;
-		qcom,opp-acd-level = <0x882a5ffd>;
-	};
-
-	opp-720000000 {
-		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
-		qcom,opp-acd-level = <0x882a5ffd>;
-	};
-
-	opp-770000000 {
-		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
-		qcom,opp-acd-level = <0x882a5ffd>;
-	};
-
-	opp-834000000 {
-		opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
-		qcom,opp-acd-level = <0x882a5ffd>;
 	};
 
 	opp-903000000 {
@@ -2923,6 +2912,7 @@
 	qcom,select-utmi-as-pipe-clk;
 	qcom,host-ss-powerup-quirk;
 	qcom,host-usb2-phy-reinit-quirk;
+	qcom,device-ss-pipe-clk-quirk;
 
 	status = "okay";
 };

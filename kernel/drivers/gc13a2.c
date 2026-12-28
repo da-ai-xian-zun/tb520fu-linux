@@ -356,6 +356,7 @@ static const struct gc13a2_mode *gc13a2_find_best_mode(struct gc13a2 *gc13a2,
 }
 
 static int gc13a2_set_format(struct v4l2_subdev *sd,
+			     const struct v4l2_subdev_client_info *ci,
 			     struct v4l2_subdev_state *state,
 			     struct v4l2_subdev_format *fmt)
 {
@@ -385,6 +386,7 @@ static int gc13a2_set_format(struct v4l2_subdev *sd,
 }
 
 static int gc13a2_get_selection(struct v4l2_subdev *sd,
+				const struct v4l2_subdev_client_info *ci,
 				struct v4l2_subdev_state *state,
 				struct v4l2_subdev_selection *sel)
 {
@@ -419,7 +421,7 @@ static int gc13a2_init_state(struct v4l2_subdev *sd,
 		},
 	};
 
-	return gc13a2_set_format(sd, state, &fmt);
+	return gc13a2_set_format(sd, NULL, state, &fmt);
 }
 
 static int gc13a2_test_pattern(struct gc13a2 *gc13a2, u32 pattern_menu)

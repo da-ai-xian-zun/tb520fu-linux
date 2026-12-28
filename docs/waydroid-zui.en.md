@@ -17,7 +17,8 @@ Stock ZUI was not built to run inside a container, so most adjustments live on t
 - Switch to ZUI's `system` and `vendor` images and patch around boot blockers encountered in a container environment;
 - Translate Waydroid touch, pointer, and keyboard events into virtual input devices expected by stock ZUI;
 - Provide a temporary software KeyMint service so ZUI's keystore stack can finish starting;
-- Present a kernel release string inside the container matching stock firmware.
+- Present a kernel release string inside the container matching stock firmware;
+- Rotate the portrait output and `Display 0` to match the host, so portrait apps composite 1:1 onto the Niri column instead of relying on the container's desktop mode.
 
 ## Kernel Support
 

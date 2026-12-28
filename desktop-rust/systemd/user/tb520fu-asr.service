@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 [Unit]
-Description=TB520FU Local Streaming ASR Backend (sherpa-onnx, on-demand, 60s idle exit)
+Description=TB520FU Local Streaming ASR Backend (sherpa-onnx, on-demand, 300s idle exit)
 ConditionUser=!@system
 Requires=tb520fu-asr.socket
 After=tb520fu-asr.socket pipewire.service wireplumber.service
@@ -9,8 +9,11 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
-Slice=session.slice
-ExecStart=/usr/local/bin/tb520fu-asr serve
+# 2x Cortex-A720 Gold+ (cpu5-6, high-efficiency big cores; avoids A520 stragglers and X4 power spikes)
+CPUAffinity=5 6
+Environment=OMP_NUM_THREADS=2
+Environment=OMP_WAIT_POLICY=PASSIVE
+ExecStart=/usr/local/bin/tb520fu-asr --threads 2 serve --idle-timeout 300
 NoNewPrivileges=yes
 PrivateTmp=yes
 KillMode=mixed

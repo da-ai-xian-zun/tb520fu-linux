@@ -2,7 +2,72 @@
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WsiPresentError {
+    /// Temporary swapchain contention / DPMS blank / resize race: skip this frame without
+    /// permanently demoting the surface off zero-copy Vulkan WSI onto `wl_shm`.
+    Transient(String),
+    /// Genuine lack of Wayland WSI capability or unrecoverable device loss: permanently fall back to `wl_shm`.
+    Fatal(String),
+}
+
+impl WsiPresentError {
+    #[inline]
+    pub(crate) fn is_transient_vk_result(res: vk::Result) -> bool {
+        matches!(
+            res,
+            vk::Result::TIMEOUT
+                | vk::Result::NOT_READY
+                | vk::Result::SUBOPTIMAL_KHR
+                | vk::Result::ERROR_OUT_OF_DATE_KHR
+                | vk::Result::ERROR_SURFACE_LOST_KHR
+        )
+    }
+
+    #[inline]
+    pub(crate) fn from_vk(ctx: &str, res: vk::Result) -> Self {
+        let msg = format!("{ctx}: {res}");
+        if Self::is_transient_vk_result(res) {
+            Self::Transient(msg)
+        } else {
+            Self::Fatal(msg)
+        }
+    }
+}
+
+/// Lightweight lock-free snapshot of the most recent `present_wayland_wsi` stage timings (µs)
+/// for always-on OSK/UI lag diagnostics (`0.0 ms` GPU fence sync penalty).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WsiStageSample {
+    pub atlas_upload_us: u64,
+    pub fence_wait_us: u64,
+    pub acquire_us: u64,
+    pub submit_present_us: u64,
+    pub instances: u64,
+    pub swapchain_rebuilds: u64,
+}
+
+static LAST_WSI_ATLAS_US: AtomicU64 = AtomicU64::new(0);
+static LAST_WSI_FENCE_US: AtomicU64 = AtomicU64::new(0);
+static LAST_WSI_ACQUIRE_US: AtomicU64 = AtomicU64::new(0);
+static LAST_WSI_SUBMIT_PRESENT_US: AtomicU64 = AtomicU64::new(0);
+static LAST_WSI_INSTANCES: AtomicU64 = AtomicU64::new(0);
+static TOTAL_WSI_REBUILDS: AtomicU64 = AtomicU64::new(0);
+
+pub fn last_wsi_stage_sample() -> WsiStageSample {
+    WsiStageSample {
+        atlas_upload_us: LAST_WSI_ATLAS_US.load(Ordering::Relaxed),
+        fence_wait_us: LAST_WSI_FENCE_US.load(Ordering::Relaxed),
+        acquire_us: LAST_WSI_ACQUIRE_US.load(Ordering::Relaxed),
+        submit_present_us: LAST_WSI_SUBMIT_PRESENT_US.load(Ordering::Relaxed),
+        instances: LAST_WSI_INSTANCES.load(Ordering::Relaxed),
+        swapchain_rebuilds: TOTAL_WSI_REBUILDS.load(Ordering::Relaxed),
+    }
+}
 
 use ash::vk;
 
@@ -37,7 +102,7 @@ struct GlobalsUniform {
 struct BlurUniform {
     texel: [f32; 2],
     offset: f32,
-    sat_boost: f32,
+    _pad: f32,
 }
 
 #[allow(dead_code)]
@@ -148,6 +213,7 @@ pub struct VkRenderer {
     tex_rgba: GpuImage,
     tex_wallpaper: GpuImage,
     tex_glass: GpuImage,
+    alt_wallpaper: Option<(GpuImage, GpuImage)>,
     tex_photo: GpuImage,
     photo_uploaded_id: u64,
     atlas_epoch_seen: u64,
@@ -479,7 +545,7 @@ impl VkRenderer {
                 )
                 .map_err(|e| e.to_string())?;
 
-            let mut kawase_layouts = [kawase_dsl; 8];
+            let mut kawase_layouts = [kawase_dsl; 4];
             let kawase_sets = device
                 .allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
@@ -600,8 +666,8 @@ impl VkRenderer {
                 });
             }
 
-            let mut kawase_ubos = Vec::with_capacity(8);
-            for _ in 0..8 {
+            let mut kawase_ubos = Vec::with_capacity(4);
+            for _ in 0..4 {
                 kawase_ubos.push(Self::alloc_host_buffer(
                     &device,
                     &mem_props,
@@ -713,6 +779,7 @@ impl VkRenderer {
                 tex_rgba,
                 tex_wallpaper,
                 tex_glass,
+                alt_wallpaper: None,
                 tex_photo,
                 photo_uploaded_id: 0,
                 atlas_epoch_seen: 0,
@@ -933,19 +1000,53 @@ impl VkRenderer {
         let subpass = [vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&color_ref)];
-        let dep = [vk::SubpassDependency::default()
-            .src_subpass(vk::SUBPASS_EXTERNAL)
-            .dst_subpass(0)
-            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::FRAGMENT_SHADER)
-            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::FRAGMENT_SHADER)
-            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::SHADER_READ)];
+        let (out_dst_stage, out_dst_access) = match final_layout {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_READ,
+            ),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::AccessFlags::SHADER_READ,
+            ),
+            _ => (
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::AccessFlags::empty(),
+            ),
+        };
+        let deps = [
+            vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::TRANSFER,
+                )
+                .dst_stage_mask(
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                )
+                .src_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::TRANSFER_READ,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::SHADER_READ,
+                ),
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(vk::SUBPASS_EXTERNAL)
+                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .dst_stage_mask(out_dst_stage)
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(out_dst_access),
+        ];
         device
             .create_render_pass(
                 &vk::RenderPassCreateInfo::default()
                     .attachments(&att)
                     .subpasses(&subpass)
-                    .dependencies(&dep),
+                    .dependencies(&deps),
                 None,
             )
             .map_err(|e| e.to_string())
@@ -1275,19 +1376,36 @@ impl VkRenderer {
         Ok(())
     }
 
-    /// Reallocate `tex_wallpaper` and `tex_glass` to match landscape (`1472×920` / `736×460`) or
-    /// portrait (`920×1472` / `460×736`) orientation and rebuild the 8-pass Dual-Kawase blur
-    /// pyramid so rotated frosted glass never suffers aspect-ratio distortion.
+    /// Reallocate or fast-swap `tex_wallpaper` and `tex_glass` to match landscape (`1472×920` / `736×460`)
+    /// or portrait (`920×1472` / `460×736`) orientation so rotated frosted glass never distorts and
+    /// subsequent rotations swap descriptors in `< 0.1 ms` without CPU decode or Kawase rebuilds.
     pub fn ensure_wallpaper_orientation(&mut self, portrait: bool) -> Result<(), String> {
         let (wp_w, wp_h) = if portrait { (920u32, 1472u32) } else { (1472u32, 920u32) };
         if self.tex_wallpaper.width == wp_w && self.tex_wallpaper.height == wp_h {
             return Ok(());
         }
-        let (gl_w, gl_h) = (wp_w / 2, wp_h / 2);
         let _ = self.flush_pending_work();
+        if let Some((mut alt_wp, mut alt_gl)) = self.alt_wallpaper.take() {
+            if alt_wp.width == wp_w && alt_wp.height == wp_h {
+                std::mem::swap(&mut self.tex_wallpaper, &mut alt_wp);
+                std::mem::swap(&mut self.tex_glass, &mut alt_gl);
+                self.alt_wallpaper = Some((alt_wp, alt_gl));
+                unsafe {
+                    self.update_uber_descriptors();
+                }
+                self.invalidate_cache();
+                return Ok(());
+            }
+            unsafe {
+                self.wait_all_wsi_fences();
+                let _ = self.device.device_wait_idle();
+                self.destroy_image(&alt_wp);
+                self.destroy_image(&alt_gl);
+            }
+        }
+        let (gl_w, gl_h) = (wp_w / 2, wp_h / 2);
         unsafe {
             self.wait_all_wsi_fences();
-            let _ = self.device.device_wait_idle();
             let mem_props = self
                 .instance
                 .get_physical_device_memory_properties(self.phys_dev);
@@ -1315,17 +1433,31 @@ impl VkRenderer {
             };
             let old_wp = std::mem::replace(&mut self.tex_wallpaper, new_wp);
             let old_gl = std::mem::replace(&mut self.tex_glass, new_gl);
+            self.alt_wallpaper = Some((old_wp, old_gl));
             self.update_uber_descriptors();
-            self.destroy_image(&old_wp);
-            self.destroy_image(&old_gl);
         }
         self.invalidate_cache();
-        self.reload_wallpaper()
+        self.upload_current_orientation_wallpaper()
     }
 
-    /// Hot-reloads `tex_wallpaper`, updates `WallpaperMonet`, and regenerates the 8-pass Dual-Kawase
-    /// blurred `tex_glass` backdrop so Lockscreen and Standby Companion reflect live wallpaper changes!
+    /// Hot-reloads `tex_wallpaper`, invalidates orientation caches, updates `WallpaperMonet`, and
+    /// regenerates the 8-pass Dual-Kawase blurred `tex_glass` backdrop for live wallpaper changes.
     pub fn reload_wallpaper(&mut self) -> Result<(), String> {
+        invalidate_wallpaper_pixel_caches();
+        let _ = self.flush_pending_work();
+        if let Some((alt_wp, alt_gl)) = self.alt_wallpaper.take() {
+            unsafe {
+                self.wait_all_wsi_fences();
+                let _ = self.device.device_wait_idle();
+                self.destroy_image(&alt_wp);
+                self.destroy_image(&alt_gl);
+            }
+        }
+        self.invalidate_cache();
+        self.upload_current_orientation_wallpaper()
+    }
+
+    fn upload_current_orientation_wallpaper(&mut self) -> Result<(), String> {
         let _ = self.flush_pending_work();
         unsafe {
             let wp_w = self.tex_wallpaper.width as usize;
@@ -1385,10 +1517,8 @@ impl VkRenderer {
         let gl_w = self.tex_glass.width;
         let gl_h = self.tex_glass.height;
         let d1 = ((gl_w / 2).max(1), (gl_h / 2).max(1));
-        let d2 = ((d1.0 / 2).max(1), (d1.1 / 2).max(1));
-        let d3 = ((d2.0 / 2).max(1), (d2.1 / 2).max(1));
-        let dims = [(gl_w, gl_h), d1, d2, d3];
-        let mut pyr: Vec<(GpuImage, vk::Framebuffer)> = Vec::with_capacity(4);
+        let dims = [(gl_w, gl_h), d1];
+        let mut pyr: Vec<(GpuImage, vk::Framebuffer)> = Vec::with_capacity(2);
         for &(w, h) in &dims {
             let img = Self::alloc_image(
                 &self.device,
@@ -1425,23 +1555,20 @@ impl VkRenderer {
             )
             .map_err(|e| e.to_string())?;
 
-        // 8 passes total (scales dynamically for both landscape 1472x920 and portrait 920x1472):
-        let passes: [(vk::ImageView, u32, u32, vk::Framebuffer, u32, u32, bool, f32, f32); 8] = [
-            (self.tex_wallpaper.view, wp_w, wp_h, pyr[0].1, dims[0].0, dims[0].1, false, 1.5, 1.0),
-            (pyr[0].0.view, dims[0].0, dims[0].1, pyr[1].1, dims[1].0, dims[1].1, false, 2.0, 1.0),
-            (pyr[1].0.view, dims[1].0, dims[1].1, pyr[2].1, dims[2].0, dims[2].1, false, 2.5, 1.0),
-            (pyr[2].0.view, dims[2].0, dims[2].1, pyr[3].1, dims[3].0, dims[3].1, false, 3.0, 1.0),
-            (pyr[3].0.view, dims[3].0, dims[3].1, pyr[2].1, dims[2].0, dims[2].1, true, 2.5, 1.0),
-            (pyr[2].0.view, dims[2].0, dims[2].1, pyr[1].1, dims[1].0, dims[1].1, true, 2.0, 1.0),
-            (pyr[1].0.view, dims[1].0, dims[1].1, pyr[0].1, dims[0].0, dims[0].1, true, 1.5, 1.0),
-            (pyr[0].0.view, dims[0].0, dims[0].1, glass_fb, gl_w, gl_h, true, 1.25, 1.62),
+        // 4-pass linear Dual-Kawase pyramid (2 down + 2 up, sigma ~= 17.0 px,
+        // -33.8 dB at 3 cpd critical letter channel, zero nonlinear sat_boost harmonic clamp):
+        let passes: [(vk::ImageView, u32, u32, vk::Framebuffer, u32, u32, bool, f32); 4] = [
+            (self.tex_wallpaper.view, wp_w, wp_h, pyr[0].1, dims[0].0, dims[0].1, false, 1.5),
+            (pyr[0].0.view, dims[0].0, dims[0].1, pyr[1].1, dims[1].0, dims[1].1, false, 2.0),
+            (pyr[1].0.view, dims[1].0, dims[1].1, pyr[0].1, dims[0].0, dims[0].1, true, 1.5),
+            (pyr[0].0.view, dims[0].0, dims[0].1, glass_fb, gl_w, gl_h, true, 1.25),
         ];
 
-        for (i, &(src_view, sw, sh, _, _, _, _, offset, sat_boost)) in passes.iter().enumerate() {
+        for (i, &(src_view, sw, sh, _, _, _, _, offset)) in passes.iter().enumerate() {
             let u = BlurUniform {
                 texel: [1.0 / (sw as f32), 1.0 / (sh as f32)],
                 offset,
-                sat_boost,
+                _pad: 0.0,
             };
             std::ptr::copy_nonoverlapping(
                 &u as *const BlurUniform as *const u8,
@@ -1484,7 +1611,7 @@ impl VkRenderer {
         }
 
         self.begin_cmd()?;
-        for (i, &(_, _, _, dst_fb, dw, dh, is_up, _, _)) in passes.iter().enumerate() {
+        for (i, &(_, _, _, dst_fb, dw, dh, is_up, _)) in passes.iter().enumerate() {
             let rp_bi = vk::RenderPassBeginInfo::default()
                 .render_pass(self.kawase_rp)
                 .framebuffer(dst_fb)
@@ -2140,6 +2267,9 @@ impl VkRenderer {
         }
         unsafe {
             self.ensure_wsi_swapchain(surf_id, wl_display_ptr, wl_surface_ptr, phys_w, phys_h)
+                .map_err(|e| match e {
+                    WsiPresentError::Transient(m) | WsiPresentError::Fatal(m) => m,
+                })
         }
     }
 
@@ -2287,6 +2417,33 @@ impl VkRenderer {
             }
             self.device.cmd_end_render_pass(self.cmd_buf);
 
+            // Explicit COLOR_ATTACHMENT_WRITE -> TRANSFER_READ barrier so Adreno 750 (`Mesa Turnip`)
+            // flushes GMEM Bin (0, 0) (`576x32`) CCU color cache lines before DMA copy reads sysmem.
+            let resolve_barrier = [vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(target_image_handle)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &resolve_barrier,
+            );
+
             self.device.cmd_copy_image_to_buffer(
                 self.cmd_buf,
                 target_image_handle,
@@ -2310,6 +2467,18 @@ impl VkRenderer {
                     },
                 }],
             );
+            let host_barrier = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            self.device.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &host_barrier,
+                &[],
+                &[],
+            );
             self.submit_and_wait()?;
             Ok(std::slice::from_raw_parts(self.staging_buf.mapped, needed))
         }
@@ -2330,16 +2499,19 @@ impl VkRenderer {
         surf_origin: [f32; 2],
         wallpaper_phys: [f32; 2],
         instances: &[SdfInstance],
-    ) -> Result<(), String> {
+    ) -> Result<(), WsiPresentError> {
         if wl_display_ptr.is_null() || wl_surface_ptr.is_null() {
-            return Err("null wayland native pointers".into());
+            return Err(WsiPresentError::Fatal("null wayland native pointers".into()));
         }
         if !self.is_hardware_gpu {
             // Prefer offscreen + SHM when running on software lavapipe so WSI never stalls
-            return Err("software ICD -> prefer offscreen".into());
+            return Err(WsiPresentError::Fatal("software ICD -> prefer offscreen".into()));
         }
         unsafe {
-            self.flush_atlas_uploads()?;
+            let t_atlas0 = Instant::now();
+            self.flush_atlas_uploads()
+                .map_err(WsiPresentError::Transient)?;
+            let atlas_us = t_atlas0.elapsed().as_micros() as u64;
             self.ensure_wsi_swapchain(surf_id, wl_display_ptr, wl_surface_ptr, phys_w, phys_h)?;
 
             // Check if a queued `tex_cache` bake can be fused into this exact ring slot submission
@@ -2353,7 +2525,8 @@ impl VkRenderer {
                 {
                     inline_cache = Some(pc);
                 } else {
-                    self.execute_cache_pass_sync(&pc)?;
+                    self.execute_cache_pass_sync(&pc)
+                        .map_err(WsiPresentError::Transient)?;
                 }
             }
 
@@ -2366,9 +2539,11 @@ impl VkRenderer {
             let slot_globals_ptr = self.wsi_ring[ring_idx].globals_buf.mapped;
             let slot_inst_ptr = self.wsi_ring[ring_idx].instance_buf.mapped;
 
+            let t_wait0 = Instant::now();
             let t_wait = crate::perf::start();
             let _ = self.device.wait_for_fences(&[slot_fence], true, u64::MAX);
             crate::perf::end("  vk.prev_frame_wait", t_wait);
+            let mut fence_wait_us = t_wait0.elapsed().as_micros() as u64;
 
             let globals = GlobalsUniform {
                 target_size: [phys_w as f32, phys_h as f32],
@@ -2406,10 +2581,17 @@ impl VkRenderer {
                 );
             }
 
+            let t_acq0 = Instant::now();
             let t_acq = crate::perf::start();
             let acquire_res = {
-                let sc_ext = self.swapchain_ext.as_ref().ok_or("no swapchain ext")?;
-                let ws = self.wsi_surfaces.get(&surf_id).ok_or("missing wsi surface")?;
+                let sc_ext = self
+                    .swapchain_ext
+                    .as_ref()
+                    .ok_or_else(|| WsiPresentError::Fatal("no swapchain ext".into()))?;
+                let ws = self
+                    .wsi_surfaces
+                    .get(&surf_id)
+                    .ok_or_else(|| WsiPresentError::Transient("missing wsi surface".into()))?;
                 sc_ext.acquire_next_image(
                     ws.swapchain,
                     100_000_000, // 100ms
@@ -2419,9 +2601,20 @@ impl VkRenderer {
             };
             let (img_idx, _) = match acquire_res {
                 Ok(pair) => pair,
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    // Rebuild out-of-date swapchain once inline so transient mode/scale changes
+                Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => {
+                    // Display is blanked (DPMS off) or covered by session-lock so the compositor is
+                    // holding all swapchain buffers: keep the swapchain intact and skip this frame!
+                    if let Some(pc) = inline_cache {
+                        let _ = self.execute_cache_pass_sync(&pc);
+                    }
+                    return Err(WsiPresentError::Transient(
+                        "acquire_next_image: swapchain busy / DPMS asleep".into(),
+                    ));
+                }
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_SURFACE_LOST_KHR) => {
+                    // Rebuild out-of-date or lost surface once inline so transient mode/scale changes
                     // never permanently kick this surface off Vulkan WSI onto CPU SHM.
+                    TOTAL_WSI_REBUILDS.fetch_add(1, Ordering::Relaxed);
                     self.destroy_wsi_surface(surf_id);
                     if let Err(e) = self.ensure_wsi_swapchain(
                         surf_id,
@@ -2435,8 +2628,14 @@ impl VkRenderer {
                         }
                         return Err(e);
                     }
-                    let sc_ext = self.swapchain_ext.as_ref().ok_or("no swapchain ext")?;
-                    let ws = self.wsi_surfaces.get(&surf_id).ok_or("missing wsi surface")?;
+                    let sc_ext = self
+                        .swapchain_ext
+                        .as_ref()
+                        .ok_or_else(|| WsiPresentError::Fatal("no swapchain ext".into()))?;
+                    let ws = self
+                        .wsi_surfaces
+                        .get(&surf_id)
+                        .ok_or_else(|| WsiPresentError::Transient("missing wsi surface".into()))?;
                     match sc_ext.acquire_next_image(
                         ws.swapchain,
                         100_000_000,
@@ -2448,8 +2647,13 @@ impl VkRenderer {
                             if let Some(pc) = inline_cache {
                                 let _ = self.execute_cache_pass_sync(&pc);
                             }
-                            self.destroy_wsi_surface(surf_id);
-                            return Err(format!("acquire_next_image (after rebuild): {e}"));
+                            if !matches!(e, vk::Result::TIMEOUT | vk::Result::NOT_READY) {
+                                self.destroy_wsi_surface(surf_id);
+                            }
+                            return Err(WsiPresentError::from_vk(
+                                "acquire_next_image (after rebuild)",
+                                e,
+                            ));
                         }
                     }
                 }
@@ -2457,10 +2661,11 @@ impl VkRenderer {
                     if let Some(pc) = inline_cache {
                         let _ = self.execute_cache_pass_sync(&pc);
                     }
-                    return Err(format!("acquire_next_image: {e}"));
+                    return Err(WsiPresentError::from_vk("acquire_next_image", e));
                 }
             };
             crate::perf::end("  vk.acquire", t_acq);
+            let acquire_us = t_acq0.elapsed().as_micros() as u64;
 
             let prev_in_flight = self
                 .wsi_surfaces
@@ -2471,10 +2676,13 @@ impl VkRenderer {
                     && prev_ring < self.wsi_ring.len()
                     && self.wsi_ring[prev_ring].submit_seq == prev_seq
                 {
+                    let t_pf = Instant::now();
                     let prev_fence = self.wsi_ring[prev_ring].fence;
                     let _ = self.device.wait_for_fences(&[prev_fence], true, u64::MAX);
+                    fence_wait_us += t_pf.elapsed().as_micros() as u64;
                 }
             }
+            let t_sub0 = Instant::now();
 
             let ca = (clear.a as f32) / 255.0;
             let clear_val = [vk::ClearValue {
@@ -2489,7 +2697,10 @@ impl VkRenderer {
             }];
 
             let (fb, rp, pipe, extent, sig_sem, swapchain) = {
-                let ws = self.wsi_surfaces.get(&surf_id).ok_or("missing wsi surface")?;
+                let ws = self
+                    .wsi_surfaces
+                    .get(&surf_id)
+                    .ok_or_else(|| WsiPresentError::Transient("missing wsi surface".into()))?;
                 (
                     ws.framebuffers[img_idx as usize],
                     ws.render_pass,
@@ -2518,7 +2729,7 @@ impl VkRenderer {
                     }
                 }
                 self.recover_aborted_wsi_acquire(surf_id, ring_idx);
-                return Err(e.to_string());
+                return Err(WsiPresentError::from_vk("begin_command_buffer", e));
             }
 
             // Optional fused `tex_cache` pass right before swapchain pass (`0` extra submit, `0` CPU wait!)
@@ -2663,7 +2874,7 @@ impl VkRenderer {
                     }
                 }
                 self.recover_aborted_wsi_acquire(surf_id, ring_idx);
-                return Err(e.to_string());
+                return Err(WsiPresentError::from_vk("end_command_buffer", e));
             }
 
             if let Err(e) = self.device.reset_fences(&[slot_fence]) {
@@ -2673,7 +2884,7 @@ impl VkRenderer {
                     }
                 }
                 self.recover_aborted_wsi_acquire(surf_id, ring_idx);
-                return Err(e.to_string());
+                return Err(WsiPresentError::from_vk("reset_fences", e));
             }
 
             let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
@@ -2697,7 +2908,7 @@ impl VkRenderer {
                     self.device.destroy_fence(slot_fence, None);
                     self.wsi_ring[ring_idx].fence = fresh_fence;
                 }
-                return Err(e.to_string());
+                return Err(WsiPresentError::from_vk("queue_submit", e));
             }
             self.wsi_submit_seq = next_seq;
             self.wsi_ring[ring_idx].submit_seq = next_seq;
@@ -2717,10 +2928,19 @@ impl VkRenderer {
             let pres_res = self
                 .swapchain_ext
                 .as_ref()
-                .ok_or("no swapchain ext")?
+                .ok_or_else(|| WsiPresentError::Fatal("no swapchain ext".into()))?
                 .queue_present(self.queue, &pres_info);
             crate::perf::end("  vk.queue_present", t_pres);
-            if matches!(pres_res, Err(vk::Result::ERROR_OUT_OF_DATE_KHR)) {
+            LAST_WSI_ATLAS_US.store(atlas_us, Ordering::Relaxed);
+            LAST_WSI_FENCE_US.store(fence_wait_us, Ordering::Relaxed);
+            LAST_WSI_ACQUIRE_US.store(acquire_us, Ordering::Relaxed);
+            LAST_WSI_SUBMIT_PRESENT_US.store(t_sub0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            LAST_WSI_INSTANCES.store(count as u64, Ordering::Relaxed);
+            if matches!(
+                pres_res,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_SURFACE_LOST_KHR)
+            ) {
+                TOTAL_WSI_REBUILDS.fetch_add(1, Ordering::Relaxed);
                 self.destroy_wsi_surface(surf_id);
             }
             if crate::perf::enabled() {
@@ -2749,7 +2969,7 @@ impl VkRenderer {
         wl_surface_ptr: *mut c_void,
         phys_w: u32,
         phys_h: u32,
-    ) -> Result<(), String> {
+    ) -> Result<(), WsiPresentError> {
         let target_ext = vk::Extent2D {
             width: phys_w.max(1),
             height: phys_h.max(1),
@@ -2765,7 +2985,9 @@ impl VkRenderer {
             self.wl_surface_ext.as_ref(),
             self.swapchain_ext.as_ref(),
         ) else {
-            return Err("Vulkan WSI extensions not loaded".into());
+            return Err(WsiPresentError::Fatal(
+                "Vulkan WSI extensions not loaded".into(),
+            ));
         };
 
         let prev_surface_khr = self.wsi_surfaces.remove(&surf_id).map(|old| {
@@ -2791,14 +3013,16 @@ impl VkRenderer {
                     self.queue_family,
                     &mut *(wl_display_ptr as *mut vk::wl_display),
                 ) {
-                    return Err("physical device lacks Wayland presentation support".into());
+                    return Err(WsiPresentError::Fatal(
+                        "physical device lacks Wayland presentation support".into(),
+                    ));
                 }
                 let ci = vk::WaylandSurfaceCreateInfoKHR::default()
                     .display(wl_display_ptr as *mut vk::wl_display)
                     .surface(wl_surface_ptr as *mut vk::wl_surface);
                 wl_ext
                     .create_wayland_surface(&ci, None)
-                    .map_err(|e| format!("create_wayland_surface: {e}"))?
+                    .map_err(|e| WsiPresentError::from_vk("create_wayland_surface", e))?
             }
         };
 
@@ -2806,14 +3030,14 @@ impl VkRenderer {
             Ok(c) => c,
             Err(e) => {
                 surf_ext.destroy_surface(surface_khr, None);
-                return Err(e.to_string());
+                return Err(WsiPresentError::from_vk("surface_capabilities", e));
             }
         };
         let formats = match surf_ext.get_physical_device_surface_formats(self.phys_dev, surface_khr) {
             Ok(f) => f,
             Err(e) => {
                 surf_ext.destroy_surface(surface_khr, None);
-                return Err(e.to_string());
+                return Err(WsiPresentError::from_vk("surface_formats", e));
             }
         };
         let Some(chosen_fmt) = formats
@@ -2826,7 +3050,7 @@ impl VkRenderer {
             .copied()
         else {
             surf_ext.destroy_surface(surface_khr, None);
-            return Err("no UNORM swapchain format".into());
+            return Err(WsiPresentError::Fatal("no UNORM swapchain format".into()));
         };
 
         let swap_ext = if caps.current_extent.width != u32::MAX {
@@ -2894,7 +3118,7 @@ impl VkRenderer {
             Ok(sc) => sc,
             Err(e) => {
                 surf_ext.destroy_surface(surface_khr, None);
-                return Err(format!("create_swapchain: {e}"));
+                return Err(WsiPresentError::from_vk("create_swapchain", e));
             }
         };
         let images = match sc_ext.get_swapchain_images(swapchain) {
@@ -2902,7 +3126,7 @@ impl VkRenderer {
             Err(e) => {
                 sc_ext.destroy_swapchain(swapchain, None);
                 surf_ext.destroy_surface(surface_khr, None);
-                return Err(e.to_string());
+                return Err(WsiPresentError::from_vk("get_swapchain_images", e));
             }
         };
 
@@ -2919,7 +3143,7 @@ impl VkRenderer {
                     Err(e) => {
                         sc_ext.destroy_swapchain(swapchain, None);
                         surf_ext.destroy_surface(surface_khr, None);
-                        return Err(e);
+                        return Err(WsiPresentError::Fatal(e));
                     }
                 };
                 let pipeline = match Self::create_uber_pipeline(
@@ -2935,7 +3159,7 @@ impl VkRenderer {
                         self.device.destroy_render_pass(render_pass, None);
                         sc_ext.destroy_swapchain(swapchain, None);
                         surf_ext.destroy_surface(surface_khr, None);
-                        return Err(e);
+                        return Err(WsiPresentError::Fatal(e));
                     }
                 };
                 self.wsi_pipes.insert(chosen_fmt.format, (render_pass, pipeline));
@@ -2970,7 +3194,7 @@ impl VkRenderer {
                     }
                     sc_ext.destroy_swapchain(swapchain, None);
                     surf_ext.destroy_surface(surface_khr, None);
-                    return Err(e.to_string());
+                    return Err(WsiPresentError::from_vk("create_image_view", e));
                 }
             };
             let fb = match self.device.create_framebuffer(
@@ -2993,7 +3217,7 @@ impl VkRenderer {
                     }
                     sc_ext.destroy_swapchain(swapchain, None);
                     surf_ext.destroy_surface(surface_khr, None);
-                    return Err(e.to_string());
+                    return Err(WsiPresentError::from_vk("create_framebuffer", e));
                 }
             };
             views.push(v);
@@ -3019,7 +3243,7 @@ impl VkRenderer {
                     }
                     sc_ext.destroy_swapchain(swapchain, None);
                     surf_ext.destroy_surface(surface_khr, None);
-                    return Err(e.to_string());
+                    return Err(WsiPresentError::from_vk("create_semaphore", e));
                 }
             }
         }
@@ -3090,13 +3314,51 @@ fn wallpaper_spec_store() -> &'static Mutex<String> {
     SPEC.get_or_init(|| Mutex::new("stock".to_string()))
 }
 
+struct CachedWallpaperBitmap {
+    path: std::path::PathBuf,
+    file_len: u64,
+    mtime_sec: u64,
+    bmp: std::sync::Arc<BitmapIcon>,
+}
+
+struct CachedWallpaperBgra {
+    spec: String,
+    w: u32,
+    h: u32,
+    bgra: Vec<u8>,
+    monet: crate::color::WallpaperMonet,
+}
+
+fn wallpaper_bmp_cache() -> &'static Mutex<Option<CachedWallpaperBitmap>> {
+    static BMP_CACHE: OnceLock<Mutex<Option<CachedWallpaperBitmap>>> = OnceLock::new();
+    BMP_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn wallpaper_bgra_cache() -> &'static Mutex<Vec<CachedWallpaperBgra>> {
+    static BGRA_CACHE: OnceLock<Mutex<Vec<CachedWallpaperBgra>>> = OnceLock::new();
+    BGRA_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn invalidate_wallpaper_pixel_caches() {
+    *wallpaper_bmp_cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    wallpaper_bgra_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
 pub fn set_active_wallpaper_spec(spec: &str) {
     let normalized = if spec.trim().is_empty() {
         "stock"
     } else {
         spec.trim()
     };
-    *wallpaper_spec_store().lock().unwrap_or_else(|e| e.into_inner()) = normalized.to_string();
+    let mut g = wallpaper_spec_store().lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_str() != normalized {
+        *g = normalized.to_string();
+        drop(g);
+        invalidate_wallpaper_pixel_caches();
+    }
 }
 
 pub fn active_wallpaper_spec() -> String {
@@ -3105,6 +3367,39 @@ pub fn active_wallpaper_spec() -> String {
 
 pub fn active_wallpaper_monet() -> crate::color::WallpaperMonet {
     *wallpaper_monet_store().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Pre-populates both landscape (`2944×1840`) and portrait (`1840×2944`) full-resolution BGRA
+/// wallpaper buffers in the background so the very first physical screen rotation commits in `~1.5 ms`.
+pub fn prewarm_wallpaper_orientations() {
+    for &(w, h) in &[(2944u32, 1840u32), (1840u32, 2944u32)] {
+        let spec = active_wallpaper_spec();
+        let already = wallpaper_bgra_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|e| e.spec == spec && e.w == w && e.h == h);
+        if already {
+            continue;
+        }
+        let need = (w as usize) * (h as usize) * 4;
+        let mut buf = vec![0u8; need];
+        populate_active_wallpaper_pixels(&mut buf, w, h, true);
+        let monet = crate::color::WallpaperMonet::extract(&buf, w as usize, h as usize, true);
+        let mut cache = wallpaper_bgra_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if active_wallpaper_spec() == spec && !cache.iter().any(|e| e.spec == spec && e.w == w && e.h == h) {
+            if cache.len() >= 2 {
+                cache.remove(0);
+            }
+            cache.push(CachedWallpaperBgra {
+                spec,
+                w,
+                h,
+                bgra: buf,
+                monet,
+            });
+        }
+    }
 }
 
 /// Renders the active user/ZUI wallpaper at full native `(w, h)` resolution with aspect-preserving
@@ -3119,9 +3414,38 @@ pub fn render_wallpaper_bgra_and_monet(
     if dst_bgra.len() < need || w == 0 || h == 0 {
         return active_wallpaper_monet();
     }
+    let spec = active_wallpaper_spec();
+    {
+        let cache = wallpaper_bgra_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache
+            .iter()
+            .find(|e| e.spec == spec && e.w == w && e.h == h && e.bgra.len() == need)
+        {
+            dst_bgra[..need].copy_from_slice(&hit.bgra);
+            let monet = hit.monet;
+            drop(cache);
+            *wallpaper_monet_store().lock().unwrap_or_else(|e| e.into_inner()) = monet;
+            return monet;
+        }
+    }
     populate_active_wallpaper_pixels(&mut dst_bgra[..need], w, h, true);
     let monet = crate::color::WallpaperMonet::extract(&dst_bgra[..need], w as usize, h as usize, true);
     *wallpaper_monet_store().lock().unwrap_or_else(|e| e.into_inner()) = monet;
+    {
+        let mut cache = wallpaper_bgra_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if active_wallpaper_spec() == spec && !cache.iter().any(|e| e.spec == spec && e.w == w && e.h == h) {
+            if cache.len() >= 2 {
+                cache.remove(0);
+            }
+            cache.push(CachedWallpaperBgra {
+                spec,
+                w,
+                h,
+                bgra: dst_bgra[..need].to_vec(),
+                monet,
+            });
+        }
+    }
     monet
 }
 
@@ -3210,7 +3534,37 @@ fn load_specific_wallpaper_file(
     if !path.is_file() {
         return false;
     }
-    let Some(bmp) = BitmapIcon::from_photo_file(path, 3200) else {
+    let (file_len, mtime_sec) = std::fs::metadata(path)
+        .ok()
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (m.len(), mt)
+        })
+        .unwrap_or((0, 0));
+    let bmp = {
+        let cache = wallpaper_bmp_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .as_ref()
+            .filter(|c| c.path == path && c.file_len == file_len && c.mtime_sec == mtime_sec)
+            .map(|c| c.bmp.clone())
+    }
+    .or_else(|| {
+        let decoded = std::sync::Arc::new(BitmapIcon::from_photo_file(path, 3200)?);
+        *wallpaper_bmp_cache().lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(CachedWallpaperBitmap {
+                path: path.to_path_buf(),
+                file_len,
+                mtime_sec,
+                bmp: decoded.clone(),
+            });
+        Some(decoded)
+    });
+    let Some(bmp) = bmp else {
         return false;
     };
     let sw = bmp.pixmap.width() as usize;
@@ -3493,5 +3847,87 @@ mod tests {
             non_zero > 320 * 170,
             "expected full rendered frame, got {non_zero}"
         );
+    }
+
+    #[test]
+    fn top_left_bin0_blended_glyphs_and_icons_flush_before_transfer_readback() {
+        let mut canvas = Canvas::new(2944, 72, 2.0);
+        canvas.set_screen_context(0.0, 0.0, 1472.0, 920.0);
+        let pal = Palette::for_skin(Skin::GlassLight);
+        canvas.fill_wallpaper_liquid_glass(
+            RectF::new(0.0, 0.0, 1472.0, 36.0),
+            [0.0; 4],
+            &pal,
+            Rgba::rgba_f(255, 255, 255, 0.26),
+            Rgba::TRANSPARENT,
+            0.12,
+            1.0,
+        );
+        let icons = IconSet::new();
+        let mut txt = TextEngine::new();
+        let ink = Rgba::rgb(10, 14, 24);
+        txt.draw_in_rect(
+            &mut canvas,
+            "08:38",
+            RectF::new(16.0, 0.0, 48.0, 36.0),
+            13.4,
+            FontWeight::SemiBold,
+            ink,
+            Align::Left,
+        );
+        icons.draw(
+            &mut canvas,
+            "edit",
+            RectF::new(68.0, 9.5, 17.0, 17.0),
+            ink,
+            1.95,
+        );
+        let mut bgra = vec![0u8; 2944 * 72 * 4];
+        assert!(canvas.render_to_wayland_argb8888(&mut bgra));
+        // Verify upper half (`y = 24..31` physical px inside Adreno GMEM Bin `(0, 0)` `576x32`)
+        // contains dark blended glyph & vector-icon strokes relative to row `y = 10` backdrop.
+        let mut upper_ink_px = 0usize;
+        for y in 24..32 {
+            for x in 32..200 {
+                let bg_off = (10 * 2944 + x) * 4;
+                let px_off = (y * 2944 + x) * 4;
+                let bg_lum = (bgra[bg_off] as i32 + bgra[bg_off + 1] as i32 + bgra[bg_off + 2] as i32) / 3;
+                let px_lum = (bgra[px_off] as i32 + bgra[px_off + 1] as i32 + bgra[px_off + 2] as i32) / 3;
+                if bg_lum - px_lum > 40 {
+                    upper_ink_px += 1;
+                }
+            }
+        }
+        assert!(
+            upper_ink_px >= 80,
+            "top-left GMEM bin (y=24..31, x=32..200) lost blended ink: only {upper_ink_px} dark pixels"
+        );
+    }
+
+    #[test]
+    fn wsi_present_error_classifies_dpms_timeouts_and_rebuilds_as_transient() {
+        use super::WsiPresentError;
+        use ash::vk;
+
+        assert!(matches!(
+            WsiPresentError::from_vk("acquire", vk::Result::TIMEOUT),
+            WsiPresentError::Transient(_)
+        ));
+        assert!(matches!(
+            WsiPresentError::from_vk("acquire", vk::Result::NOT_READY),
+            WsiPresentError::Transient(_)
+        ));
+        assert!(matches!(
+            WsiPresentError::from_vk("acquire", vk::Result::ERROR_OUT_OF_DATE_KHR),
+            WsiPresentError::Transient(_)
+        ));
+        assert!(matches!(
+            WsiPresentError::from_vk("acquire", vk::Result::ERROR_SURFACE_LOST_KHR),
+            WsiPresentError::Transient(_)
+        ));
+        assert!(matches!(
+            WsiPresentError::from_vk("submit", vk::Result::ERROR_DEVICE_LOST),
+            WsiPresentError::Fatal(_)
+        ));
     }
 }

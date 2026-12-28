@@ -1,0 +1,1214 @@
+From 8206da0648237b2bb40a261a522f0ef8940da398 Mon Sep 17 00:00:00 2001
+From: tb520fu-builder <builder@local>
+Date: Wed, 23 Dec 2026 06:20:17 -0500
+Subject: [PATCH 16/16] ASoC, drm/msm, thermal, tee & dts: tb520fu:
+ AudioReach/GPU/TSENS S3 fixes, stock GPU OPP and TEE/ns hardening
+
+- Stop q6apm-dai playback queue from exhausting GLINK intents on SYNC_PTR after stop/reset (Perry Dale 1/2 & 2/2) and publish q6apm/q6prm drvdata with release semantics (822f34b6506f).
+- Force runtime suspend across system sleep for LPASS RX/TX/VA/WSA macros, SoundWire masters with clock-stop, and SM8650 LPASS LPI pinctrl so LPASS/CX collapse cleanly across S3 without clock imbalance.
+- Add Adreno preemption-aware per-ring hangcheck (bbc0e4ae5232, ee76c7bb34db) and restore stock safe Adreno 750 OPP voltages for 310..834 MHz by default in TB520FU DTS (retaining 155 MHz idle and 903 MHz stock TURBO).
+- Mask TSENS lower-threshold interrupts in prepare() across system suspend.
+- Harden qseecom_tee_supp_recv/listener_release against UAF and error-path ref leaks, bound mdt_loader split segment index < 100, and anchor tb520fu_zui_is_current_container() to the hierarchical PID namespace alongside UTS.
+---
+ .../boot/dts/qcom/sm8650-lenovo-tb520fu.dts   |  50 +-----
+ drivers/gpu/drm/msm/adreno/a5xx_gpu.c         |   5 +-
+ drivers/gpu/drm/msm/adreno/a6xx_gmu.c         |   6 +-
+ drivers/gpu/drm/msm/adreno/a6xx_gpu.c         |  51 ++++--
+ drivers/gpu/drm/msm/adreno/a6xx_gpu.h         |   1 +
+ drivers/gpu/drm/msm/adreno/a6xx_preempt.c     |  32 +++-
+ drivers/gpu/drm/msm/adreno/a8xx_gpu.c         |  12 +-
+ drivers/gpu/drm/msm/adreno/adreno_gpu.c       |   3 +-
+ drivers/gpu/drm/msm/msm_gpu.c                 |  56 ++++--
+ drivers/gpu/drm/msm/msm_gpu.h                 |  11 ++
+ drivers/gpu/drm/msm/msm_ringbuffer.h          |  10 ++
+ .../pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c   |   1 +
+ drivers/soc/qcom/mdt_loader.c                 |   2 +-
+ drivers/soundwire/qcom.c                      |  23 +++
+ drivers/tee/qseecom/core.c                    |  94 +++++-----
+ drivers/thermal/qcom/tsens.c                  |  28 ++-
+ kernel/tb520fu_zui_hook.c                     |  15 +-
+ sound/soc/codecs/lpass-rx-macro.c             |   1 +
+ sound/soc/codecs/lpass-tx-macro.c             |   1 +
+ sound/soc/codecs/lpass-va-macro.c             |   1 +
+ sound/soc/codecs/lpass-wsa-macro.c            |   1 +
+ sound/soc/qcom/qdsp6/q6apm-dai.c              | 166 ++++++++++++++++--
+ sound/soc/qcom/qdsp6/q6apm.c                  |  10 +-
+ sound/soc/qcom/qdsp6/q6prm.c                  |   9 +-
+ 24 files changed, 426 insertions(+), 163 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts b/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts
+index 5b71d4ae7..11a481497 100644
+--- a/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts
++++ b/arch/arm64/boot/dts/qcom/sm8650-lenovo-tb520fu.dts
+@@ -1964,6 +1964,11 @@ &gpu_zap_shader {
+  * Preserves 629 MHz @ SVS_L0 (144) above the measured hardware ACD clock-stretch boundary.
+  */
+ &gpu_opp_table {
++	/*
++	 * Default to upstream/stock Qualcomm OPP voltages across 231..834 MHz for
++	 * out-of-the-box silicon-lottery stability; per-board undervolting is opt-in.
++	 * Only add the 155 MHz desktop-idle floor and 903 MHz stock TURBO bin.
++	 */
+ 	opp-155000000 {
+ 		opp-hz = /bits/ 64 <155000000>;
+ 		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D2>;
+@@ -1971,51 +1976,6 @@ opp-155000000 {
+ 		qcom,opp-acd-level = <0xc82f5ffd>;
+ 	};
+ 
+-	opp-310000000 {
+-		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D2>;
+-		qcom,opp-acd-level = <0xc82f5ffd>;
+-	};
+-
+-	opp-366000000 {
+-		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D1>;
+-		qcom,opp-acd-level = <0xc82c5ffd>;
+-	};
+-
+-	opp-422000000 {
+-		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_D1>;
+-		qcom,opp-acd-level = <0xc82c5ffd>;
+-	};
+-
+-	opp-500000000 {
+-		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
+-		qcom,opp-acd-level = <0xc02d5ffd>;
+-	};
+-
+-	opp-578000000 {
+-		opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS_L1>;
+-		qcom,opp-acd-level = <0xc02a5ffd>;
+-	};
+-
+-	opp-680000000 {
+-		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L0>;
+-		qcom,opp-acd-level = <0x882a5ffd>;
+-	};
+-
+-	opp-720000000 {
+-		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
+-		qcom,opp-acd-level = <0x882a5ffd>;
+-	};
+-
+-	opp-770000000 {
+-		opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
+-		qcom,opp-acd-level = <0x882a5ffd>;
+-	};
+-
+-	opp-834000000 {
+-		opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
+-		qcom,opp-acd-level = <0x882a5ffd>;
+-	};
+-
+ 	opp-903000000 {
+ 		opp-hz = /bits/ 64 <903000000>;
+ 		opp-level = <RPMH_REGULATOR_LEVEL_TURBO>;
+diff --git a/drivers/gpu/drm/msm/adreno/a5xx_gpu.c b/drivers/gpu/drm/msm/adreno/a5xx_gpu.c
+index 4af6501ef..e23763fb7 100644
+--- a/drivers/gpu/drm/msm/adreno/a5xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a5xx_gpu.c
+@@ -1251,10 +1251,7 @@ static void a5xx_fault_detect_irq(struct msm_gpu *gpu)
+ 		gpu_read64(gpu, REG_A5XX_CP_IB2_BASE),
+ 		gpu_read(gpu, REG_A5XX_CP_IB2_BUFSZ));
+ 
+-	/* Turn off the hangcheck timer to keep it from bothering us */
+-	timer_delete(&gpu->hangcheck_timer);
+-
+-	kthread_queue_work(gpu->worker, &gpu->recover_work);
++	msm_trigger_recovery(gpu);
+ }
+ 
+ #define RBBM_ERROR_MASK \
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+index a1561ca41..bf686d846 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gmu.c
+@@ -28,11 +28,7 @@ static void a6xx_gmu_fault(struct a6xx_gmu *gmu)
+ 	/* FIXME: add a banner here */
+ 	gmu->hung = true;
+ 
+-	/* Turn off the hangcheck timer while we are resetting */
+-	timer_delete(&gpu->hangcheck_timer);
+-
+-	/* Queue the GPU handler because we need to treat this as a recovery */
+-	kthread_queue_work(gpu->worker, &gpu->recover_work);
++	msm_trigger_recovery(gpu);
+ }
+ 
+ static irqreturn_t a6xx_gmu_irq(int irq, void *data)
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+index 3e4afaa53..6d0424ea3 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.c
+@@ -519,6 +519,9 @@ static void a7xx_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+ 	get_stats_counter(ring, rbbm_perfctr_cp0, rbmemptr_stats(ring, index, cpcycles_start));
+ 	get_stats_counter(ring, cp_always_on_context, rbmemptr_stats(ring, index, alwayson_start));
+ 
++	get_stats_counter(ring, cp_always_on_context,
++		rbmemptr(ring, last_job_start_ctx));
++
+ 	OUT_PKT7(ring, CP_THREAD_CONTROL, 1);
+ 	OUT_RING(ring, CP_SET_THREAD_BOTH);
+ 
+@@ -1474,8 +1477,11 @@ static int hw_init(struct msm_gpu *gpu)
+ 	/* Always come up on rb 0 */
+ 	a6xx_gpu->cur_ring = gpu->rb[0];
+ 
+-	for (i = 0; i < gpu->nr_rings; i++)
++	for (i = 0; i < gpu->nr_rings; i++) {
+ 		gpu->rb[i]->cur_ctx_seqno = 0;
++		gpu->rb[i]->memptrs->last_job_start_ctx = 0;
++		gpu->rb[i]->memptrs->last_active_ctxcycles = 0;
++	}
+ 
+ 	/* Enable the SQE_to start the CP engine */
+ 	gpu_write(gpu, REG_A6XX_CP_SQE_CNTL, 1);
+@@ -1842,13 +1848,10 @@ static void a6xx_fault_detect_irq(struct msm_gpu *gpu)
+ 		gpu_read64(gpu, REG_A6XX_CP_IB2_BASE),
+ 		gpu_read(gpu, REG_A6XX_CP_IB2_REM_SIZE));
+ 
+-	/* Turn off the hangcheck timer to keep it from bothering us */
+-	timer_delete(&gpu->hangcheck_timer);
+-
+ 	/* Turn off interrupts to avoid triggering recovery again */
+ 	gpu_write(gpu, REG_A6XX_RBBM_INT_0_MASK, 0);
+ 
+-	kthread_queue_work(gpu->worker, &gpu->recover_work);
++	msm_trigger_recovery(gpu);
+ }
+ 
+ static void a7xx_sw_fuse_violation_irq(struct msm_gpu *gpu)
+@@ -1865,11 +1868,8 @@ static void a7xx_sw_fuse_violation_irq(struct msm_gpu *gpu)
+ 	 * to legacy blending.
+ 	 */
+ 	if (status & (A7XX_CX_MISC_SW_FUSE_VALUE_RAYTRACING |
+-		      A7XX_CX_MISC_SW_FUSE_VALUE_LPAC)) {
+-		timer_delete(&gpu->hangcheck_timer);
+-
+-		kthread_queue_work(gpu->worker, &gpu->recover_work);
+-	}
++		      A7XX_CX_MISC_SW_FUSE_VALUE_LPAC))
++		msm_trigger_recovery(gpu);
+ }
+ 
+ static void a6xx_gpu_keepalive_vote(struct msm_gpu *gpu, bool on)
+@@ -2299,6 +2299,36 @@ static u64 a6xx_get_timestamp(struct msm_gpu *gpu)
+ 	return gpu_read64(gpu, REG_A6XX_CP_ALWAYS_ON_COUNTER);
+ }
+ 
++static int a6xx_get_ctx_timestamp(struct msm_ringbuffer *ring, uint64_t *value)
++{
++	struct msm_gpu *gpu = ring->gpu;
++	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
++	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
++	int ret = 0;
++
++	/* Hold runtime-PM ref and inhibit IFPC while reading GPU context regs: */
++	if (!pm_runtime_get_if_active(&gpu->pdev->dev))
++		return -EBUSY;
++
++	a6xx_gmu_sysprof_setup(gpu, true);
++
++	if (gpu->nr_rings > 1) {
++		scoped_guard(spinlock_irqsave, &a6xx_gpu->eval_lock) {
++			if (a6xx_in_preempt(a6xx_gpu) || ring != a6xx_gpu->cur_ring)
++				ret = -EBUSY;
++			else
++				*value = gpu_read64(gpu, REG_A6XX_CP_ALWAYS_ON_CONTEXT);
++		}
++	} else {
++		*value = gpu_read64(gpu, REG_A6XX_CP_ALWAYS_ON_CONTEXT);
++	}
++
++	a6xx_gmu_sysprof_setup(gpu, false);
++	pm_runtime_put(&gpu->pdev->dev);
++
++	return ret;
++}
++
+ static struct msm_ringbuffer *a6xx_active_ring(struct msm_gpu *gpu)
+ {
+ 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+@@ -2827,6 +2857,7 @@ const struct adreno_gpu_funcs a6xx_gpu_funcs = {
+ 		.progress = a6xx_progress,
+ 		.sysprof_setup = a6xx_gmu_sysprof_setup,
+ 		.perfcntr_configure = a6xx_perfcntr_configure,
++		.get_ctx_timestamp = a6xx_get_ctx_timestamp,
+ 	},
+ 	.init = a6xx_gpu_init,
+ 	.get_timestamp = a6xx_gmu_get_timestamp,
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+index 62a19e22e..bca6cc146 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/a6xx_gpu.h
+@@ -105,6 +105,7 @@ struct a6xx_gpu {
+ 	struct drm_gem_object *preempt_postamble_bo;
+ 	void *preempt_postamble_ptr;
+ 	uint64_t preempt_postamble_iova;
++	uint64_t preempt_postamble_cntreset_end;
+ 	uint64_t preempt_postamble_len;
+ 	bool postamble_enabled;
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/a6xx_preempt.c b/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+index df8d4f3e8..1ce224a34 100644
+--- a/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_preempt.c
+@@ -21,14 +21,18 @@ static void a6xx_preempt_timer(struct timer_list *t)
+ 		return;
+ 
+ 	dev_err(dev->dev, "%s: preemption timed out\n", gpu->name);
+-	kthread_queue_work(gpu->worker, &gpu->recover_work);
++	msm_trigger_recovery(gpu);
+ }
+ 
+-static void preempt_prepare_postamble(struct a6xx_gpu *a6xx_gpu)
++static void preempt_prepare_postamble(struct a6xx_gpu *a6xx_gpu, struct msm_ringbuffer *ring)
+ {
+ 	u32 *postamble = a6xx_gpu->preempt_postamble_ptr;
++	uint64_t last_active_ctxcycles = 0;
+ 	u32 count = 0;
+ 
++	if (ring)
++		last_active_ctxcycles = rbmemptr(ring, last_active_ctxcycles);
++
+ 	postamble[count++] = PKT7(CP_REG_RMW, 3);
+ 	postamble[count++] = REG_A6XX_RBBM_PERFCTR_SRAM_INIT_CMD;
+ 	postamble[count++] = 0;
+@@ -43,6 +47,17 @@ static void preempt_prepare_postamble(struct a6xx_gpu *a6xx_gpu)
+ 	postamble[count++] = CP_WAIT_REG_MEM_4_MASK(0x1);
+ 	postamble[count++] = CP_WAIT_REG_MEM_5_DELAY_LOOP_CYCLES(0);
+ 
++	a6xx_gpu->preempt_postamble_cntreset_end = count;
++
++	if (last_active_ctxcycles) {
++		postamble[count++] = PKT7(CP_REG_TO_MEM, 3);
++		postamble[count++] = CP_REG_TO_MEM_0_REG(REG_A6XX_CP_ALWAYS_ON_CONTEXT) |
++			CP_REG_TO_MEM_0_CNT(2) |
++			CP_REG_TO_MEM_0_IS_64B;
++		postamble[count++] = lower_32_bits(last_active_ctxcycles);
++		postamble[count++] = upper_32_bits(last_active_ctxcycles);
++	}
++
+ 	a6xx_gpu->preempt_postamble_len = count;
+ 
+ 	a6xx_gpu->postamble_enabled = true;
+@@ -54,9 +69,9 @@ static void preempt_disable_postamble(struct a6xx_gpu *a6xx_gpu)
+ 
+ 	/*
+ 	 * Disable the postamble by replacing the first packet header with a NOP
+-	 * that covers the whole buffer.
++	 * that skips the counters reset part.
+ 	 */
+-	*postamble = PKT7(CP_NOP, (a6xx_gpu->preempt_postamble_len - 1));
++	*postamble = PKT7(CP_NOP, (a6xx_gpu->preempt_postamble_cntreset_end - 1));
+ 
+ 	a6xx_gpu->postamble_enabled = false;
+ }
+@@ -281,10 +296,9 @@ void a6xx_preempt_trigger(struct msm_gpu *gpu)
+ 	/* Enable or disable postamble as needed */
+ 	sysprof = msm_gpu_sysprof_no_perfcntr_zap(gpu);
+ 
+-	if (!sysprof && !a6xx_gpu->postamble_enabled)
+-		preempt_prepare_postamble(a6xx_gpu);
+-
+-	if (sysprof && a6xx_gpu->postamble_enabled)
++	if (!sysprof)
++		preempt_prepare_postamble(a6xx_gpu, ring);
++	else
+ 		preempt_disable_postamble(a6xx_gpu);
+ 
+ 	/* Set the preemption state to triggered */
+@@ -387,7 +401,7 @@ void a6xx_preempt_init(struct msm_gpu *gpu)
+ 	if (IS_ERR(a6xx_gpu->preempt_postamble_ptr))
+ 		goto fail;
+ 
+-	preempt_prepare_postamble(a6xx_gpu);
++	preempt_prepare_postamble(a6xx_gpu, NULL);
+ 
+ 	timer_setup(&a6xx_gpu->preempt_timer, a6xx_preempt_timer, 0);
+ 
+diff --git a/drivers/gpu/drm/msm/adreno/a8xx_gpu.c b/drivers/gpu/drm/msm/adreno/a8xx_gpu.c
+index f892731cd..3a2ec31d9 100644
+--- a/drivers/gpu/drm/msm/adreno/a8xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a8xx_gpu.c
+@@ -1188,10 +1188,7 @@ static void a8xx_fault_detect_irq(struct msm_gpu *gpu)
+ 	a8xx_aperture_release(gpu, flags);
+ 	a8xx_aperture_clear(gpu);
+ 
+-	/* Turn off the hangcheck timer to keep it from bothering us */
+-	timer_delete(&gpu->hangcheck_timer);
+-
+-	kthread_queue_work(gpu->worker, &gpu->recover_work);
++	msm_trigger_recovery(gpu);
+ }
+ 
+ static void a8xx_sw_fuse_violation_irq(struct msm_gpu *gpu)
+@@ -1208,11 +1205,8 @@ static void a8xx_sw_fuse_violation_irq(struct msm_gpu *gpu)
+ 	 * to legacy blending.
+ 	 */
+ 	if (status & (A7XX_CX_MISC_SW_FUSE_VALUE_RAYTRACING |
+-		      A7XX_CX_MISC_SW_FUSE_VALUE_LPAC)) {
+-		timer_delete(&gpu->hangcheck_timer);
+-
+-		kthread_queue_work(gpu->worker, &gpu->recover_work);
+-	}
++		      A7XX_CX_MISC_SW_FUSE_VALUE_LPAC))
++		msm_trigger_recovery(gpu);
+ }
+ 
+ irqreturn_t a8xx_irq(struct msm_gpu *gpu)
+diff --git a/drivers/gpu/drm/msm/adreno/adreno_gpu.c b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+index 54f337475..553dfbf05 100644
+--- a/drivers/gpu/drm/msm/adreno/adreno_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/adreno_gpu.c
+@@ -335,7 +335,8 @@ int adreno_fault_handler(struct msm_gpu *gpu, unsigned long iova, int flags,
+ 		struct msm_gpu_fault_info fault_info = {};
+ 
+ 		/* Turn off the hangcheck timer to keep it from bothering us */
+-		timer_delete(&gpu->hangcheck_timer);
++		for (int i = 0; i < gpu->nr_rings; i++)
++			timer_delete(&gpu->rb[i]->hangcheck_timer);
+ 
+ 		/* Let any concurrent GMU transactions know that the MMU may be
+ 		 * blocked for a while and they should wait on us.
+diff --git a/drivers/gpu/drm/msm/msm_gpu.c b/drivers/gpu/drm/msm/msm_gpu.c
+index 831911904..c945cc2aa 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -593,7 +593,9 @@ static void recover_worker(struct kthread_work *work)
+ void msm_gpu_fault_crashstate_capture(struct msm_gpu *gpu, struct msm_gpu_fault_info *fault_info)
+ {
+ 	struct msm_gem_submit *submit;
+-	struct msm_ringbuffer *cur_ring = gpu->funcs->active_ring(gpu);
++	struct msm_ringbuffer *cur_ring = gpu->hung_ring ?
++		gpu->hung_ring : gpu->funcs->active_ring(gpu);
++	gpu->hung_ring = NULL;
+ 	char *comm = NULL, *cmd = NULL;
+ 	unsigned int noreclaim_flag;
+ 
+@@ -629,11 +631,11 @@ void msm_gpu_fault_crashstate_capture(struct msm_gpu *gpu, struct msm_gpu_fault_
+ 	mutex_unlock(&gpu->lock);
+ }
+ 
+-static void hangcheck_timer_reset(struct msm_gpu *gpu)
++static void hangcheck_ring_timer_reset(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
+ {
+ 	struct msm_drm_private *priv = gpu->dev->dev_private;
+-	mod_timer(&gpu->hangcheck_timer,
+-			round_jiffies_up(jiffies + msecs_to_jiffies(priv->hangcheck_period)));
++	mod_timer(&ring->hangcheck_timer,
++			  round_jiffies_up(jiffies + msecs_to_jiffies(priv->hangcheck_period)));
+ }
+ 
+ static bool made_progress(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
+@@ -651,11 +653,31 @@ static bool made_progress(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
+ 	return true;
+ }
+ 
+-static void hangcheck_handler(struct timer_list *t)
++static bool check_ring_timeout(struct msm_ringbuffer *ring, unsigned long timeout)
++{
++	struct msm_gpu *gpu = ring->gpu;
++	u64 start, end;
++
++	if (!gpu->funcs->get_ctx_timestamp)
++		return !made_progress(gpu, ring);
++
++	start = ring->memptrs->last_job_start_ctx;
++
++	if (gpu->funcs->get_ctx_timestamp(ring, &end))
++		end = ring->memptrs->last_active_ctxcycles;
++
++	if (end >= start)
++		return (end - start) > timeout;
++	else
++		return false;
++}
++
++static void hangcheck_worker(struct kthread_work *work)
+ {
+-	struct msm_gpu *gpu = timer_container_of(gpu, t, hangcheck_timer);
++	struct msm_ringbuffer *ring = container_of(work, struct msm_ringbuffer, hangcheck_work);
++	struct msm_gpu *gpu = ring->gpu;
++	struct msm_drm_private *priv = gpu->dev->dev_private;
+ 	struct drm_device *dev = gpu->dev;
+-	struct msm_ringbuffer *ring = gpu->funcs->active_ring(gpu);
+ 	uint32_t fence = ring->memptrs->fence;
+ 
+ 	if (fence != ring->hangcheck_fence) {
+@@ -663,7 +685,7 @@ static void hangcheck_handler(struct timer_list *t)
+ 		ring->hangcheck_fence = fence;
+ 		ring->hangcheck_progress_retries = 0;
+ 	} else if (fence_before(fence, ring->fctx->last_fence) &&
+-			!made_progress(gpu, ring)) {
++			check_ring_timeout(ring, priv->hangcheck_period * 19200)) {
+ 		/* no progress and not done.. hung! */
+ 		ring->hangcheck_fence = fence;
+ 		ring->hangcheck_progress_retries = 0;
+@@ -674,17 +696,26 @@ static void hangcheck_handler(struct timer_list *t)
+ 		DRM_DEV_ERROR(dev->dev, "%s:     submitted fence: %u\n",
+ 				gpu->name, ring->fctx->last_fence);
+ 
++		gpu->hung_ring = ring;
+ 		kthread_queue_work(gpu->worker, &gpu->recover_work);
+ 	}
+ 
+ 	/* if still more pending work, reset the hangcheck timer: */
+ 	if (fence_after(ring->fctx->last_fence, ring->hangcheck_fence))
+-		hangcheck_timer_reset(gpu);
++		hangcheck_ring_timer_reset(gpu, ring);
+ 
+ 	/* workaround for missing irq: */
+ 	msm_gpu_retire(gpu);
+ }
+ 
++static void hangcheck_handler(struct timer_list *t)
++{
++	struct msm_ringbuffer *ring = timer_container_of(ring, t, hangcheck_timer);
++	struct msm_gpu *gpu = ring->gpu;
++
++	kthread_queue_work(gpu->worker, &ring->hangcheck_work);
++}
++
+ /*
+  * Cmdstream submission/retirement:
+  */
+@@ -826,7 +857,7 @@ void msm_gpu_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
+ 	submit->ring->cur_ctx_seqno = submit->queue->ctx->seqno;
+ 
+ 	pm_runtime_put(&gpu->pdev->dev);
+-	hangcheck_timer_reset(gpu);
++	hangcheck_ring_timer_reset(gpu, submit->ring);
+ }
+ 
+ /*
+@@ -923,8 +954,6 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
+ 	if (funcs->progress)
+ 		priv->hangcheck_period /= 2;
+ 
+-	timer_setup(&gpu->hangcheck_timer, hangcheck_handler, 0);
+-
+ 	/* Map registers: */
+ 	gpu->mmio = msm_ioremap(pdev, config->ioname);
+ 	if (IS_ERR(gpu->mmio)) {
+@@ -1006,6 +1035,9 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
+ 			goto fail;
+ 		}
+ 
++		timer_setup(&gpu->rb[i]->hangcheck_timer, hangcheck_handler, 0);
++		kthread_init_work(&gpu->rb[i]->hangcheck_work, hangcheck_worker);
++
+ 		memptrs += sizeof(struct msm_rbmemptrs);
+ 		memptrs_iova += sizeof(struct msm_rbmemptrs);
+ 	}
+diff --git a/drivers/gpu/drm/msm/msm_gpu.h b/drivers/gpu/drm/msm/msm_gpu.h
+index bc5b31eb1..56feb50d7 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.h
++++ b/drivers/gpu/drm/msm/msm_gpu.h
+@@ -101,6 +101,7 @@ struct msm_gpu_funcs {
+ 
+ 	/* Flush perfcntrs before reading (optional): */
+ 	void (*perfcntr_flush)(struct msm_gpu *gpu);
++	int (*get_ctx_timestamp)(struct msm_ringbuffer *ring, uint64_t *value);
+ };
+ 
+ /* Additional state for iommu faults: */
+@@ -241,6 +242,8 @@ struct msm_gpu {
+ 	/* work for handling GPU recovery: */
+ 	struct kthread_work recover_work;
+ 
++	struct msm_ringbuffer *hung_ring;
++
+ 	/** retire_event: notified when submits are retired: */
+ 	wait_queue_head_t retire_event;
+ 
+@@ -790,6 +793,14 @@ static inline void msm_gpu_crashstate_put(struct msm_gpu *gpu)
+ 	mutex_unlock(&gpu->lock);
+ }
+ 
++static inline void msm_trigger_recovery(struct msm_gpu *gpu)
++{
++	for (int i = 0; i < gpu->nr_rings; i++)
++		timer_delete(&gpu->rb[i]->hangcheck_timer);
++
++	kthread_queue_work(gpu->worker, &gpu->recover_work);
++}
++
+ void msm_gpu_fault_crashstate_capture(struct msm_gpu *gpu, struct msm_gpu_fault_info *fault_info);
+ 
+ /*
+diff --git a/drivers/gpu/drm/msm/msm_ringbuffer.h b/drivers/gpu/drm/msm/msm_ringbuffer.h
+index 0bfb6b0f4..6209c2fd3 100644
+--- a/drivers/gpu/drm/msm/msm_ringbuffer.h
++++ b/drivers/gpu/drm/msm/msm_ringbuffer.h
+@@ -39,6 +39,9 @@ struct msm_rbmemptrs {
+ 	volatile u32 context_idr;
+ 
+ 	volatile u32 perfcntr_fence;
++
++	volatile u64 last_job_start_ctx;
++	volatile u64 last_active_ctxcycles;
+ };
+ 
+ struct msm_cp_state {
+@@ -77,6 +80,13 @@ struct msm_ringbuffer {
+ 	uint64_t memptrs_iova;
+ 	struct msm_fence_context *fctx;
+ 
++	/* Hang and Inactivity Detection:
++	 */
++	struct timer_list hangcheck_timer;
++
++	/* work for handling GPU hangcheck: */
++	struct kthread_work hangcheck_work;
++
+ 	/**
+ 	 * hangcheck_progress_retries:
+ 	 *
+diff --git a/drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c b/drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c
+index bc7889c99..e33d4360c 100644
+--- a/drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm8650-lpass-lpi.c
+@@ -220,6 +220,7 @@ static const struct of_device_id lpi_pinctrl_of_match[] = {
+ MODULE_DEVICE_TABLE(of, lpi_pinctrl_of_match);
+ 
+ static const struct dev_pm_ops lpi_pinctrl_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+ };
+ 
+diff --git a/drivers/soc/qcom/mdt_loader.c b/drivers/soc/qcom/mdt_loader.c
+index a4858ee3f..6c680e23c 100644
+--- a/drivers/soc/qcom/mdt_loader.c
++++ b/drivers/soc/qcom/mdt_loader.c
+@@ -177,7 +177,7 @@ static ssize_t mdt_load_split_segment_sz(void *ptr, size_t filesz,
+ 	const struct firmware *seg_fw;
+ 	ssize_t ret;
+ 
+-	if (strlen(fw_name) < 4)
++	if (strlen(fw_name) < 4 || segment >= 100)
+ 		return -EINVAL;
+ 
+ 	char *seg_name __free(kfree) = kstrdup(fw_name, GFP_KERNEL);
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index a4cb62897..bba8f8b7c 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -225,6 +225,7 @@ struct qcom_swrm_ctrl {
+ 	u32 slave_status;
+ 	u32 wr_fifo_depth;
+ 	bool clock_stop_not_supported;
++	bool sleep_suspended;
+ 	/* Per-Slave SCP_ADDRPAGE1/2 shadow; -1 = unknown. */
+ 	s16 page1_cache[SDW_MAX_DEVICES + 1];
+ 	s16 page2_cache[SDW_MAX_DEVICES + 1];
+@@ -1901,7 +1902,29 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
++static int __maybe_unused swrm_suspend(struct device *dev)
++{
++	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
++
++	ctrl->sleep_suspended = !ctrl->clock_stop_not_supported;
++	if (!ctrl->sleep_suspended)
++		return 0;
++
++	return pm_runtime_force_suspend(dev);
++}
++
++static int __maybe_unused swrm_resume(struct device *dev)
++{
++	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
++
++	if (!ctrl->sleep_suspended)
++		return 0;
++
++	return pm_runtime_force_resume(dev);
++}
++
+ static const struct dev_pm_ops swrm_dev_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(swrm_suspend, swrm_resume)
+ 	SET_RUNTIME_PM_OPS(swrm_runtime_suspend, swrm_runtime_resume, NULL)
+ };
+ 
+diff --git a/drivers/tee/qseecom/core.c b/drivers/tee/qseecom/core.c
+index 2611b1187..b03e6f58c 100644
+--- a/drivers/tee/qseecom/core.c
++++ b/drivers/tee/qseecom/core.c
+@@ -118,6 +118,7 @@ struct qseecom_tee_supp {
+ 	u32 status;
+ 	unsigned int users;
+ 	struct tee_context *recv_ctx;
++	struct tee_shm *inflight_shm;
+ };
+ 
+ /**
+@@ -643,6 +644,7 @@ static int qseecom_tee_open_session(struct tee_context *ctx,
+ 	 * running. Fall back to asking TZ for the boot-loaded ones.
+ 	 */
+ 	app_id = qseecom_tee_app_get(ctxdata->qtee, app_name, &app_gen);
++	bool from_registry = (app_id != 0);
+ 	if (!app_id) {
+ 		ret = qcom_scm_qseecom_app_get_id(app_name, &app_id);
+ 		if (ret) {
+@@ -655,8 +657,11 @@ static int qseecom_tee_open_session(struct tee_context *ctx,
+ 
+ 	ret = qseecom_tee_session_add(ctxdata, app_id, app_gen, NULL,
+ 				      &arg->session);
+-	if (ret)
++	if (ret) {
++		if (from_registry)
++			qseecom_tee_app_put(ctxdata->qtee, app_id, app_gen);
+ 		return ret;
++	}
+ 
+ 	arg->ret = 0;
+ 	arg->ret_origin = 0;
+@@ -1102,6 +1107,14 @@ static void qseecom_tee_listener_release(struct qseecom_tee *qtee,
+ 		return;
+ 	}
+ 
++	scoped_guard(mutex, &qtee->supp.mutex) {
++		if (qtee->supp.req == listener) {
++			qtee->supp.req = NULL;
++			qtee->supp.taken = false;
++			WRITE_ONCE(qtee->supp.pending, false);
++		}
++	}
++
+ 	qcom_tzmem_free(listener->buf);
+ 	tee_shm_put(listener->shm);
+ 	kfree(listener);
+@@ -1165,17 +1178,34 @@ static int qseecom_tee_supp_recv(struct tee_context *ctx, u32 *func,
+ 	 */
+ 	while (true) {
+ 		scoped_guard(mutex, &supp->mutex) {
++			if (supp->inflight_shm) {
++				tee_shm_put(supp->inflight_shm);
++				supp->inflight_shm = NULL;
++			}
+ 			listener = supp->req;
+ 			if (listener && !supp->taken) {
+-				supp->taken = true;
+-				supp->taken_gen = supp->req_gen;
+-				/*
+-				 * Taken, so no longer waiting to be taken.
+-				 * Leaving this set spins any other receiver.
+-				 */
+-				WRITE_ONCE(supp->pending, false);
+-				gen = supp->req_gen;
+-				goto got_request;
++				struct tee_shm *shm_ref = tee_shm_get_from_id(
++					listener->shm->ctx,
++					tee_shm_get_id(listener->shm));
++				if (!IS_ERR_OR_NULL(shm_ref)) {
++					supp->inflight_shm = shm_ref;
++					supp->taken = true;
++					supp->taken_gen = supp->req_gen;
++					WRITE_ONCE(supp->pending, false);
++					gen = supp->req_gen;
++
++					*func = listener->scm.id;
++					*num_params = 2;
++					param[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT;
++					param[0].u.value.a = gen;
++					param[0].u.value.b = 0;
++					param[0].u.value.c = 0;
++					param[1].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
++					param[1].u.memref.shm = shm_ref;
++					param[1].u.memref.shm_offs = 0;
++					param[1].u.memref.size = listener->scm.sb_len;
++					return 0;
++				}
+ 			}
+ 		}
+ 
+@@ -1183,42 +1213,6 @@ static int qseecom_tee_supp_recv(struct tee_context *ctx, u32 *func,
+ 					     READ_ONCE(supp->pending)))
+ 			return -ERESTARTSYS;
+ 	}
+-
+-got_request:
+-
+-	/*
+-	 * The request is already in the listener's buffer, which the
+-	 * supplicant registered and therefore already has mapped. It is handed
+-	 * back as a memref so the supplicant can tell which of its buffers to
+-	 * look at.
+-	 */
+-	*func = listener->scm.id;
+-	*num_params = 2;
+-
+-	/*
+-	 * Which request this is. The supplicant echoes it back in SUPPL_SEND
+-	 * so a late answer can be told from an answer to the request now
+-	 * outstanding. A generation the kernel never shows anyone cannot do
+-	 * that, because the answer would carry nothing to compare against.
+-	 *
+-	 * VALUE_INPUT, not VALUE_OUTPUT: direction is from the supplicant's
+-	 * point of view, and this is the kernel handing it something. It is
+-	 * also the only thing that works -- params_to_supp() copies a, b and c
+-	 * for the INPUT and INOUT cases and zeroes everything else, so an
+-	 * OUTPUT parameter arrives as zero. OP-TEE marks its equivalent the
+-	 * same way.
+-	 */
+-	param[0].attr = TEE_IOCTL_PARAM_ATTR_TYPE_VALUE_INPUT;
+-	param[0].u.value.a = gen;
+-	param[0].u.value.b = 0;
+-	param[0].u.value.c = 0;
+-
+-	param[1].attr = TEE_IOCTL_PARAM_ATTR_TYPE_MEMREF_INOUT;
+-	param[1].u.memref.shm = listener->shm;
+-	param[1].u.memref.shm_offs = 0;
+-	param[1].u.memref.size = listener->scm.sb_len;
+-
+-	return 0;
+ }
+ 
+ static int qseecom_tee_supp_send(struct tee_context *ctx, u32 ret,
+@@ -1367,8 +1361,13 @@ static void qseecom_tee_supp_close_context(struct tee_context *ctx)
+ 	scoped_guard(mutex, &qtee->supp.mutex) {
+ 		bool was_receiver = qtee->supp.recv_ctx == ctx;
+ 
+-		if (was_receiver)
++		if (was_receiver) {
+ 			qtee->supp.recv_ctx = NULL;
++			if (qtee->supp.inflight_shm) {
++				tee_shm_put(qtee->supp.inflight_shm);
++				qtee->supp.inflight_shm = NULL;
++			}
++		}
+ 
+ 		if (qtee->supp.users)
+ 			qtee->supp.users--;
+@@ -1682,6 +1681,7 @@ static int qseecom_tee_supp_open_session(struct tee_context *ctx,
+ 	listener->buf = qcom_tzmem_alloc(qtee->mempool, listener->len,
+ 					 GFP_KERNEL);
+ 	if (!listener->buf) {
++		tee_shm_put(shm);
+ 		kfree(listener);
+ 		return -ENOMEM;
+ 	}
+diff --git a/drivers/thermal/qcom/tsens.c b/drivers/thermal/qcom/tsens.c
+index ff7c573c6..8e3bd9d7d 100644
+--- a/drivers/thermal/qcom/tsens.c
++++ b/drivers/thermal/qcom/tsens.c
+@@ -1127,6 +1127,29 @@ static int tsens_get_temp(struct thermal_zone_device *tz, int *temp)
+ 	return priv->ops->get_temp(s, temp);
+ }
+ 
++static int __maybe_unused tsens_prepare(struct device *dev)
++{
++	struct tsens_priv *priv = dev_get_drvdata(dev);
++	unsigned int i;
++
++	if (tsens_version(priv) < VER_0_1)
++		return 0;
++
++	/*
++	 * The thermal core suspends every zone before device prepare
++	 * callbacks run, so a lower threshold crossed by falling
++	 * temperatures cannot be serviced and the level IRQ refires
++	 * until zones resume, aborting suspend once wake-armed.  Mask
++	 * LOWER across the transition; the first post-resume zone
++	 * update re-enables it through tsens_set_trips().  UPPER stays
++	 * armed so overheating still wakes the system.
++	 */
++	for (i = 0; i < priv->num_sensors; i++)
++		tsens_set_interrupt(priv, priv->sensor[i].hw_id, LOWER, false);
++
++	return 0;
++}
++
+ static int  __maybe_unused tsens_suspend(struct device *dev)
+ {
+ 	int ret = 0;
+@@ -1155,7 +1178,10 @@ static int __maybe_unused tsens_resume(struct device *dev)
+ 	return tsens_resume_common(priv);
+ }
+ 
+-static SIMPLE_DEV_PM_OPS(tsens_pm_ops, tsens_suspend, tsens_resume);
++static const struct dev_pm_ops tsens_pm_ops = {
++	.prepare = pm_sleep_ptr(tsens_prepare),
++	SET_SYSTEM_SLEEP_PM_OPS(tsens_suspend, tsens_resume)
++};
+ 
+ static const struct of_device_id tsens_table[] = {
+ 	{
+diff --git a/kernel/tb520fu_zui_hook.c b/kernel/tb520fu_zui_hook.c
+index 9c2201c28..0f3462ace 100644
+--- a/kernel/tb520fu_zui_hook.c
++++ b/kernel/tb520fu_zui_hook.c
+@@ -83,10 +83,23 @@ EXPORT_SYMBOL_GPL(tb520fu_zui_match_net_ns);
+ bool tb520fu_zui_is_current_container(void)
+ {
+ 	struct nsproxy *nsp = current->nsproxy;
++	const struct pid_namespace *pns;
++	u64 target_pid_ns;
++	int depth;
+ 
+ 	if (unlikely(!nsp))
+ 		return false;
+-	return tb520fu_zui_match_uts_ns(nsp->uts_ns);
++	if (tb520fu_zui_match_uts_ns(nsp->uts_ns))
++		return true;
++	target_pid_ns = (u64)atomic64_read(&zui_pid_ns_id);
++	if (!target_pid_ns)
++		return false;
++	pns = task_active_pid_ns(current);
++	for (depth = 0; pns && pns->level > 0 && depth < 32; pns = pns->parent, depth++) {
++		if (pns->ns.ns_id == target_pid_ns)
++			return true;
++	}
++	return false;
+ }
+ EXPORT_SYMBOL_GPL(tb520fu_zui_is_current_container);
+ 
+diff --git a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro.c
+index ab8a1c2b0..552102365 100644
+--- a/sound/soc/codecs/lpass-rx-macro.c
++++ b/sound/soc/codecs/lpass-rx-macro.c
+@@ -3999,6 +3999,7 @@ static int rx_macro_runtime_resume(struct device *dev)
+ }
+ 
+ static const struct dev_pm_ops rx_macro_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(rx_macro_runtime_suspend, rx_macro_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index def7dcc20..690f7c445 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -2435,6 +2435,7 @@ static int tx_macro_runtime_resume(struct device *dev)
+ }
+ 
+ static const struct dev_pm_ops tx_macro_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(tx_macro_runtime_suspend, tx_macro_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
+index 61b24a1e4..862457fbd 100644
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -1765,6 +1765,7 @@ static int va_macro_runtime_resume(struct device *dev)
+ 
+ 
+ static const struct dev_pm_ops va_macro_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(va_macro_runtime_suspend, va_macro_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/codecs/lpass-wsa-macro.c b/sound/soc/codecs/lpass-wsa-macro.c
+index e3fe8d0af..1eee98028 100644
+--- a/sound/soc/codecs/lpass-wsa-macro.c
++++ b/sound/soc/codecs/lpass-wsa-macro.c
+@@ -2891,6 +2891,7 @@ static int wsa_macro_runtime_resume(struct device *dev)
+ }
+ 
+ static const struct dev_pm_ops wsa_macro_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+ 	RUNTIME_PM_OPS(wsa_macro_runtime_suspend, wsa_macro_runtime_resume, NULL)
+ };
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6apm-dai.c b/sound/soc/qcom/qdsp6/q6apm-dai.c
+index 24c3f93fc..f109671f9 100644
+--- a/sound/soc/qcom/qdsp6/q6apm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6apm-dai.c
+@@ -91,6 +91,8 @@ struct q6apm_dai_rtd {
+ 	uint64_t copied_total;
+ 	uint16_t bits_per_sample;
+ 	snd_pcm_uframes_t queue_ptr;
++	unsigned int in_flight;
++	struct device *dev;
+ 	bool next_track;
+ 	enum stream_state state;
+ 	struct q6apm_graph *graph;
+@@ -236,6 +238,8 @@ static const struct snd_pcm_hardware q6apm_dai_hardware_playback = {
+ 	.fifo_size =            0,
+ };
+ 
++static int q6apm_dai_queue_playback(struct snd_pcm_substream *substream);
++
+ static void event_handler(uint32_t opcode, uint32_t token, void *payload, void *priv)
+ {
+ 	struct q6apm_dai_rtd *prtd = priv;
+@@ -249,7 +253,13 @@ static void event_handler(uint32_t opcode, uint32_t token, void *payload, void *
+ 		prtd->state = Q6APM_STREAM_STOPPED;
+ 		break;
+ 	case APM_CLIENT_EVENT_DATA_WRITE_DONE:
+-		snd_pcm_period_elapsed(substream);
++		scoped_guard(pcm_stream_lock_irqsave, substream) {
++			if (prtd->in_flight)
++				prtd->in_flight--;
++			snd_pcm_period_elapsed_under_stream_lock(substream);
++			/* The returned buffer may be needed for data already written. */
++			q6apm_dai_queue_playback(substream);
++		}
+ 
+ 		break;
+ 	case APM_CLIENT_EVENT_DATA_READ_DONE:
+@@ -345,6 +355,17 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
+ 	cfg.bit_width = prtd->bits_per_sample;
+ 	cfg.fmt = SND_AUDIOCODEC_PCM;
+ 	audioreach_set_default_channel_mapping(cfg.channel_map, runtime->channels);
++	/*
++	 * A second prepare finds the stream running. Stop .ack from queueing
++	 * while the graph and its buffers are replaced.
++	 */
++	snd_pcm_stream_lock_irq(substream);
++	if (prtd->state == Q6APM_STREAM_RUNNING)
++		prtd->state = Q6APM_STREAM_STOPPED;
++	/* ALSA sets appl_ptr to 0 after a successful prepare */
++	prtd->queue_ptr = 0;
++	snd_pcm_stream_unlock_irq(substream);
++
+ 	if (prtd->state) {
+ 		/* clear the previous setup if any  */
+ 		q6apm_graph_stop(prtd->graph);
+@@ -352,6 +373,10 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
+ 	}
+ 
+ 	prtd->last_pos_index = 0;
++	/* The graph gets a new set of buffers and starts with none queued. */
++	snd_pcm_stream_lock_irq(substream);
++	prtd->in_flight = 0;
++	snd_pcm_stream_unlock_irq(substream);
+ 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
+ 	if (q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
+ 		if (prtd->pcm_size != prtd->push_pull_size) {
+@@ -415,33 +440,144 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
+ 	}
+ 
+ 	/* Now that graph as been prepared and started update the internal state accordingly */
++	snd_pcm_stream_lock_irq(substream);
+ 	prtd->state = Q6APM_STREAM_RUNNING;
++	snd_pcm_stream_unlock_irq(substream);
+ 
+ 	return 0;
+ }
+ 
+-static int q6apm_dai_ack(struct snd_soc_component *component, struct snd_pcm_substream *substream)
++/*
++ * Give queue_ptr its ring offset back relative to hw_ptr. Called with the
++ * stream lock held after hw_ptr moved without it.
++ */
++static void q6apm_dai_align_queue(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct q6apm_dai_rtd *prtd = runtime->private_data;
+-	int i, ret = 0, avail_periods;
++	snd_pcm_uframes_t hw_ptr = runtime->status->hw_ptr;
++	snd_pcm_uframes_t ahead;
+ 
+-	if (q6apm_is_graph_in_push_pull_mode(prtd->graph))
++	ahead = (prtd->queue_ptr % runtime->buffer_size + runtime->buffer_size -
++		 hw_ptr % runtime->buffer_size) % runtime->buffer_size;
++	/*
++	 * The offset is 0 both for an empty and for a full queue. A running
++	 * stream with every buffer queued continues with the buffers the DSP
++	 * holds. A paused stream can have them played before its hw_ptr moves
++	 * again, so a stream that is not running queues what is written from
++	 * here on.
++	 */
++	if (!ahead && snd_pcm_running(substream) && prtd->in_flight == runtime->periods)
++		ahead = runtime->buffer_size;
++
++	prtd->queue_ptr = (hw_ptr + ahead) % runtime->boundary;
++}
++
++/* Queue the periods written and not yet queued. Called with the stream lock held. */
++static int q6apm_dai_queue_playback(struct snd_pcm_substream *substream)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct q6apm_dai_rtd *prtd = runtime->private_data;
++	snd_pcm_sframes_t ahead, pending;
++	int i, ret, avail_periods;
++
++	/*
++	 * ALSA calls .ack whenever appl_ptr moves, also after a stop and
++	 * before the next prepare. The graph has no queue to fill then, and
++	 * queue_ptr is out of step with appl_ptr until prepare resets both.
++	 */
++	if (prtd->state != Q6APM_STREAM_RUNNING)
+ 		return 0;
+ 
+-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+-		avail_periods = (runtime->control->appl_ptr - prtd->queue_ptr)/runtime->period_size;
+-		for (i = 0; i < avail_periods; i++) {
+-			ret = q6apm_write_async(prtd->graph, prtd->pcm_count, 0, 0, NO_TIMESTAMP);
+-			if (ret < 0) {
+-				dev_err(component->dev, "Error queuing playback buffer %d\n", ret);
+-				return ret;
+-			}
+-			prtd->queue_ptr += runtime->period_size;
++	/* A drop before start does not reach the trigger callback. */
++	switch (runtime->state) {
++	case SNDRV_PCM_STATE_PREPARED:
++	case SNDRV_PCM_STATE_RUNNING:
++	case SNDRV_PCM_STATE_PAUSED:
++	case SNDRV_PCM_STATE_DRAINING:
++		break;
++	default:
++		return 0;
++	}
++
++	/* Frames queued that hw_ptr has not passed yet, at most one ring. */
++	ahead = prtd->queue_ptr - runtime->status->hw_ptr;
++	if (ahead < 0)
++		ahead += runtime->boundary;
++	if (ahead > runtime->buffer_size) {
++		q6apm_dai_align_queue(substream);
++		ahead = prtd->queue_ptr - runtime->status->hw_ptr;
++		if (ahead < 0)
++			ahead += runtime->boundary;
++	}
++
++	/* Nothing to queue until appl_ptr has passed queue_ptr. */
++	pending = snd_pcm_playback_hw_avail(runtime) - ahead;
++	if (pending <= 0)
++		return 0;
++
++	/* Leave the buffers the DSP still holds alone. */
++	avail_periods = min_t(snd_pcm_sframes_t, pending / runtime->period_size,
++			      (snd_pcm_sframes_t)runtime->periods -
++			      (snd_pcm_sframes_t)prtd->in_flight);
++	for (i = 0; i < avail_periods; i++) {
++		ret = q6apm_write_async(prtd->graph, prtd->pcm_count, 0, 0, NO_TIMESTAMP);
++		if (ret < 0) {
++			dev_err(prtd->dev, "Error queuing playback buffer %d\n", ret);
++			/*
++			 * The core has moved on to its next buffer. Only a
++			 * prepare brings queue_ptr back in step with it.
++			 */
++			snd_pcm_stop(substream, SNDRV_PCM_STATE_XRUN);
++			return ret;
+ 		}
++		prtd->in_flight++;
++		prtd->queue_ptr += runtime->period_size;
++		if (prtd->queue_ptr >= runtime->boundary)
++			prtd->queue_ptr -= runtime->boundary;
+ 	}
+ 
+-	return ret;
++	return 0;
++}
++
++static int q6apm_dai_ack(struct snd_soc_component *component, struct snd_pcm_substream *substream)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct q6apm_dai_rtd *prtd = runtime->private_data;
++
++	if (q6apm_is_graph_in_push_pull_mode(prtd->graph))
++		return 0;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		return q6apm_dai_queue_playback(substream);
++
++	return 0;
++}
++
++/*
++ * A PCM reset, which ALSA also runs at the end of every prepare, moves
++ * hw_ptr: modulo the buffer size on a running stream, to 0 otherwise.
++ * appl_ptr follows it without a call to .ack. The buffers the DSP holds
++ * stay with it, so keep queue_ptr in step with the ring.
++ */
++static int q6apm_dai_ioctl(struct snd_soc_component *component,
++			   struct snd_pcm_substream *substream,
++			   unsigned int cmd, void *arg)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct q6apm_dai_rtd *prtd = runtime->private_data;
++	int ret;
++
++	ret = snd_pcm_lib_ioctl(substream, cmd, arg);
++	if (ret < 0 || cmd != SNDRV_PCM_IOCTL1_RESET ||
++	    substream->stream != SNDRV_PCM_STREAM_PLAYBACK ||
++	    q6apm_is_graph_in_push_pull_mode(prtd->graph))
++		return ret;
++
++	guard(pcm_stream_lock_irq)(substream);
++	q6apm_dai_align_queue(substream);
++
++	return 0;
+ }
+ 
+ static int q6apm_dai_trigger(struct snd_soc_component *component,
+@@ -497,6 +633,7 @@ static int q6apm_dai_open(struct snd_soc_component *component,
+ 		return -ENOMEM;
+ 
+ 	spin_lock_init(&prtd->lock);
++	prtd->dev = dev;
+ 	prtd->substream = substream;
+ 	prtd->graph = q6apm_graph_open(dev, event_handler, prtd, graph_id, substream->stream);
+ 	if (IS_ERR(prtd->graph)) {
+@@ -1226,6 +1363,7 @@ static const struct snd_soc_component_driver q6apm_fe_dai_component = {
+ 	.pointer	= q6apm_dai_pointer,
+ 	.trigger	= q6apm_dai_trigger,
+ 	.ack		= q6apm_dai_ack,
++	.ioctl		= q6apm_dai_ioctl,
+ 	.compress_ops	= &q6apm_dai_compress_ops,
+ 	.use_dai_pcm_id = true,
+ 	.remove_order   = SND_SOC_COMP_ORDER_EARLY,
+diff --git a/sound/soc/qcom/qdsp6/q6apm.c b/sound/soc/qcom/qdsp6/q6apm.c
+index 4cb597d73..bf95796aa 100644
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -903,7 +903,12 @@ static int apm_probe(gpr_device_t *gdev)
+ 
+ 	idr_init(&apm->modules_idr);
+ 
+-	dev_set_drvdata(dev, apm);
++	/*
++	 * Publish the driver data before the state query below can be
++	 * answered; the callback pairs with this through
++	 * smp_load_acquire().
++	 */
++	smp_store_release(&dev->driver_data, apm);
+ 	g_apm = apm;
+ 
+ 	q6apm_get_apm_state(apm);
+@@ -941,7 +946,8 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ {
+ 	gpr_device_t *gdev = priv;
+ 	struct audioreach_graph_info *info;
+-	struct q6apm *apm = dev_get_drvdata(&gdev->dev);
++	/* Pairs with the release store in apm_probe(). */
++	struct q6apm *apm = smp_load_acquire(&gdev->dev.driver_data);
+ 	struct apm_cmd_rsp_shared_mem_map_regions *rsp;
+ 	struct device *dev = &gdev->dev;
+ 	struct gpr_ibasic_rsp_result_t *result;
+diff --git a/sound/soc/qcom/qdsp6/q6prm.c b/sound/soc/qcom/qdsp6/q6prm.c
+index 73b5a96e8..b58496c34 100644
+--- a/sound/soc/qcom/qdsp6/q6prm.c
++++ b/sound/soc/qcom/qdsp6/q6prm.c
+@@ -190,7 +190,8 @@ EXPORT_SYMBOL_GPL(q6prm_set_lpass_clock);
+ static int prm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ {
+ 	gpr_device_t *gdev = priv;
+-	struct q6prm *prm = dev_get_drvdata(&gdev->dev);
++	/* Pairs with the release store in prm_probe(). */
++	struct q6prm *prm = smp_load_acquire(&gdev->dev.driver_data);
+ 	const struct gpr_ibasic_rsp_result_t *result;
+ 	const struct gpr_hdr *hdr = &data->hdr;
+ 
+@@ -225,7 +226,11 @@ static int prm_probe(gpr_device_t *gdev)
+ 	cc->gdev = gdev;
+ 	mutex_init(&cc->lock);
+ 	init_waitqueue_head(&cc->wait);
+-	dev_set_drvdata(dev, cc);
++	/*
++	 * Publish the driver data with release semantics; the callback
++	 * pairs with this through smp_load_acquire().
++	 */
++	smp_store_release(&dev->driver_data, cc);
+ 
+ 	if (!q6apm_is_adsp_ready())
+ 		return -EPROBE_DEFER;
+-- 
+2.98.0
+

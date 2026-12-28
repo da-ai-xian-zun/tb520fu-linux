@@ -58,6 +58,8 @@ pub struct NiriManagedPrefs {
     pub center_focused_column: String,
     #[serde(default = "default_gaps")]
     pub gaps: u16,
+    #[serde(default = "default_true")]
+    pub outer_flush: bool,
     #[serde(default = "default_corner_radius")]
     pub corner_radius: u16,
     #[serde(default = "default_true")]
@@ -73,13 +75,13 @@ pub struct NiriManagedPrefs {
 }
 
 fn default_gaps() -> u16 {
-    12
+    0
 }
 fn default_corner_radius() -> u16 {
-    8
+    0
 }
 fn default_border_width() -> u16 {
-    2
+    1
 }
 fn default_border_color() -> String {
     "#3b82f6".into()
@@ -107,6 +109,7 @@ impl Default for NiriManagedPrefs {
             aspect_locked_presets: true,
             center_focused_column: default_center_col(),
             gaps: default_gaps(),
+            outer_flush: true,
             corner_radius: default_corner_radius(),
             focus_ring: true,
             border_width: default_border_width(),
@@ -431,27 +434,61 @@ fn render_fragment_kdl_inner(p: &NiriManagedPrefs, allow_hdr_node: bool) -> Stri
     } else {
         presets.first().copied().unwrap_or(50)
     };
-    let default_prop =
-        (config::effective_preset_pct(default_base, p.aspect_locked_presets, sw_f, sh_f) / 100.0)
-            .clamp(0.18, 1.0);
+    let clamped_gaps = p.gaps.min(64);
+    let default_prop = (config::effective_preset_pct_with_gaps(
+        default_base,
+        p.aspect_locked_presets,
+        sw_f,
+        sh_f,
+        clamped_gaps,
+        p.outer_flush,
+    ) / 100.0)
+        .clamp(0.18, 1.0);
 
     s.push_str("layout {\n");
     s.push_str(&format!("    center-focused-column \"{center_col}\"\n"));
-    s.push_str(&format!("    gaps {}\n", p.gaps.min(64)));
+    s.push_str(&format!("    gaps {clamped_gaps}\n"));
+    if p.outer_flush && clamped_gaps > 0 {
+        s.push_str(&format!(
+            "    struts {{\n        left -{clamped_gaps}\n        right -{clamped_gaps}\n        top -{clamped_gaps}\n        bottom -{clamped_gaps}\n    }}\n"
+        ));
+    }
     let ring_w = if p.focus_ring { p.border_width.min(12) } else { 0 };
     let ring_color = if config::is_hex_color(&p.border_color) {
         p.border_color.as_str()
     } else {
         "#3b82f6"
     };
-    s.push_str(&format!(
-        "    focus-ring {{\n        width {ring_w}\n        active-color \"{ring_color}\"\n        inactive-color \"#ffffff1a\"\n    }}\n"
-    ));
+    let inactive_ring_color = if p.outer_flush {
+        "#0f172a66"
+    } else {
+        "#ffffff1a"
+    };
+    if clamped_gaps == 0 {
+        s.push_str("    focus-ring {\n        off\n    }\n");
+        if ring_w > 0 {
+            s.push_str(&format!(
+                "    border {{\n        width {ring_w}\n        active-color \"{ring_color}\"\n        inactive-color \"#1e293b\"\n    }}\n"
+            ));
+        } else {
+            s.push_str("    border {\n        off\n    }\n");
+        }
+    } else {
+        s.push_str(&format!(
+            "    focus-ring {{\n        width {ring_w}\n        active-color \"{ring_color}\"\n        inactive-color \"{inactive_ring_color}\"\n    }}\n"
+        ));
+    }
     s.push_str("    preset-column-widths {\n");
     for &pct in &presets {
-        let prop =
-            (config::effective_preset_pct(pct, p.aspect_locked_presets, sw_f, sh_f) / 100.0)
-                .clamp(0.18, 1.0);
+        let prop = (config::effective_preset_pct_with_gaps(
+            pct,
+            p.aspect_locked_presets,
+            sw_f,
+            sh_f,
+            clamped_gaps,
+            p.outer_flush,
+        ) / 100.0)
+            .clamp(0.18, 1.0);
         s.push_str(&format!("        proportion {prop:.5}\n"));
     }
     s.push_str("    }\n");
@@ -796,6 +833,30 @@ mod tests {
         p.kb_caps_ctrl = true;
         p.aspect_locked_presets = true;
         p.center_focused_column = "never".into();
+        let kdl_flush = render_fragment_kdl(&p);
+        assert!(kdl_flush.contains("gaps 0"));
+        assert!(!kdl_flush.contains("struts {"));
+        assert!(kdl_flush.contains("focus-ring {\n        off\n    }"));
+        assert!(kdl_flush.contains("border {\n        width 1\n        active-color \"#3b82f6\"\n        inactive-color \"#1e293b\"\n    }"));
+        assert!(kdl_flush.contains("proportion 0.96087"));
+        assert!(kdl_flush.contains("proportion 0.48043"));
+        assert!(kdl_flush.contains("geometry-corner-radius 0"));
+        assert!(kdl_flush.contains("clip-to-geometry false"));
+        assert!(!kdl_flush.contains("consume-or-expel"));
+        assert!(kdl_flush.contains("Mod+Down { focus-workspace-down; }"));
+        assert!(kdl_flush.contains("Mod+Up { focus-workspace-up; }"));
+
+        p.gaps = 2;
+        let kdl_g2 = render_fragment_kdl(&p);
+        assert!(kdl_g2.contains("gaps 2"));
+        assert!(kdl_g2.contains("left -2"));
+        assert!(kdl_g2.contains("proportion 0.96092"));
+        assert!(kdl_g2.contains("proportion 0.48046"));
+
+        p.gaps = 12;
+        p.outer_flush = false;
+        p.corner_radius = 8;
+        p.border_width = 2;
         let kdl = render_fragment_kdl(&p);
         assert!(kdl.contains("scale 2.00"));
         assert!(!kdl.contains("\n        tap\n"));
@@ -852,12 +913,16 @@ mod tests {
         assert!(kdl.contains("gaps 0"));
         assert!(kdl.contains("geometry-corner-radius 16"));
         assert!(kdl.contains("clip-to-geometry true"));
-        assert!(kdl.contains("        width 0\n")); // focus ring off
-        assert!(kdl.contains("#ff0000"));
+        assert!(kdl.contains("focus-ring {\n        off\n    }"));
+        assert!(kdl.contains("border {\n        off\n    }"));
         assert!(kdl.contains("slowdown 0.500"));
         assert!(kdl.contains("Mod+X"));
         assert!(!kdl.contains("Mod+T"));
         assert!(!kdl.contains("quit;"));
+
+        p.focus_ring = true;
+        let kdl_border = render_fragment_kdl(&p);
+        assert!(kdl_border.contains("border {\n        width 4\n        active-color \"#ff0000\""));
 
         p.corner_radius = 0;
         let kdl0 = render_fragment_kdl(&p);

@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tb520fu_ui::color::{AccentColor, Skin};
 use tb520fu_ui::widgets::BitmapIcon;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{OwnedValue, Value};
 
 pub use tb520fu_sys::bluetooth::{BtDevKind, BtPeripheral};
 pub use tb520fu_sys::daemon::compute_bat_charging;
 pub use tb520fu_sys::shell_prefs::{is_hm_in_window, parse_hm_minutes};
+pub use tb520fu_sys::wifi::{WifiLinkState, WiredKind, WiredLinkState};
 
 use crate::niri_ipc::set_dsi_transform;
 use crate::notifications::{HwOsdCmd, ShellBusEvent};
@@ -27,6 +28,10 @@ fn default_true() -> bool {
 
 fn default_win_width_presets() -> Vec<u8> {
     vec![33, 50, 67, 100]
+}
+
+fn default_pen_slot_action_pref() -> String {
+    "none".into()
 }
 
 fn default_wallpaper_spec() -> String {
@@ -60,7 +65,6 @@ fn default_cc_tiles() -> Vec<String> {
         .collect()
 }
 
-static LIVE_PREFS_SNAP: OnceLock<Mutex<ShellPrefs>> = OnceLock::new();
 static EMITTED_PREFS_JSON: OnceLock<Mutex<Option<serde_json::Map<String, serde_json::Value>>>> =
     OnceLock::new();
 
@@ -69,20 +73,18 @@ static EMITTED_PREFS_JSON: OnceLock<Mutex<Option<serde_json::Map<String, serde_j
 pub enum LaunchMode {
     #[default]
     NewCol,
-    Stack,
     NewWs,
 }
 
 impl LaunchMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::NewCol => "新分栏",
-            Self::Stack => "叠放",
+            Self::NewCol => "新列",
             Self::NewWs => "新工作区",
         }
     }
 
-    pub const ALL: [Self; 3] = [Self::NewCol, Self::Stack, Self::NewWs];
+    pub const ALL: [Self; 2] = [Self::NewCol, Self::NewWs];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -143,8 +145,6 @@ pub struct ShellPrefs {
     pub seen_notif_apps: Vec<String>,
     #[serde(default)]
     pub muted_notif_apps: Vec<String>,
-    #[serde(default = "default_true")]
-    pub standby_companion: bool,
     #[serde(default)]
     pub night_light: bool,
     #[serde(default)]
@@ -158,6 +158,9 @@ pub struct ShellPrefs {
     /// Stylus floating quick-action orb — OFF by default per user spec!
     #[serde(default)]
     pub pen_orb: bool,
+    /// Magnetic pen-slot removal action: `"none"` | `"quick_note"` | `"pen_orb"`.
+    #[serde(default = "default_pen_slot_action_pref")]
+    pub pen_slot_action: String,
     #[serde(default = "default_corner_left_pref")]
     pub corner_left: String,
     #[serde(default = "default_corner_right_pref")]
@@ -170,6 +173,10 @@ pub struct ShellPrefs {
     pub win_width_presets: Vec<u8>,
     #[serde(default = "default_true")]
     pub aspect_locked_presets: bool,
+    #[serde(default = "default_gaps_pref")]
+    pub gaps: u16,
+    #[serde(default = "default_true")]
+    pub outer_flush: bool,
     #[serde(default)]
     pub keep_awake: bool,
     #[serde(default = "default_true")]
@@ -196,6 +203,9 @@ pub struct ShellPrefs {
 fn default_font_scale() -> f32 {
     1.0
 }
+fn default_gaps_pref() -> u16 {
+    0
+}
 fn default_corner_left_pref() -> String {
     "quick_note".into()
 }
@@ -219,18 +229,20 @@ impl Default for ShellPrefs {
             banner_timeout_ms: default_banner_timeout_ms(),
             seen_notif_apps: default_seen_notif_apps(),
             muted_notif_apps: Vec::new(),
-            standby_companion: true,
             night_light: false,
             reading_mode: false,
             high_refresh: true,
             pen_corners: false,
             pen_orb: false,
+            pen_slot_action: default_pen_slot_action_pref(),
             corner_left: default_corner_left_pref(),
             corner_right: default_corner_right_pref(),
             live_captions: false,
             launch_mode: LaunchMode::NewCol,
             win_width_presets: default_win_width_presets(),
             aspect_locked_presets: true,
+            gaps: default_gaps_pref(),
+            outer_flush: true,
             keep_awake: false,
             keep_awake_persist: true,
             dsi_hdr: true,
@@ -255,37 +267,31 @@ impl Default for ShellPrefs {
 }
 
 pub fn cached_prefs_json() -> String {
-    let guard = LIVE_PREFS_SNAP
-        .get_or_init(|| Mutex::new(ShellPrefs::default()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    serde_json::to_string(&*guard).unwrap_or_else(|_| "{}".into())
+    let snap = ShellPrefs::from_config_store(tb520fu_sys::config::ConfigStore::global());
+    serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into())
 }
 
 pub fn current_lock_notif_mode() -> String {
-    LIVE_PREFS_SNAP
-        .get_or_init(|| Mutex::new(ShellPrefs::default()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    tb520fu_sys::config::ConfigStore::global()
+        .snapshot()
+        .notifications
         .lock_notif_mode
         .clone()
 }
 
 pub fn current_accent() -> AccentColor {
-    LIVE_PREFS_SNAP
-        .get_or_init(|| Mutex::new(ShellPrefs::default()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .accent
+    AccentColor::from_name(
+        &tb520fu_sys::config::ConfigStore::global()
+            .snapshot()
+            .appearance
+            .accent,
+    )
 }
 
-/// `(show_seconds, show_netspeed)` from the live prefs snapshot (sys poll thread).
+/// `(show_seconds, show_netspeed)` from the single-source `ConfigStore` snapshot.
 pub fn live_topbar_flags() -> (bool, bool) {
-    let g = LIVE_PREFS_SNAP
-        .get_or_init(|| Mutex::new(ShellPrefs::default()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    (g.show_seconds, g.show_netspeed)
+    let cfg = tb520fu_sys::config::ConfigStore::global().snapshot();
+    (cfg.topbar.show_seconds, cfg.topbar.show_netspeed)
 }
 
 /// HH:MM:SS variant of `format_local_clock` for the opt-in seconds display.
@@ -347,13 +353,19 @@ pub fn local_minutes_of_day() -> u16 {
 }
 
 pub fn validate_and_stage_set_pref(key: &str, value_json: &str) -> bool {
-    let slot = LIVE_PREFS_SNAP.get_or_init(|| Mutex::new(ShellPrefs::default()));
-    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    let mut candidate = guard.clone();
-    if !candidate.apply_set_pref(key, value_json) {
+    let store = tb520fu_sys::config::ConfigStore::global();
+    if key.trim() == "live_captions" {
+        let Some(on) = tb520fu_sys::shell_prefs::parse_bool_pref(value_json) else {
+            return false;
+        };
+        store.set_live_captions(on);
+        return true;
+    }
+    let mut probe = (*store.snapshot()).clone();
+    if !tb520fu_sys::shell_prefs::apply_pref_kv(&mut probe, key, value_json) {
         return false;
     }
-    *guard = candidate;
+    store.accept_external_reload(probe);
     true
 }
 
@@ -362,9 +374,14 @@ impl ShellPrefs {
         tb520fu_sys::config::config_path()
     }
 
+    pub fn from_config_store(store: &tb520fu_sys::config::ConfigStore) -> Self {
+        let mut p = Self::from_unified(&store.snapshot());
+        p.live_captions = store.live_captions();
+        p
+    }
+
     pub fn from_unified(c: &tb520fu_sys::config::UnifiedConfig) -> Self {
         let launch_mode = match c.window.launch_mode.as_str() {
-            "stack" => LaunchMode::Stack,
             "new-ws" => LaunchMode::NewWs,
             _ => LaunchMode::NewCol,
         };
@@ -382,18 +399,20 @@ impl ShellPrefs {
             banner_timeout_ms: c.notifications.banner_timeout_ms,
             seen_notif_apps: c.notifications.seen_apps.clone(),
             muted_notif_apps: c.notifications.muted_apps.clone(),
-            standby_companion: c.power.standby_companion,
             night_light: c.display.night_light,
             reading_mode: c.display.reading_mode,
             high_refresh: c.display.high_refresh,
             pen_corners: c.input.pen_corners,
             pen_orb: c.input.pen_orb,
+            pen_slot_action: c.input.pen_slot_action.clone(),
             corner_left: c.input.corner_left.clone(),
             corner_right: c.input.corner_right.clone(),
             live_captions: false,
             launch_mode,
             win_width_presets: tb520fu_sys::config::normalize_width_presets(&c.window.width_presets),
             aspect_locked_presets: c.window.aspect_locked_presets,
+            gaps: c.window.gaps,
+            outer_flush: c.window.outer_flush,
             keep_awake: c.power.keep_awake,
             keep_awake_persist: c.power.keep_awake_persist,
             dsi_hdr: c.display.hdr,
@@ -426,20 +445,21 @@ impl ShellPrefs {
         c.notifications.banner_timeout_ms = self.banner_timeout_ms;
         c.notifications.seen_apps = self.seen_notif_apps.clone();
         c.notifications.muted_apps = self.muted_notif_apps.clone();
-        c.power.standby_companion = self.standby_companion;
         c.power.keep_awake = self.keep_awake;
         c.power.keep_awake_persist = self.keep_awake_persist;
         c.input.pen_corners = self.pen_corners;
         c.input.pen_orb = self.pen_orb;
+        c.input.pen_slot_action = self.pen_slot_action.clone();
         c.input.corner_left = self.corner_left.clone();
         c.input.corner_right = self.corner_right.clone();
         c.window.launch_mode = match self.launch_mode {
             LaunchMode::NewCol => "new-col".into(),
-            LaunchMode::Stack => "stack".into(),
             LaunchMode::NewWs => "new-ws".into(),
         };
         c.window.width_presets = self.normalized_width_presets();
         c.window.aspect_locked_presets = self.aspect_locked_presets;
+        c.window.gaps = self.gaps;
+        c.window.outer_flush = self.outer_flush;
         c.control_center.tiles = tb520fu_sys::config::normalize_cc_tiles(&self.cc_tiles);
         c.control_center.favorites = self.favorites.clone();
         c.topbar.show_power_w = self.show_power_w;
@@ -459,7 +479,52 @@ impl ShellPrefs {
     }
 
     pub fn effective_preset_proportion(&self, pct: u8, sw: f64, sh: f64) -> f64 {
-        tb520fu_sys::config::effective_preset_pct(pct, self.aspect_locked_presets, sw, sh)
+        tb520fu_sys::config::effective_preset_pct_with_gaps(
+            pct,
+            self.aspect_locked_presets,
+            sw,
+            sh,
+            self.gaps,
+            self.outer_flush,
+        )
+    }
+
+    pub fn tile_width_to_proportion(&self, tile_w: f64, sw: f64) -> f64 {
+        tb520fu_sys::config::tile_width_to_proportion(tile_w, sw, self.gaps, self.outer_flush)
+    }
+
+    /// Match a live `tile_w` against configured width presets, returning `(matched_preset_idx, logical_pct_badge)`.
+    /// Snaps to the user's logical preset (`33%` / `50%` / `67%` / `100%`) even when `aspect_locked_presets`
+    /// scales physical proportions (`0.48046` -> `50%`, `0.96092` -> `100%`).
+    pub fn active_or_display_pct(&self, tile_w: f64, sw: f64, sh: f64) -> (Option<usize>, u8) {
+        let presets = self.normalized_width_presets();
+        let cur_prop = self.tile_width_to_proportion(tile_w, sw);
+        let matched = presets
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let rf = self.effective_preset_proportion(p, sw, sh) / 100.0;
+                (i, p, (cur_prop - rf).abs())
+            })
+            .filter(|&(_, _, diff)| diff <= 0.035)
+            .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some((idx, pct, _)) = matched {
+            return (Some(idx), pct);
+        }
+        let scale_k = if self.aspect_locked_presets {
+            tb520fu_sys::config::aspect_preset_scale_factor_with_gaps(
+                sw,
+                sh,
+                self.gaps,
+                self.outer_flush,
+            )
+        } else {
+            1.0
+        };
+        let logical_pct = ((cur_prop / scale_k.max(0.1)) * 100.0)
+            .round()
+            .clamp(18.0, 100.0) as u8;
+        (None, logical_pct)
     }
 
     pub fn apply_set_pref(&mut self, key: &str, value_json: &str) -> bool {
@@ -522,10 +587,8 @@ impl ShellPrefs {
     }
 
     pub fn sync_in_memory_snapshot(&self) {
-        *LIVE_PREFS_SNAP
-            .get_or_init(|| Mutex::new(self.clone()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = self.clone();
+        let store = tb520fu_sys::config::ConfigStore::global();
+        store.set_live_captions(self.live_captions);
         if let Ok(serde_json::Value::Object(new_map)) = serde_json::to_value(self) {
             let mut prev_guard = EMITTED_PREFS_JSON
                 .get_or_init(|| Mutex::new(None))
@@ -553,16 +616,19 @@ impl ShellPrefs {
     }
 
     pub fn load() -> Self {
-        let mut cfg = tb520fu_sys::config::load_or_migrate();
+        let store = tb520fu_sys::config::ConfigStore::global();
+        let mut cfg = store.reload_from_disk();
         if !cfg.power.keep_awake_persist && cfg.power.keep_awake {
-            cfg.power.keep_awake = false;
-            let _ = tb520fu_sys::config::mutate(|c| c.power.keep_awake = false);
+            if let Ok(updated) = store.update(|c| c.power.keep_awake = false) {
+                cfg = updated;
+            } else {
+                let mut patched = (*cfg).clone();
+                patched.power.keep_awake = false;
+                cfg = store.accept_external_reload(patched);
+            }
         }
-        let loaded = Self::from_unified(&cfg);
-        *LIVE_PREFS_SNAP
-            .get_or_init(|| Mutex::new(loaded.clone()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = loaded.clone();
+        let mut loaded = Self::from_unified(&cfg);
+        loaded.live_captions = store.live_captions();
         if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(&loaded) {
             *EMITTED_PREFS_JSON
                 .get_or_init(|| Mutex::new(None))
@@ -577,7 +643,13 @@ impl ShellPrefs {
         normalized.win_width_presets = normalized.normalized_width_presets();
         normalized.cc_tiles = tb520fu_sys::config::normalize_cc_tiles(&normalized.cc_tiles);
 
-        let _ = tb520fu_sys::config::mutate(|c| normalized.apply_to_unified(c));
+        let store = tb520fu_sys::config::ConfigStore::global();
+        store.set_live_captions(normalized.live_captions);
+        if store.update(|c| normalized.apply_to_unified(c)).is_err() {
+            let mut fallback = (*store.snapshot()).clone();
+            normalized.apply_to_unified(&mut fallback);
+            store.accept_external_reload(fallback);
+        }
         normalized.sync_in_memory_snapshot();
     }
 }
@@ -668,6 +740,7 @@ pub struct SysSnapshot {
 
     pub bat_pct: u8,
     pub bat_charging: bool,
+    pub bat_bypass: bool,
     pub usb_online: bool,
     pub bat_watts: f32,
     pub bat_temp_c: f32,
@@ -690,9 +763,11 @@ pub struct SysSnapshot {
     pub mic_muted: bool,
 
     pub wifi_on: bool,
+    pub wifi_link: WifiLinkState,
     pub wifi_ssid: String,
     pub wifi_signal: u8,
     pub wifi_list: Vec<WifiNetwork>,
+    pub wired_link: WiredLinkState,
 
     pub bt_on: bool,
     pub bt_device: String,
@@ -703,6 +778,8 @@ pub struct SysSnapshot {
     pub media_title: String,
     pub media_artist: String,
     pub screen_recording: bool,
+    pub link_peers: u8,
+    pub link_edge_locked: bool,
 }
 
 impl Default for SysSnapshot {
@@ -715,6 +792,7 @@ impl Default for SysSnapshot {
             date_long: "11月13日 星期五".into(),
             bat_pct: 86,
             bat_charging: false,
+            bat_bypass: false,
             usb_online: false,
             bat_watts: 4.2,
             bat_temp_c: 31.0,
@@ -732,11 +810,13 @@ impl Default for SysSnapshot {
             volume_pct: 55,
             muted: false,
             mic_muted: false,
-            wifi_on: true,
-            wifi_ssid: "Wi-Fi".into(),
-            wifi_signal: 80,
+            wifi_on: false,
+            wifi_link: WifiLinkState::RadioOff,
+            wifi_ssid: String::new(),
+            wifi_signal: 0,
             wifi_list: Vec::new(),
-            bt_on: true,
+            wired_link: WiredLinkState::Disconnected,
+            bt_on: false,
             bt_device: String::new(),
             bt_peripherals: Vec::new(),
             power_profile: "balanced".into(),
@@ -744,6 +824,8 @@ impl Default for SysSnapshot {
             media_title: String::new(),
             media_artist: String::new(),
             screen_recording: false,
+            link_peers: 0,
+            link_edge_locked: false,
         }
     }
 }
@@ -759,6 +841,7 @@ impl SysSnapshot {
             && self.date_long == other.date_long
             && self.bat_pct == other.bat_pct
             && self.bat_charging == other.bat_charging
+            && self.bat_bypass == other.bat_bypass
             && self.usb_online == other.usb_online
             && {
                 let w1 = if self.bat_watts.is_finite() { (self.bat_watts * 10.0).round() as i32 } else { i32::MIN };
@@ -776,9 +859,11 @@ impl SysSnapshot {
             && self.muted == other.muted
             && self.mic_muted == other.mic_muted
             && self.wifi_on == other.wifi_on
+            && self.wifi_link == other.wifi_link
             && self.wifi_ssid == other.wifi_ssid
             && self.wifi_signal == other.wifi_signal
             && self.wifi_list == other.wifi_list
+            && self.wired_link == other.wired_link
             && self.bt_on == other.bt_on
             && self.bt_device == other.bt_device
             && self.bt_peripherals == other.bt_peripherals
@@ -787,6 +872,32 @@ impl SysSnapshot {
             && self.media_title == other.media_title
             && self.media_artist == other.media_artist
             && self.screen_recording == other.screen_recording
+            && self.link_peers == other.link_peers
+            && self.link_edge_locked == other.link_edge_locked
+    }
+
+    /// Normalized Wi-Fi link state (honors `wifi_link` from `NetActor` while gracefully deriving
+    /// `Connected` for synthetic unit-test fixtures that set `wifi_on: true, wifi_ssid: "..."`).
+    pub fn effective_wifi_link(&self) -> WifiLinkState {
+        if !self.wifi_on {
+            WifiLinkState::RadioOff
+        } else if !matches!(self.wifi_link, WifiLinkState::RadioOff) {
+            self.wifi_link.clone()
+        } else if !self.wifi_ssid.is_empty() {
+            WifiLinkState::Connected {
+                ssid: self.wifi_ssid.clone(),
+                signal: self.wifi_signal,
+            }
+        } else {
+            WifiLinkState::Disconnected
+        }
+    }
+
+    /// True when at least one Bluetooth peripheral (or Qi-docked official stylus) is actively connected.
+    pub fn has_connected_bt_peripheral(&self) -> bool {
+        self.bt_on
+            && (!self.bt_device.is_empty()
+                || self.bt_peripherals.iter().any(|d| d.connected))
     }
 
     /// Returns connected peripherals ordered strictly per user spec:
@@ -851,88 +962,426 @@ pub fn sync_display_ctm_and_hz(prefs: &ShellPrefs, pen_hover: bool) {
     });
 }
 
-static PENDING_VOL_PCT: std::sync::atomic::AtomicI16 = std::sync::atomic::AtomicI16::new(-1);
-static PENDING_BRI_PCT: std::sync::atomic::AtomicI16 = std::sync::atomic::AtomicI16::new(-1);
-static LAST_VOL_DRAG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static LAST_BRI_DRAG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[derive(Debug, Clone)]
+struct TimedOverride<T> {
+    value: T,
+    expires_at: Instant,
+}
+
+impl<T: Clone + PartialEq> TimedOverride<T> {
+    fn new(value: T, ttl: Duration, now: Instant) -> Self {
+        Self {
+            value,
+            expires_at: now + ttl,
+        }
+    }
+
+    fn resolve(&mut self, truth_val: &T, now: Instant, clear_on_match: bool) -> Option<T> {
+        if now >= self.expires_at || (clear_on_match && &self.value == truth_val) {
+            return None;
+        }
+        Some(self.value.clone())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PendingOverrides {
+    volume_pct: Option<TimedOverride<u8>>,
+    muted: Option<TimedOverride<bool>>,
+    mic_muted: Option<TimedOverride<bool>>,
+    brightness_pct: Option<TimedOverride<u8>>,
+    autobright: Option<TimedOverride<bool>>,
+    torch: Option<TimedOverride<bool>>,
+    charge_limit: Option<TimedOverride<u8>>,
+    wifi_on: Option<TimedOverride<bool>>,
+    bt_on: Option<TimedOverride<bool>>,
+    media_playing: Option<TimedOverride<bool>>,
+    link_edge_locked: Option<TimedOverride<bool>>,
+    screen_recording: bool,
+}
+
+impl PendingOverrides {
+    fn synthesize(&mut self, truth: &SysSnapshot, now: Instant, ack_truth: bool) -> SysSnapshot {
+        let mut out = truth.clone();
+        out.screen_recording = self.screen_recording;
+
+        if let Some(mut ov) = self.volume_pct.take() {
+            if let Some(v) = ov.resolve(&truth.volume_pct, now, ack_truth) {
+                out.volume_pct = v;
+                self.volume_pct = Some(ov);
+            }
+        }
+        if let Some(mut ov) = self.muted.take() {
+            if let Some(v) = ov.resolve(&truth.muted, now, ack_truth) {
+                out.muted = v;
+                self.muted = Some(ov);
+            }
+        }
+        if let Some(mut ov) = self.mic_muted.take() {
+            if let Some(v) = ov.resolve(&truth.mic_muted, now, ack_truth) {
+                out.mic_muted = v;
+                self.mic_muted = Some(ov);
+            }
+        }
+        if let Some(mut ov) = self.brightness_pct.take() {
+            if let Some(v) = ov.resolve(&truth.brightness_pct, now, ack_truth) {
+                out.brightness_pct = v;
+                self.brightness_pct = Some(ov);
+            }
+        }
+        if let Some(mut ov) = self.autobright.take() {
+            if let Some(v) = ov.resolve(&truth.autobright, now, ack_truth) {
+                out.autobright = v;
+                self.autobright = Some(ov);
+            }
+        }
+        if let Some(mut ov) = self.torch.take() {
+            if let Some(v) = ov.resolve(&truth.torch, now, ack_truth) {
+                out.torch = v;
+                self.torch = Some(ov);
+            }
+        }
+        if let Some(mut ov) = self.charge_limit.take() {
+            if let Some(v) = ov.resolve(&truth.charge_limit, now, ack_truth) {
+                out.charge_limit = v;
+                if out.usb_online && v < 100 && out.bat_pct >= v {
+                    out.bat_charging = false;
+                }
+                self.charge_limit = Some(ov);
+            }
+        }
+        if let Some(mut ov) = self.wifi_on.take() {
+            if let Some(v) = ov.resolve(&truth.wifi_on, now, ack_truth) {
+                out.wifi_on = v;
+                if !v {
+                    out.wifi_link = WifiLinkState::RadioOff;
+                    out.wifi_ssid.clear();
+                    out.wifi_signal = 0;
+                    out.wifi_list.clear();
+                } else if matches!(out.wifi_link, WifiLinkState::RadioOff) {
+                    out.wifi_link = WifiLinkState::Disconnected;
+                }
+                self.wifi_on = Some(ov);
+            }
+        }
+        if let Some(mut ov) = self.bt_on.take() {
+            if let Some(v) = ov.resolve(&truth.bt_on, now, ack_truth) {
+                out.bt_on = v;
+                if !v {
+                    out.bt_device.clear();
+                    out.bt_peripherals.clear();
+                }
+                self.bt_on = Some(ov);
+            }
+        }
+        if let Some(mut ov) = self.media_playing.take() {
+            if let Some(v) = ov.resolve(&truth.media_playing, now, ack_truth) {
+                out.media_playing = v;
+                self.media_playing = Some(ov);
+            }
+        }
+        if let Some(mut ov) = self.link_edge_locked.take() {
+            if let Some(v) = ov.resolve(&truth.link_edge_locked, now, ack_truth) {
+                out.link_edge_locked = v;
+                self.link_edge_locked = Some(ov);
+            }
+        }
+        out
+    }
+
+    fn earliest_expiry(&self) -> Option<Instant> {
+        [
+            self.volume_pct.as_ref().map(|o| o.expires_at),
+            self.muted.as_ref().map(|o| o.expires_at),
+            self.mic_muted.as_ref().map(|o| o.expires_at),
+            self.brightness_pct.as_ref().map(|o| o.expires_at),
+            self.autobright.as_ref().map(|o| o.expires_at),
+            self.torch.as_ref().map(|o| o.expires_at),
+            self.charge_limit.as_ref().map(|o| o.expires_at),
+            self.wifi_on.as_ref().map(|o| o.expires_at),
+            self.bt_on.as_ref().map(|o| o.expires_at),
+            self.media_playing.as_ref().map(|o| o.expires_at),
+            self.link_edge_locked.as_ref().map(|o| o.expires_at),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+}
+
+struct BackendStoreInner {
+    truth: SysSnapshot,
+    overrides: PendingOverrides,
+    effective: Arc<SysSnapshot>,
+}
+
+/// Strict unidirectional backend state engine:
+/// `Backend Actors -> truth` + `UI Intents -> TTL PendingOverrides` -> `Immutable Arc<SysSnapshot> -> UI`.
+pub struct BackendStore {
+    inner: Mutex<BackendStoreInner>,
+    wakeup_fd: std::sync::atomic::AtomicI32,
+    pending_vol_hw: std::sync::atomic::AtomicI16,
+    pending_bri_hw: std::sync::atomic::AtomicI16,
+    bt_discovering: std::sync::atomic::AtomicBool,
+    wifi_drawer_open: std::sync::atomic::AtomicBool,
+}
+
+static GLOBAL_BACKEND_STORE: OnceLock<Arc<BackendStore>> = OnceLock::new();
+
+impl BackendStore {
+    pub fn new() -> Arc<Self> {
+        let truth = SysSnapshot::default();
+        let effective = Arc::new(truth.clone());
+        Arc::new(Self {
+            inner: Mutex::new(BackendStoreInner {
+                truth,
+                overrides: PendingOverrides::default(),
+                effective,
+            }),
+            wakeup_fd: std::sync::atomic::AtomicI32::new(-1),
+            pending_vol_hw: std::sync::atomic::AtomicI16::new(-1),
+            pending_bri_hw: std::sync::atomic::AtomicI16::new(-1),
+            bt_discovering: std::sync::atomic::AtomicBool::new(false),
+            wifi_drawer_open: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub fn global() -> &'static Arc<Self> {
+        GLOBAL_BACKEND_STORE.get_or_init(Self::new)
+    }
+
+    pub fn set_wakeup_fd(&self, wakeup_fd: Option<i32>) {
+        self.wakeup_fd.store(
+            wakeup_fd.unwrap_or(-1),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    fn wake_ui(&self) {
+        let fd = self.wakeup_fd.load(std::sync::atomic::Ordering::Relaxed);
+        if fd >= 0 {
+            wake_fd(Some(fd));
+        }
+    }
+
+    /// Read-only immutable snapshot for the 120Hz Wayland UI thread (`O(1)` `Arc::clone` when no TTL expired).
+    pub fn snapshot(&self) -> Arc<SysSnapshot> {
+        self.snapshot_at(Instant::now())
+    }
+
+    pub fn snapshot_at(&self, now: Instant) -> Arc<SysSnapshot> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.overrides.earliest_expiry().is_some_and(|exp| now >= exp) {
+            let truth_clone = g.truth.clone();
+            let next = g.overrides.synthesize(&truth_clone, now, false);
+            if next != *g.effective {
+                g.effective = Arc::new(next);
+            }
+        }
+        g.effective.clone()
+    }
+
+    /// Poll timeout cap (in ms) until the earliest active override expires so unacknowledged
+    /// overrides cleanly revert to backend truth without requiring background polling.
+    pub fn next_override_expiry_ms(&self, now: Instant) -> Option<i32> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.overrides.earliest_expiry().map(|exp| {
+            exp.saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 5000) as i32
+        })
+    }
+
+    /// Mutate authoritative backend truth (called EXCLUSIVELY by backend actors).
+    pub fn update_truth(&self, mutate: impl FnOnce(&mut SysSnapshot)) {
+        self.update_truth_at(Instant::now(), mutate);
+    }
+
+    pub fn update_truth_at(&self, now: Instant, mutate: impl FnOnce(&mut SysSnapshot)) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        mutate(&mut g.truth);
+        let truth_clone = g.truth.clone();
+        let next = g.overrides.synthesize(&truth_clone, now, true);
+        let changed = next != *g.effective;
+        if changed {
+            g.effective = Arc::new(next);
+        }
+        drop(g);
+        if changed {
+            self.wake_ui();
+        }
+    }
+
+    /// Apply a bounded-TTL optimistic UI intent override without touching `truth`.
+    pub fn apply_override(&self, mutate: impl FnOnce(&mut PendingOverrides, &SysSnapshot)) {
+        self.apply_override_at(Instant::now(), mutate);
+    }
+
+    pub fn apply_override_at(
+        &self,
+        now: Instant,
+        mutate: impl FnOnce(&mut PendingOverrides, &SysSnapshot),
+    ) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_eff = (*g.effective).clone();
+        mutate(&mut g.overrides, &cur_eff);
+        let truth_clone = g.truth.clone();
+        let next = g.overrides.synthesize(&truth_clone, now, false);
+        let changed = next != *g.effective;
+        if changed {
+            g.effective = Arc::new(next);
+        }
+        drop(g);
+        if changed {
+            self.wake_ui();
+        }
+    }
+
+    pub fn is_wifi_drawer_open(&self) -> bool {
+        self.wifi_drawer_open
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_wifi_drawer_open(&self, open: bool) -> bool {
+        self.wifi_drawer_open
+            .swap(open, std::sync::atomic::Ordering::Relaxed)
+            != open
+    }
+
+    pub fn is_bt_discovering(&self) -> bool {
+        self.bt_discovering
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_bt_discovering(&self, active: bool) -> bool {
+        self.bt_discovering
+            .swap(active, std::sync::atomic::Ordering::Relaxed)
+            != active
+    }
+}
+
+const SLIDER_OVERRIDE_TTL: Duration = Duration::from_millis(700);
+const TOGGLE_OVERRIDE_TTL: Duration = Duration::from_millis(1200);
+const RADIO_OVERRIDE_TTL: Duration = Duration::from_millis(2000);
+
 static LAST_GPU_BOOST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn mono_millis() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-pub fn is_vol_drag_recent() -> bool {
-    PENDING_VOL_PCT.load(std::sync::atomic::Ordering::Relaxed) >= 0
-        || mono_millis().saturating_sub(LAST_VOL_DRAG_MS.load(std::sync::atomic::Ordering::Relaxed))
-            < 450
-}
-
-pub fn is_bri_drag_recent() -> bool {
-    PENDING_BRI_PCT.load(std::sync::atomic::Ordering::Relaxed) >= 0
-        || mono_millis().saturating_sub(LAST_BRI_DRAG_MS.load(std::sync::atomic::Ordering::Relaxed))
-            < 450
+pub fn set_screen_recording(active: bool) {
+    BackendStore::global().apply_override(|ov, _| {
+        ov.screen_recording = active;
+    });
 }
 
 pub fn set_brightness_pct(pct: u8) {
     let p = pct.clamp(1, 100);
-    LAST_BRI_DRAG_MS.store(mono_millis(), std::sync::atomic::Ordering::Relaxed);
-    let prev = PENDING_BRI_PCT.swap(p as i16, std::sync::atomic::Ordering::AcqRel);
+    let store = BackendStore::global();
+    store.apply_override(|ov, _| {
+        ov.brightness_pct = Some(TimedOverride::new(p, SLIDER_OVERRIDE_TTL, Instant::now()));
+    });
+    let prev = store
+        .pending_bri_hw
+        .swap(p as i16, std::sync::atomic::Ordering::AcqRel);
     if ASYNC_BUS_TX.get().is_some() {
         if prev < 0 {
             let _ = send_async_bus_cmd(AsyncBusCmd::FlushSliders);
         }
     } else {
-        let _ = PENDING_BRI_PCT.swap(-1, std::sync::atomic::Ordering::AcqRel);
+        let _ = store
+            .pending_bri_hw
+            .swap(-1, std::sync::atomic::Ordering::AcqRel);
         std::thread::spawn(move || tb520fu_sys::daemon::set_brightness_with_fallback(p));
     }
 }
 
 pub fn set_autobright(on: bool) {
-    LAST_BRI_DRAG_MS.store(mono_millis(), std::sync::atomic::Ordering::Relaxed);
-    let _ = tb520fu_sys::config::mutate(|c| c.hardware.autobright = on);
+    BackendStore::global().apply_override(|ov, _| {
+        ov.autobright = Some(TimedOverride::new(on, TOGGLE_OVERRIDE_TTL, Instant::now()));
+    });
+    let _ = tb520fu_sys::config::ConfigStore::global().update(|c| c.hardware.autobright = on);
     if !send_async_bus_cmd(AsyncBusCmd::SetAutobright(on)) {
         std::thread::spawn(move || tb520fu_sys::daemon::set_autobright_fast(on));
     }
 }
 
 pub fn toggle_torch() {
+    BackendStore::global().apply_override(|ov, cur| {
+        ov.torch = Some(TimedOverride::new(!cur.torch, TOGGLE_OVERRIDE_TTL, Instant::now()));
+    });
     if !send_async_bus_cmd(AsyncBusCmd::ToggleTorch) {
         std::thread::spawn(tb520fu_sys::daemon::toggle_torch_fast);
     }
 }
 
 pub fn set_charge_limit(limit: u8) {
-    let _ = tb520fu_sys::config::mutate(|c| c.hardware.charge_limit = limit.clamp(50, 100));
-    if !send_async_bus_cmd(AsyncBusCmd::SetChargeLimit(limit)) {
-        std::thread::spawn(move || tb520fu_sys::daemon::set_charge_limit_fast(limit));
+    let clamped = limit.clamp(50, 100);
+    BackendStore::global().apply_override(|ov, _| {
+        ov.charge_limit = Some(TimedOverride::new(clamped, TOGGLE_OVERRIDE_TTL, Instant::now()));
+    });
+    let _ = tb520fu_sys::config::ConfigStore::global().update(|c| c.hardware.charge_limit = clamped);
+    if !send_async_bus_cmd(AsyncBusCmd::SetChargeLimit(clamped)) {
+        std::thread::spawn(move || tb520fu_sys::daemon::set_charge_limit_fast(clamped));
     }
 }
 
 pub fn set_volume_pct(pct: u8) {
     let p = pct.min(100);
-    LAST_VOL_DRAG_MS.store(mono_millis(), std::sync::atomic::Ordering::Relaxed);
-    let prev = PENDING_VOL_PCT.swap(p as i16, std::sync::atomic::Ordering::AcqRel);
+    let store = BackendStore::global();
+    store.apply_override(|ov, _| {
+        let now = Instant::now();
+        ov.volume_pct = Some(TimedOverride::new(p, SLIDER_OVERRIDE_TTL, now));
+        ov.muted = Some(TimedOverride::new(p == 0, SLIDER_OVERRIDE_TTL, now));
+    });
+    let prev = store
+        .pending_vol_hw
+        .swap(p as i16, std::sync::atomic::Ordering::AcqRel);
     if ASYNC_BUS_TX.get().is_some() {
         if prev < 0 {
             let _ = send_async_bus_cmd(AsyncBusCmd::FlushSliders);
         }
     } else {
-        let _ = PENDING_VOL_PCT.swap(-1, std::sync::atomic::Ordering::AcqRel);
+        let _ = store
+            .pending_vol_hw
+            .swap(-1, std::sync::atomic::Ordering::AcqRel);
         std::thread::spawn(move || tb520fu_sys::audio::set_output_volume_raw(p));
     }
 }
 
 pub fn toggle_mute() {
-    LAST_VOL_DRAG_MS.store(mono_millis(), std::sync::atomic::Ordering::Relaxed);
+    BackendStore::global().apply_override(|ov, cur| {
+        ov.muted = Some(TimedOverride::new(!cur.muted, TOGGLE_OVERRIDE_TTL, Instant::now()));
+    });
     if !send_async_bus_cmd(AsyncBusCmd::ToggleMute) {
         std::thread::spawn(tb520fu_sys::audio::toggle_output_mute);
     }
 }
 
 pub fn toggle_mic_mute() {
-    LAST_VOL_DRAG_MS.store(mono_millis(), std::sync::atomic::Ordering::Relaxed);
+    BackendStore::global().apply_override(|ov, cur| {
+        ov.mic_muted = Some(TimedOverride::new(
+            !cur.mic_muted,
+            TOGGLE_OVERRIDE_TTL,
+            Instant::now(),
+        ));
+    });
     if !send_async_bus_cmd(AsyncBusCmd::ToggleMicMute) {
         std::thread::spawn(tb520fu_sys::audio::toggle_mic_mute);
+    }
+}
+
+pub fn set_link_edge_locked(locked: bool) {
+    BackendStore::global().apply_override(|ov, _| {
+        ov.link_edge_locked = Some(TimedOverride::new(locked, TOGGLE_OVERRIDE_TTL, Instant::now()));
+    });
+    if !send_async_bus_cmd(AsyncBusCmd::SetLinkEdgeLocked(locked)) {
+        std::thread::spawn(move || {
+            let mut patch = tb520fu_link::ipc::SetPrefsPatch::default();
+            patch.edge_locked = Some(locked);
+            let _ = tb520fu_link::ipc::ipc_call(&tb520fu_link::ipc::IpcReq::SetPrefs { patch });
+        });
     }
 }
 
@@ -976,7 +1425,6 @@ pub(crate) fn parse_shell_ctrl_line(line: &str) -> Option<ShellBusEvent> {
         }
         "lock" => Some(ShellBusEvent::LockRequested),
         // No unauthenticated `"unlock"` over user ctrl socket: unlock only via PAM or system logind.
-        "standby" => Some(ShellBusEvent::StartStandby),
         "console" | "control-center" => Some(ShellBusEvent::ToggleControlCenter),
         "notifications" => Some(ShellBusEvent::ToggleNotifications),
         "close" | "dismiss" => Some(ShellBusEvent::DismissOverlays),
@@ -984,6 +1432,7 @@ pub(crate) fn parse_shell_ctrl_line(line: &str) -> Option<ShellBusEvent> {
         "quicknote" => Some(ShellBusEvent::ToggleQuickNote),
         "clipboard" => Some(ShellBusEvent::ToggleClipboard),
         "record" | "screen-record" => Some(ShellBusEvent::ToggleScreenRecord),
+        "captions" | "live-captions" => Some(ShellBusEvent::ToggleLiveCaptions),
         "win-menu" => {
             let win_id = parts.next()?.parse::<u64>().ok()?;
             let cx = parts.next()?.parse::<f32>().ok().filter(|v| v.is_finite())?;
@@ -1048,6 +1497,123 @@ mod g30_fix_02_ctrl_tests {
         b.screen_recording = true;
         assert!(!a.ui_visible_eq(&b));
     }
+}
+
+/// Magnetic stylus slot watcher (`hall-keys` `EV_SW/SW_PEN_INSERTED`): opens the physical
+/// `hall-keys` evdev node read-only and emits `ShellBusEvent::PenSlotRemoved` once a pen lift has
+/// stayed stable through the debounce window (`PenSlotWatcher::DEFAULT_DEBOUNCE_MS`). Pure
+/// debounce/edge logic lives in `tb520fu_link::pen_slot` and is unit-tested deterministically.
+fn spawn_pen_slot_listener(bus_tx: mpsc::Sender<ShellBusEvent>, wakeup_fd: Option<i32>) {
+    use std::os::unix::io::AsRawFd;
+    use tb520fu_link::nvt_palm::SW_PEN_INSERTED;
+    use tb520fu_link::pen_slot::{PenSlotEvent, PenSlotWatcher};
+
+    const EVIOCGSW: libc::c_ulong = 0x8008_451B;
+
+    fn open_hall_keys(docked: &mut bool) -> Option<fs::File> {
+        let entries = fs::read_dir("/sys/class/input").ok()?;
+        for e in entries.flatten() {
+            let s = e.file_name().to_string_lossy().to_string();
+            if !s.starts_with("event") {
+                continue;
+            }
+            let dev_dir = e.path().join("device");
+            let name = fs::read_to_string(dev_dir.join("name")).unwrap_or_default();
+            if name.trim() != "hall-keys" {
+                continue;
+            }
+            let file = fs::File::open(format!("/dev/input/{s}")).ok()?;
+            let mut bits: u64 = 0;
+            let rc = unsafe {
+                libc::ioctl(file.as_raw_fd(), EVIOCGSW as _, &mut bits as *mut u64)
+            };
+            *docked = rc >= 0 && ((bits >> SW_PEN_INSERTED) & 1) != 0;
+            return Some(file);
+        }
+        None
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("tb520fu-pen-slot".into())
+        .spawn(move || {
+            let start = Instant::now();
+            let ev_sz = std::mem::size_of::<libc::input_event>();
+            let mut buf = [0u8; std::mem::size_of::<libc::input_event>() * 16];
+            loop {
+                let mut initial_docked = false;
+                let Some(file) = open_hall_keys(&mut initial_docked) else {
+                    std::thread::sleep(Duration::from_millis(2000));
+                    continue;
+                };
+                let mut watcher = PenSlotWatcher::default();
+                watcher.prime(initial_docked);
+                let fd = file.as_raw_fd();
+                let notify = |event: PenSlotEvent| {
+                    if matches!(event, PenSlotEvent::Removed) {
+                        let _ = bus_tx.send(ShellBusEvent::PenSlotRemoved);
+                        wake_fd(wakeup_fd);
+                    }
+                };
+                loop {
+                    let now = start.elapsed().as_millis() as u64;
+                    let timeout = match watcher.next_deadline_ms() {
+                        Some(d) => d.saturating_sub(now).min(1000) as i32,
+                        None => -1,
+                    };
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
+                    let now = start.elapsed().as_millis() as u64;
+                    if rc < 0 {
+                        if std::io::Error::last_os_error().kind()
+                            != std::io::ErrorKind::Interrupted
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    if rc == 0 {
+                        if let Some(event) = watcher.tick(now) {
+                            notify(event);
+                        }
+                        continue;
+                    }
+                    if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                        break;
+                    }
+                    if (pfd.revents & libc::POLLIN) == 0 {
+                        continue;
+                    }
+                    let n = unsafe {
+                        libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                    let count = (n as usize) / ev_sz;
+                    for i in 0..count {
+                        let ev: libc::input_event = unsafe {
+                            std::ptr::read_unaligned(
+                                buf.as_ptr().add(i * ev_sz) as *const libc::input_event,
+                            )
+                        };
+                        if let Some(event) =
+                            watcher.observe_sw_event(now, ev.type_, ev.code, ev.value)
+                        {
+                            notify(event);
+                        }
+                    }
+                    if let Some(event) = watcher.tick(now) {
+                        notify(event);
+                    }
+                }
+                drop(file);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
 }
 
 /// ZUI 18.5-native Pogo touchpad physical top-edge 2-finger pull-down watcher:
@@ -1354,12 +1920,12 @@ pub fn unlock_logind_session() {
     }
 }
 
-/// Request a transient `422 MHz` Adreno 750 floor boost during interactive shell/overview animations
-/// (rate-limited on the UI thread to `<= 1` async send per `240 ms`; `0.0 ms` UI wait).
+/// Request a transient `422 MHz` Adreno 750 floor boost during interactive shell/OSK/overview animations
+/// (rate-limited on the UI thread to `<= 1` async send per `110 ms`; `0.0 ms` UI wait).
 pub fn request_gpu_boost(duration_ms: u16) {
     let now = mono_millis();
     let last = LAST_GPU_BOOST_MS.load(std::sync::atomic::Ordering::Relaxed);
-    if now.saturating_sub(last) < 240 {
+    if now.saturating_sub(last) < 110 {
         return;
     }
     LAST_GPU_BOOST_MS.store(now, std::sync::atomic::Ordering::Relaxed);
@@ -1375,6 +1941,7 @@ pub fn set_waydroid_active(active: bool) {
 #[derive(Debug, Clone)]
 pub enum AsyncBusCmd {
     SetWifiEnabled(bool),
+    SetWifiDrawerOpen(bool),
     TriggerWifiScan,
     ConnectWifi {
         ssid: String,
@@ -1394,6 +1961,7 @@ pub enum AsyncBusCmd {
     SetChargeLimit(u8),
     ToggleMute,
     ToggleMicMute,
+    SetLinkEdgeLocked(bool),
     SetLogindLockedHint(bool, Option<mpsc::SyncSender<bool>>),
     UnlockLogindSession,
     GpuBoost(u16),
@@ -1402,7 +1970,6 @@ pub enum AsyncBusCmd {
 }
 
 static ASYNC_BUS_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<AsyncBusCmd>> = OnceLock::new();
-static BT_DISCOVERING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn send_async_bus_cmd(cmd: AsyncBusCmd) -> bool {
     if let Some(tx) = ASYNC_BUS_TX.get() {
@@ -1413,8 +1980,18 @@ pub fn send_async_bus_cmd(cmd: AsyncBusCmd) -> bool {
 }
 
 pub fn set_wifi_enabled(on: bool) {
+    BackendStore::global().apply_override(|ov, _| {
+        ov.wifi_on = Some(TimedOverride::new(on, RADIO_OVERRIDE_TTL, Instant::now()));
+    });
     if !send_async_bus_cmd(AsyncBusCmd::SetWifiEnabled(on)) {
         std::thread::spawn(move || tb520fu_sys::wifi::set_wifi_enabled(on));
+    }
+}
+
+pub fn set_wifi_drawer_open(open: bool) {
+    let changed = BackendStore::global().set_wifi_drawer_open(open);
+    if changed || open {
+        let _ = send_async_bus_cmd(AsyncBusCmd::SetWifiDrawerOpen(open));
     }
 }
 
@@ -1447,9 +2024,13 @@ pub fn connect_wifi_with_password(ssid: String, password: String) {
 }
 
 pub fn set_bt_enabled(on: bool) {
+    let store = BackendStore::global();
     if !on {
-        BT_DISCOVERING.store(false, std::sync::atomic::Ordering::Relaxed);
+        store.set_bt_discovering(false);
     }
+    store.apply_override(|ov, _| {
+        ov.bt_on = Some(TimedOverride::new(on, RADIO_OVERRIDE_TTL, Instant::now()));
+    });
     if !send_async_bus_cmd(AsyncBusCmd::SetBtEnabled(on)) {
         let arg = if on { "on" } else { "off" };
         std::thread::spawn(move || {
@@ -1459,14 +2040,14 @@ pub fn set_bt_enabled(on: bool) {
 }
 
 pub fn set_bt_discovery(active: bool) {
-    let prev = BT_DISCOVERING.swap(active, std::sync::atomic::Ordering::Relaxed);
-    if prev != active || active {
+    let changed = BackendStore::global().set_bt_discovering(active);
+    if changed || active {
         let _ = send_async_bus_cmd(AsyncBusCmd::SetBtDiscovery(active));
     }
 }
 
 pub fn is_bt_discovering() -> bool {
-    BT_DISCOVERING.load(std::sync::atomic::Ordering::Relaxed)
+    BackendStore::global().is_bt_discovering()
 }
 
 pub fn toggle_bt_device_mac(mac: String, currently_connected: bool, paired: bool) {
@@ -1525,6 +2106,15 @@ pub fn adjust_brightness_via_daemon(delta: i8) -> bool {
 }
 
 pub fn media_cmd(cmd: &'static str) {
+    if cmd == "play-pause" {
+        BackendStore::global().apply_override(|ov, cur| {
+            ov.media_playing = Some(TimedOverride::new(
+                !cur.media_playing,
+                TOGGLE_OVERRIDE_TTL,
+                Instant::now(),
+            ));
+        });
+    }
     if !send_async_bus_cmd(AsyncBusCmd::MediaCmd(cmd)) {
         std::thread::spawn(move || {
             let _ = Command::new("playerctl").arg(cmd).status();
@@ -1538,6 +2128,24 @@ pub fn open_system_settings() {
 
 pub fn open_system_settings_page(page: Option<&'static str>) {
     std::thread::spawn(move || {
+        if page == Some("link") {
+            let home_bin = std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join(".local/bin/tb520fu-link-panel"));
+            for cand in [
+                home_bin.as_deref(),
+                Some(std::path::Path::new("/usr/local/bin/tb520fu-link-panel")),
+                Some(std::path::Path::new("/usr/bin/tb520fu-link-panel")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if cand.is_file() {
+                    if Command::new(cand).spawn().is_ok() {
+                        return;
+                    }
+                }
+            }
+        }
         if std::path::Path::new("/usr/local/bin/tb520fu-settings").exists() {
             let mut cmd = Command::new("taskset");
             cmd.args(["-c", "2-7", "/usr/local/bin/tb520fu-settings"]);
@@ -1572,21 +2180,6 @@ fn wake_fd(wakeup_fd: Option<i32>) {
     }
 }
 
-fn update_shared_sys(
-    shared: &Arc<Mutex<SysSnapshot>>,
-    wakeup_fd: Option<i32>,
-    mutate: impl FnOnce(&mut SysSnapshot),
-) {
-    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-    let before = guard.clone();
-    mutate(&mut guard);
-    let changed = *guard != before;
-    drop(guard);
-    if changed {
-        wake_fd(wakeup_fd);
-    }
-}
-
 /// Pure in-process clock + sysfs battery + `/run/tb520fu-daemon.sock` Unix socket read (`0` child processes!),
 /// delegating all hardware/battery/bypass math to `tb520fu-sys::daemon`.
 fn poll_inprocess_hw_and_clock(prev: &mut SysSnapshot) {
@@ -1604,10 +2197,8 @@ fn poll_inprocess_hw_and_clock(prev: &mut SysSnapshot) {
 
     // 1. Hardware daemon (`autobright`, `brightness`, `torch`, `charge_limit`, `pen`, `pen_hover`, `pen_action`)
     if let Some(st) = tb520fu_sys::daemon::get_status_fast() {
-        if !is_bri_drag_recent() {
-            prev.autobright = st.autobright;
-            prev.brightness_pct = st.brightness_pct;
-        }
+        prev.autobright = st.autobright;
+        prev.brightness_pct = st.brightness_pct;
         prev.lux = if st.lux.is_finite() { (st.lux as f32).max(0.0).round() } else { 0.0 };
         prev.torch = st.torch;
         prev.charge_limit = st.charge_limit;
@@ -1624,10 +2215,8 @@ fn poll_inprocess_hw_and_clock(prev: &mut SysSnapshot) {
         prev.pen_action_seq = st.pen_action_seq;
         prev.pen_action_code = st.pen_action_code;
     } else {
-        if !is_bri_drag_recent() {
-            if let Some(pct) = tb520fu_sys::daemon::read_backlight_pct_sysfs() {
-                prev.brightness_pct = pct;
-            }
+        if let Some(pct) = tb520fu_sys::daemon::read_backlight_pct_sysfs() {
+            prev.brightness_pct = pct;
         }
         let (docked, pct) = tb520fu_sys::daemon::read_pen_qi_sysfs();
         prev.pen_docked = docked;
@@ -1644,27 +2233,408 @@ fn poll_inprocess_hw_and_clock(prev: &mut SysSnapshot) {
     prev.bat_watts = if bat.watts.is_finite() { bat.watts } else { 0.0 };
     prev.bat_temp_c = if bat.temp_c.is_finite() { (bat.temp_c * 2.0).round() * 0.5 } else { 0.0 };
     prev.bat_charging = bat.charging;
+    prev.bat_bypass = bat.bypass_active;
+
+    // 3. P2P Link Mesh fast Unix IPC status (`0` child processes!)
+    if tb520fu_link::ipc::runtime_sock_path().exists() {
+        if let Ok(resp) = tb520fu_link::ipc::ipc_call(&tb520fu_link::ipc::IpcReq::GetSnapshot) {
+            if let Some(snap) = resp.snapshot {
+                let peers = snap.nodes.iter().filter(|n| !n.is_local).count().min(99) as u8;
+                prev.link_peers = peers;
+                prev.link_edge_locked = snap.edge_locked;
+                update_ext_display_from_snapshot(&snap.ext_display, None);
+            }
+        }
+    } else {
+        prev.link_peers = 0;
+        prev.link_edge_locked = false;
+        clear_ext_display_state_if_idle();
+    }
 }
 
-async fn refresh_audio_wpctl(shared: &Arc<Mutex<SysSnapshot>>, wakeup_fd: Option<i32>) {
-    let levels = tb520fu_sys::audio::read_default_levels_async().await;
-    let (sm, srcm) = {
-        let cur = shared.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            levels.out_muted.unwrap_or(cur.muted),
-            levels.mic_muted.unwrap_or(cur.mic_muted),
-        )
+/// Lightweight cached status for the Control Center "有线副屏" (`ext_display`) tile.
+/// Kept out of `SysSnapshot` so `headless_png` fixtures and non-link snapshots remain untouched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtDisplayTileState {
+    pub active: bool,
+    pub role: String,
+    pub peer_name: String,
+    pub pending: bool,
+    pub gen: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtDisplayIpcOutcome {
+    pub ok: bool,
+    pub target_enabled: bool,
+    pub active: bool,
+    pub role: String,
+    pub peer_name: String,
+    pub has_snapshot: bool,
+    pub error: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtDisplayUiEvent {
+    Refreshed,
+    Toggled { outcome: ExtDisplayIpcOutcome },
+}
+
+static EXT_DISPLAY_STATE: OnceLock<Mutex<ExtDisplayTileState>> = OnceLock::new();
+static EXT_DISPLAY_EVENTS: OnceLock<Mutex<Vec<ExtDisplayUiEvent>>> = OnceLock::new();
+static EXT_DISPLAY_CURTAIN_VISIBLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static EXT_DISPLAY_REFRESH_INFLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static EXT_DISPLAY_UI_WAKEUP_FD: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+fn ext_display_cell() -> &'static Mutex<ExtDisplayTileState> {
+    EXT_DISPLAY_STATE.get_or_init(|| Mutex::new(ExtDisplayTileState::default()))
+}
+
+fn ext_display_events_cell() -> &'static Mutex<Vec<ExtDisplayUiEvent>> {
+    EXT_DISPLAY_EVENTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn ext_display_state() -> ExtDisplayTileState {
+    ext_display_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+pub fn set_ext_display_curtain_visible(visible: bool) {
+    EXT_DISPLAY_CURTAIN_VISIBLE.store(visible, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn ext_display_curtain_visible() -> bool {
+    EXT_DISPLAY_CURTAIN_VISIBLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn drain_ext_display_events() -> Vec<ExtDisplayUiEvent> {
+    let Ok(mut q) = ext_display_events_cell().try_lock() else {
+        return Vec::new();
     };
+    if q.is_empty() {
+        Vec::new()
+    } else {
+        std::mem::take(&mut *q)
+    }
+}
+
+fn push_ext_display_event(ev: ExtDisplayUiEvent) {
+    {
+        let mut q = ext_display_events_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        q.push(ev);
+    }
+    let fd = EXT_DISPLAY_UI_WAKEUP_FD.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        wake_fd(Some(fd));
+    }
+}
+
+pub fn ext_display_subtitle(state: &ExtDisplayTileState) -> String {
+    if state.active {
+        let peer = state.peer_name.trim();
+        if !peer.is_empty() {
+            peer.to_string()
+        } else {
+            "3K 120Hz".to_string()
+        }
+    } else {
+        "扩展屏".to_string()
+    }
+}
+
+pub fn format_ext_display_toast(outcome: &ExtDisplayIpcOutcome) -> Option<(&'static str, String)> {
+    if outcome.ok {
+        if outcome.target_enabled {
+            let peer = outcome.peer_name.trim();
+            let msg = if !peer.is_empty() {
+                format!("已开启有线副屏 · {peer}")
+            } else {
+                "已开启有线副屏".to_string()
+            };
+            Some(("monitor_dp", msg))
+        } else {
+            Some(("monitor_dp", "已关闭有线副屏".to_string()))
+        }
+    } else {
+        let msg = outcome
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("有线副屏切换失败");
+        Some(("monitor_dp", msg.to_string()))
+    }
+}
+
+pub fn ext_display_ipc_call_at(
+    sock_path: &Path,
+    req: &tb520fu_link::ipc::IpcReq,
+    timeout: Duration,
+) -> Result<tb520fu_link::ipc::IpcResp, String> {
+    use std::io::{BufRead, BufReader, Read};
+    if !sock_path.exists() {
+        return Err(format!("missing socket: {}", sock_path.display()));
+    }
+    let mut stream =
+        UnixStream::connect(sock_path).map_err(|e| format!("connect {}: {e}", sock_path.display()))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| format!("ipc write: {e}"))?;
+    let reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader
+        .take(65_536)
+        .read_line(&mut resp_line)
+        .map_err(|e| format!("ipc read: {e}"))?;
+    serde_json::from_str(resp_line.trim()).map_err(|e| format!("ipc json: {e}"))
+}
+
+pub fn query_ext_display_snapshot_at(
+    sock_path: &Path,
+    timeout: Duration,
+) -> Option<tb520fu_link::ext_display::ExtDisplayStatus> {
+    let resp =
+        ext_display_ipc_call_at(sock_path, &tb520fu_link::ipc::IpcReq::GetSnapshot, timeout).ok()?;
+    if !resp.ok {
+        return None;
+    }
+    resp.snapshot.map(|s| s.ext_display)
+}
+
+pub fn toggle_ext_display_at(
+    sock_path: &Path,
+    target_enabled: bool,
+    timeout: Duration,
+) -> ExtDisplayIpcOutcome {
+    if !sock_path.exists() {
+        return ExtDisplayIpcOutcome {
+            ok: false,
+            target_enabled,
+            active: false,
+            role: String::new(),
+            peer_name: String::new(),
+            has_snapshot: false,
+            error: Some("未连接并肩互联服务（tb520fu-link）".to_string()),
+            message: None,
+        };
+    }
+    match ext_display_ipc_call_at(
+        sock_path,
+        &tb520fu_link::ipc::IpcReq::SetExtDisplay {
+            enabled: target_enabled,
+        },
+        timeout,
+    ) {
+        Ok(resp) => {
+            if let Some(snap) = resp.snapshot {
+                let st = snap.ext_display;
+                ExtDisplayIpcOutcome {
+                    ok: resp.ok,
+                    target_enabled,
+                    active: st.active,
+                    role: st.role,
+                    peer_name: st.peer_name,
+                    has_snapshot: true,
+                    error: resp.error,
+                    message: resp.message,
+                }
+            } else {
+                ExtDisplayIpcOutcome {
+                    ok: resp.ok,
+                    target_enabled,
+                    active: if resp.ok { target_enabled } else { false },
+                    role: String::new(),
+                    peer_name: String::new(),
+                    has_snapshot: false,
+                    error: resp.error,
+                    message: resp.message,
+                }
+            }
+        }
+        Err(e) => ExtDisplayIpcOutcome {
+            ok: false,
+            target_enabled,
+            active: false,
+            role: String::new(),
+            peer_name: String::new(),
+            has_snapshot: false,
+            error: Some(format!("有线副屏连接失败：{e}")),
+            message: None,
+        },
+    }
+}
+
+pub fn apply_ext_display_toggle_outcome(
+    state: &mut ExtDisplayTileState,
+    prev: &ExtDisplayTileState,
+    outcome: &ExtDisplayIpcOutcome,
+) {
+    state.pending = false;
+    if outcome.has_snapshot {
+        state.active = outcome.active;
+        state.role = outcome.role.clone();
+        state.peer_name = outcome.peer_name.clone();
+    } else if outcome.ok {
+        state.active = outcome.target_enabled;
+        if !outcome.target_enabled {
+            state.role.clear();
+            state.peer_name.clear();
+        }
+    } else {
+        // Roll back / retain the last known real state on error without snapshot.
+        state.active = prev.active;
+        state.role = prev.role.clone();
+        state.peer_name = prev.peer_name.clone();
+    }
+}
+
+fn update_ext_display_from_snapshot(
+    ext: &tb520fu_link::ext_display::ExtDisplayStatus,
+    expected_gen: Option<u64>,
+) {
+    let changed = {
+        let mut st = ext_display_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.pending {
+            return;
+        }
+        if let Some(g) = expected_gen {
+            if st.gen != g {
+                return;
+            }
+        }
+        let differs = st.active != ext.active
+            || st.role != ext.role
+            || st.peer_name != ext.peer_name;
+        if differs {
+            st.active = ext.active;
+            st.role = ext.role.clone();
+            st.peer_name = ext.peer_name.clone();
+        }
+        differs
+    };
+    if changed && ext_display_curtain_visible() {
+        push_ext_display_event(ExtDisplayUiEvent::Refreshed);
+    }
+}
+
+fn clear_ext_display_state_if_idle() {
+    let changed = {
+        let mut st = ext_display_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.pending {
+            return;
+        }
+        let differs = st.active || !st.role.is_empty() || !st.peer_name.is_empty();
+        if differs {
+            st.active = false;
+            st.role.clear();
+            st.peer_name.clear();
+        }
+        differs
+    };
+    if changed && ext_display_curtain_visible() {
+        push_ext_display_event(ExtDisplayUiEvent::Refreshed);
+    }
+}
+
+/// On-demand non-blocking refresh triggered only when the Control Center curtain opens.
+/// Never starts any background polling timer.
+pub fn spawn_ext_display_refresh() {
+    if EXT_DISPLAY_REFRESH_INFLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let expected_gen = ext_display_state().gen;
+    let sock_path = tb520fu_link::ipc::runtime_sock_path();
+    if std::thread::Builder::new()
+        .name("tb520fu-extdp-refresh".into())
+        .spawn(move || {
+            match query_ext_display_snapshot_at(&sock_path, Duration::from_millis(800)) {
+                Some(ext) => update_ext_display_from_snapshot(&ext, Some(expected_gen)),
+                None => {
+                    if !sock_path.exists() {
+                        clear_ext_display_state_if_idle();
+                    }
+                }
+            }
+            EXT_DISPLAY_REFRESH_INFLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        })
+        .is_err()
+    {
+        EXT_DISPLAY_REFRESH_INFLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Non-blocking toggle request dispatched off the Wayland/UI event loop.
+pub fn spawn_ext_display_toggle(target_enabled: bool) {
+    let prev = {
+        let mut st = ext_display_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.pending {
+            return;
+        }
+        st.gen = st.gen.wrapping_add(1);
+        st.pending = true;
+        st.clone()
+    };
+    let sock_path = tb520fu_link::ipc::runtime_sock_path();
+    if std::thread::Builder::new()
+        .name("tb520fu-extdp-toggle".into())
+        .spawn(move || {
+            let outcome = toggle_ext_display_at(&sock_path, target_enabled, Duration::from_secs(6));
+            {
+                let mut st = ext_display_cell()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                apply_ext_display_toggle_outcome(&mut st, &prev, &outcome);
+            }
+            push_ext_display_event(ExtDisplayUiEvent::Toggled { outcome });
+        })
+        .is_err()
+    {
+        let mut st = ext_display_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.pending = false;
+    }
+}
+
+async fn refresh_audio_wpctl(store: &BackendStore) {
+    let levels = tb520fu_sys::audio::read_default_levels_async().await;
+    let cur = store.snapshot();
+    let sm = levels.out_muted.unwrap_or(cur.muted);
+    let srcm = levels.mic_muted.unwrap_or(cur.mic_muted);
     tb520fu_sys::audio::sync_pogo_keyboard_leds(sm, srcm);
 
-    update_shared_sys(shared, wakeup_fd, |sys| {
-        if !is_vol_drag_recent() {
-            if let Some(p) = levels.out_vol_pct {
-                sys.volume_pct = p;
-            }
-            if let Some(m) = levels.out_muted {
-                sys.muted = m;
-            }
+    store.update_truth(|sys| {
+        if let Some(p) = levels.out_vol_pct {
+            sys.volume_pct = p;
+        }
+        if let Some(m) = levels.out_muted {
+            sys.muted = m;
         }
         if let Some(mm) = levels.mic_muted {
             sys.mic_muted = mm;
@@ -1723,92 +2693,94 @@ async fn dbus_get_all_props(
     reply.body().deserialize::<HashMap<String, OwnedValue>>().ok()
 }
 
-async fn refresh_nm_dbus(
-    conn: &zbus::Connection,
-    cached_wifi_dev: &mut Option<OwnedObjectPath>,
-    shared: &Arc<Mutex<SysSnapshot>>,
-    wakeup_fd: Option<i32>,
+fn apply_wifi_state_to_store(
+    store: &BackendStore,
+    state: tb520fu_sys::wifi::WifiState,
+    include_neighbors: bool,
 ) {
-    let state = tb520fu_sys::wifi::get_wifi_state_cached(conn, cached_wifi_dev, false).await;
     if !state.enabled {
-        update_shared_sys(shared, wakeup_fd, |sys| {
+        store.update_truth(|sys| {
             sys.wifi_on = false;
+            sys.wifi_link = WifiLinkState::RadioOff;
             sys.wifi_ssid.clear();
+            sys.wifi_signal = 0;
             sys.wifi_list.clear();
+            sys.wired_link = state.wired;
         });
         return;
     }
 
-    let (active_ssid, active_sig) = state
-        .active
-        .as_ref()
-        .map(|a| (a.ssid.clone(), a.signal))
-        .unwrap_or_default();
-    let nets: Vec<WifiNetwork> = state
-        .shell_networks(18)
-        .into_iter()
-        .map(|ap| WifiNetwork {
-            ssid: ap.ssid,
-            signal: ap.strength,
-            active: ap.in_use,
-            secured: ap.secure,
-            saved: ap.saved,
-        })
-        .collect();
+    let wifi_link = state.link.clone();
+    let active_ssid = wifi_link.connected_ssid().to_string();
+    let active_sig = wifi_link.signal_pct();
+    let nets_opt: Option<Vec<WifiNetwork>> = if include_neighbors {
+        Some(
+            state
+                .shell_networks(18)
+                .into_iter()
+                .map(|ap| WifiNetwork {
+                    ssid: ap.ssid,
+                    signal: ap.strength,
+                    active: ap.in_use,
+                    secured: ap.secure,
+                    saved: ap.saved,
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
 
-    update_shared_sys(shared, wakeup_fd, |sys| {
+    store.update_truth(|sys| {
         sys.wifi_on = true;
+        sys.wifi_link = wifi_link;
         sys.wifi_ssid = active_ssid;
         sys.wifi_signal = active_sig;
-        sys.wifi_list = nets;
+        sys.wired_link = state.wired;
+        if let Some(nets) = nets_opt {
+            sys.wifi_list = nets;
+        } else if !sys.wifi_list.is_empty() {
+            // Keep existing drawer list's `active` marker synchronized even while drawer is closed.
+            for item in &mut sys.wifi_list {
+                item.active = !sys.wifi_ssid.is_empty() && item.ssid == sys.wifi_ssid;
+            }
+        }
     });
 }
 
-async fn refresh_bluez_dbus(
-    conn: &zbus::Connection,
-    bt_tracker: &Arc<tokio::sync::Mutex<tb520fu_sys::bluetooth::BtPenTracker>>,
-    shared: &Arc<Mutex<SysSnapshot>>,
-    wakeup_fd: Option<i32>,
+fn apply_bt_snapshot_to_store(
+    store: &BackendStore,
+    snap: Option<tb520fu_sys::bluetooth::BtSnapshot>,
 ) -> bool {
-    let discovering = BT_DISCOVERING.load(std::sync::atomic::Ordering::Relaxed);
-    let snap = {
-        let mut tracker = bt_tracker.lock().await;
-        tb520fu_sys::bluetooth::query_bt_snapshot(conn, discovering, &mut tracker).await
-    };
     let Some(snap) = snap else {
         return false;
     };
     if !snap.enabled {
-        update_shared_sys(shared, wakeup_fd, |sys| {
+        store.update_truth(|sys| {
             sys.bt_on = false;
             sys.bt_device.clear();
             sys.bt_peripherals.clear();
         });
         return false;
     }
-
     let bt_device = snap
         .peripherals
         .iter()
         .find(|d| d.connected)
         .map(|d| d.name.clone())
         .unwrap_or_default();
-
-    update_shared_sys(shared, wakeup_fd, |sys| {
+    let pending_recheck = snap.pending_pen_recheck;
+    store.update_truth(|sys| {
         sys.bt_on = true;
         sys.bt_device = bt_device;
         sys.bt_peripherals = snap.peripherals;
     });
-    snap.pending_pen_recheck
+    pending_recheck
 }
 
-async fn refresh_power_profile_dbus(
-    conn: &zbus::Connection,
-    shared: &Arc<Mutex<SysSnapshot>>,
-    wakeup_fd: Option<i32>,
-) {
+async fn refresh_power_profile_dbus(conn: &zbus::Connection, store: &BackendStore) {
     if let Some(p) = tb520fu_sys::power_idle::get_power_profile_dbus(conn).await {
-        update_shared_sys(shared, wakeup_fd, |sys| {
+        store.update_truth(|sys| {
             sys.power_profile = p;
         });
     }
@@ -1855,8 +2827,7 @@ fn extract_mpris_metadata(meta_val: &OwnedValue) -> (String, String) {
 async fn refresh_mpris_dbus(
     conn: &zbus::Connection,
     active_player: &Arc<Mutex<Option<String>>>,
-    shared: &Arc<Mutex<SysSnapshot>>,
-    wakeup_fd: Option<i32>,
+    store: &BackendStore,
 ) {
     let Ok(reply) = conn
         .call_method(
@@ -1915,7 +2886,7 @@ async fn refresh_mpris_dbus(
     }
 
     *active_player.lock().unwrap_or_else(|e| e.into_inner()) = chosen_dest;
-    update_shared_sys(shared, wakeup_fd, |sys| {
+    store.update_truth(|sys| {
         sys.media_playing = chosen_playing;
         sys.media_title = chosen_title;
         sys.media_artist = chosen_artist;
@@ -2000,21 +2971,74 @@ async fn pause_active_mpris_before_sleep(ses_conn: &zbus::Connection) {
     .await;
 }
 
+static AUTO_ROTATE_NOTIFY: std::sync::OnceLock<Arc<tokio::sync::Notify>> =
+    std::sync::OnceLock::new();
+
+/// Wake the `iio-sensor-proxy` auto-rotate task immediately when the user toggles
+/// `auto_rotate` in Control Center or Settings so Niri snaps to the physical orientation
+/// without waiting for the 2-second housekeeping tick.
+pub fn notify_auto_rotate_changed() {
+    if let Some(n) = AUTO_ROTATE_NOTIFY.get() {
+        n.notify_one();
+    }
+}
+
+pub(crate) fn sensor_orientation_to_niri_transform(orient: &str) -> Option<&'static str> {
+    match orient {
+        "normal" => Some("Normal"),
+        "bottom-up" => Some("180"),
+        "left-up" => Some("90"),
+        "right-up" => Some("270"),
+        _ => None,
+    }
+}
+
 fn apply_sensor_orientation(orient: &str, last_orient: &mut String) {
     if orient.is_empty() || orient == "undefined" || orient == last_orient.as_str() {
         return;
     }
-    let tr = match orient {
-        "normal" => Some("Normal"),
-        "bottom-up" => Some("_180"),
-        "left-up" => Some("_90"),
-        "right-up" => Some("_270"),
-        _ => None,
-    };
-    if let Some(t) = tr {
+    if let Some(t) = sensor_orientation_to_niri_transform(orient) {
         set_dsi_transform(t);
         *last_orient = orient.to_string();
     }
+}
+
+async fn open_dedicated_system_bus() -> Option<zbus::Connection> {
+    match zbus::connection::Builder::system() {
+        Ok(b) => b.build().await.ok(),
+        Err(_) => None,
+    }
+}
+
+async fn open_dedicated_session_bus() -> Option<zbus::Connection> {
+    match zbus::connection::Builder::session() {
+        Ok(b) => b.build().await.ok(),
+        Err(_) => None,
+    }
+}
+
+fn extract_sensor_orientation_from_signal(msg: &zbus::Message) -> Option<Option<String>> {
+    type PropsPayload = (
+        String,
+        std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        Vec<String>,
+    );
+    let Ok((iface, mut changed, invalidated)) = msg.body().deserialize::<PropsPayload>() else {
+        return None;
+    };
+    if iface != "net.hadess.SensorProxy" {
+        return None;
+    }
+    if let Some(val) = changed.remove("AccelerometerOrientation") {
+        if let Ok(s) = String::try_from(val) {
+            return Some(Some(s));
+        }
+        return Some(None);
+    }
+    if invalidated.iter().any(|k| k == "AccelerometerOrientation") {
+        return Some(None);
+    }
+    None
 }
 
 /// Unified single-thread Tokio runtime driving ALL shell D-Bus services, signal subscriptions
@@ -2022,11 +3046,15 @@ fn apply_sensor_orientation(orient: &str, last_orient: &mut String) {
 /// commands (`Osk`, Wi-Fi/BT/Media), debounced `pactl subscribe` audio watcher, and `2000ms`
 /// pure-in-process sysfs/socket telemetry (`0` child processes at idle!).
 pub fn spawn_shell_async_runtime(
-    shared: Arc<Mutex<SysSnapshot>>,
+    store: Arc<BackendStore>,
     auto_rotate_flag: Arc<std::sync::atomic::AtomicBool>,
     wakeup_fd: Option<i32>,
     session_daemon: bool,
 ) -> mpsc::Receiver<ShellBusEvent> {
+    store.set_wakeup_fd(wakeup_fd);
+    if let Some(fd) = wakeup_fd {
+        EXT_DISPLAY_UI_WAKEUP_FD.store(fd, std::sync::atomic::Ordering::Relaxed);
+    }
     let (bus_tx, bus_rx) = mpsc::channel::<ShellBusEvent>();
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<AsyncBusCmd>();
     let _ = ASYNC_BUS_TX.set(cmd_tx);
@@ -2037,7 +3065,7 @@ pub fn spawn_shell_async_runtime(
         let _ = std::thread::Builder::new()
             .name("tb520fu-cfg-watch".into())
             .spawn(move || {
-                let mut prev_cfg = tb520fu_sys::config::load_or_migrate();
+                let mut prev_cfg = (*tb520fu_sys::config::ConfigStore::global().snapshot()).clone();
                 tb520fu_sys::config::reconcile_downstream(None, &prev_cfg);
                 let Some(mut watcher) = tb520fu_sys::config::ConfigWatcher::new(true) else {
                     return;
@@ -2047,6 +3075,8 @@ pub fn spawn_shell_async_runtime(
                         if next_cfg != prev_cfg {
                             tb520fu_sys::config::reconcile_downstream(Some(&prev_cfg), &next_cfg);
                             prev_cfg = next_cfg.clone();
+                            let _ = tb520fu_sys::config::ConfigStore::global()
+                                .accept_external_reload(next_cfg.clone());
                             let _ = cfg_bus_tx.send(ShellBusEvent::ConfigReloaded(Box::new(next_cfg)));
                             if let Some(fd) = cfg_wake {
                                 let one: u64 = 1;
@@ -2063,10 +3093,9 @@ pub fn spawn_shell_async_runtime(
         crate::app_watch::spawn_app_menu_watcher(bus_tx.clone(), wakeup_fd);
     }
 
-    // Seed initial sysfs/clock/PipeWire snapshot synchronously so frame 1 already shows accurate clock, battery & volume
-    {
-        let mut init = shared.lock().unwrap_or_else(|e| e.into_inner());
-        poll_inprocess_hw_and_clock(&mut init);
+    // Seed initial sysfs/clock/PipeWire truth synchronously so frame 1 already shows accurate clock, battery & volume
+    store.update_truth(|init| {
+        poll_inprocess_hw_and_clock(init);
         if session_daemon {
             let levels = tb520fu_sys::audio::read_default_levels();
             if let Some(v) = levels.out_vol_pct {
@@ -2079,7 +3108,7 @@ pub fn spawn_shell_async_runtime(
                 init.mic_muted = mm;
             }
         }
-    }
+    });
 
     std::thread::Builder::new()
         .name("tb520fu-async-bus".into())
@@ -2090,9 +3119,19 @@ pub fn spawn_shell_async_runtime(
                 .expect("tokio");
             let local = tokio::task::LocalSet::new();
             rt.block_on(local.run_until(async move {
-                let sys_conn = zbus::Connection::system().await.ok();
+                // Dedicated RPC vs. Signal D-Bus sockets eliminate `zbus` `SocketReader` AB-BA
+                // deadlocks: no `MessageStream` (`async_broadcast` `overflow=false`) is ever
+                // attached to `sys_conn` / `ses_conn`, and every stream on `sys_sig` / `ses_sig`
+                // is drained by a non-blocking forwarder task that performs zero `.await` RPCs.
+                let sys_conn = open_dedicated_system_bus().await;
+                let sys_sig = open_dedicated_system_bus().await;
                 let ses_conn = if session_daemon {
-                    zbus::Connection::session().await.ok()
+                    open_dedicated_session_bus().await
+                } else {
+                    None
+                };
+                let ses_sig = if session_daemon {
+                    open_dedicated_session_bus().await
                 } else {
                     None
                 };
@@ -2106,6 +3145,7 @@ pub fn spawn_shell_async_runtime(
                 //    for zero-lag hardware volume / brightness / mute OSD & shell triggers!
                 if session_daemon {
                     spawn_pogo_touchpad_edge_listener(bus_tx.clone(), wakeup_fd);
+                    spawn_pen_slot_listener(bus_tx.clone(), wakeup_fd);
 
                     let sock_path = shell_ctrl_sock_path();
                     let can_bind = match fs::symlink_metadata(&sock_path) {
@@ -2188,22 +3228,22 @@ pub fn spawn_shell_async_runtime(
 
                 // 1. Calm `1500ms` pure in-process sysfs + persistent daemon Unix socket + clock task (`0` forks, `<2s` keepalive!)
                 {
-                    let shared_hw = shared.clone();
+                    let store_hw = store.clone();
                     tokio::task::spawn_local(async move {
                         let mut ticker = tokio::time::interval(Duration::from_millis(1500));
                         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         loop {
                             ticker.tick().await;
-                            update_shared_sys(&shared_hw, wakeup_fd, poll_inprocess_hw_and_clock);
+                            store_hw.update_truth(poll_inprocess_hw_and_clock);
                         }
                     });
                 }
 
-                // 2. Persistent `pactl subscribe` audio watcher with `50ms` debounce (`0` forks at idle!)
+                // 2. Persistent `pactl subscribe` audio watcher with `28ms` debounce (`0` forks at idle!)
                 if session_daemon {
-                    let shared_aud = shared.clone();
+                    let store_aud = store.clone();
                     tokio::task::spawn_local(async move {
-                        refresh_audio_wpctl(&shared_aud, wakeup_fd).await;
+                        refresh_audio_wpctl(&store_aud).await;
                         loop {
                             // Bind child lifetime to `tb520fu-shell` via `PR_SET_PDEATHSIG` so
                             // `KillMode=process` (kept for app-launcher children) never leaks
@@ -2248,7 +3288,7 @@ pub fn spawn_shell_async_runtime(
                                 while let Ok(Ok(Some(_))) =
                                     tokio::time::timeout_at(deadline, lines.next_line()).await
                                 {}
-                                refresh_audio_wpctl(&shared_aud, wakeup_fd).await;
+                                refresh_audio_wpctl(&store_aud).await;
                             }
                             let _ = child.wait().await;
                             tokio::time::sleep(Duration::from_secs(3)).await;
@@ -2256,333 +3296,566 @@ pub fn spawn_shell_async_runtime(
                     });
                 }
 
-                // 3. System D-Bus tasks (`NetworkManager`, `BlueZ`, `PowerProfiles`, `logind`, `SensorProxy`)
-                let shared_bt_tracker = Arc::new(tokio::sync::Mutex::new(
-                    tb520fu_sys::bluetooth::BtPenTracker::new(),
-                ));
-                if let Some(ref sc) = sys_conn {
-                    // 3a. NetworkManager
-                    let sc_nm = sc.clone();
-                    let shared_nm = shared.clone();
-                    tokio::task::spawn_local(async move {
-                        let mut cached_dev: Option<OwnedObjectPath> = None;
-                        refresh_nm_dbus(&sc_nm, &mut cached_dev, &shared_nm, wakeup_fd).await;
-                        let Ok(rule) = zbus::MatchRule::builder()
-                            .msg_type(zbus::message::Type::Signal)
-                            .path_namespace("/org/freedesktop/NetworkManager")
-                            .map(|b| b.build())
-                        else {
-                            return;
-                        };
-                        let Ok(mut stream) =
-                            zbus::MessageStream::for_match_rule(rule, &sc_nm, Some(32)).await
-                        else {
-                            return;
-                        };
-                        let mut last_ap_refresh = Instant::now();
-                        while let Some(msg) = next_bus_msg(&mut stream).await {
-                            let is_ap = msg
-                                .header()
-                                .path()
-                                .map(|p| p.as_str().starts_with("/org/freedesktop/NetworkManager/AccessPoint/"))
-                                .unwrap_or(false);
-                            if is_ap && last_ap_refresh.elapsed() < Duration::from_millis(900) {
-                                continue;
-                            }
-                            let deadline =
-                                tokio::time::Instant::now() + Duration::from_millis(120);
-                            while tokio::time::timeout_at(deadline, next_bus_msg(&mut stream))
-                                .await
-                                .is_ok()
-                            {}
-                            last_ap_refresh = Instant::now();
-                            refresh_nm_dbus(&sc_nm, &mut cached_dev, &shared_nm, wakeup_fd).await;
-                        }
-                    });
+                // 3. System D-Bus actors (`NetActor`, `BtActor`, `HwAudioSessionActor`)
+                let nm_actor_notify = Arc::new(tokio::sync::Notify::new());
+                let nm_invalidate_saved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                enum BtActorMsg {
+                    Signal(zbus::Message),
+                    ForceReseed,
+                    TickDiscovery,
+                }
+                let (bt_actor_tx, mut bt_actor_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<BtActorMsg>();
 
-                    // 3b. BlueZ (`GetManagedObjects` via `tb520fu-sys::bluetooth`)
-                    let sc_bz = sc.clone();
-                    let shared_bz = shared.clone();
-                    let bt_tracker_watch = shared_bt_tracker.clone();
-                    tokio::task::spawn_local(async move {
-                        let mut pending_recheck = refresh_bluez_dbus(
-                            &sc_bz,
-                            &bt_tracker_watch,
-                            &shared_bz,
-                            wakeup_fd,
-                        )
-                        .await;
-                        let Ok(rule) = zbus::MatchRule::builder()
-                            .msg_type(zbus::message::Type::Signal)
-                            .path_namespace("/org/bluez")
-                            .map(|b| b.build())
-                        else {
-                            return;
-                        };
-                        let Ok(mut stream) =
-                            zbus::MessageStream::for_match_rule(rule, &sc_bz, Some(32)).await
-                        else {
-                            return;
-                        };
-                        let mut last_bz_refresh = Instant::now();
-                        loop {
-                            let woke = if pending_recheck {
-                                match tokio::time::timeout(
-                                    Duration::from_millis(2900),
-                                    next_bus_msg(&mut stream),
+                if let Some(ref sc) = sys_conn {
+                    let sig_bus = sys_sig.as_ref().unwrap_or(sc);
+
+                    // 3a. NetActor (`WifiMonitor`: closed-drawer `<=4`-RPC fast path vs open-drawer scan path,
+                    //     `Device.Statistics` 1Hz drop, `1.5s` timeout retry, cached saved SSIDs)
+                    {
+                        let sc_nm_sig = sig_bus.clone();
+                        let sc_nm_rpc = sc.clone();
+                        let store_nm = store.clone();
+                        let store_nm_sig = store.clone();
+                        let nm_notify = nm_actor_notify.clone();
+                        let nm_notify_tx = nm_actor_notify.clone();
+                        let nm_inv_sig = nm_invalidate_saved.clone();
+                        let nm_inv_wrk = nm_invalidate_saved.clone();
+                        let active_ap_shared = Arc::new(Mutex::new(String::from("/")));
+                        let active_ap_sig = active_ap_shared.clone();
+
+                        tokio::task::spawn_local(async move {
+                            loop {
+                                let Ok(rule) = zbus::MatchRule::builder()
+                                    .msg_type(zbus::message::Type::Signal)
+                                    .path_namespace("/org/freedesktop/NetworkManager")
+                                    .map(|b| b.build())
+                                else {
+                                    return;
+                                };
+                                let Ok(mut stream) =
+                                    zbus::MessageStream::for_match_rule(rule, &sc_nm_sig, Some(64))
+                                        .await
+                                else {
+                                    tokio::time::sleep(Duration::from_secs(5)).await;
+                                    continue;
+                                };
+                                let mut last_ap_signal = Instant::now()
+                                    .checked_sub(Duration::from_secs(2))
+                                    .unwrap_or_else(Instant::now);
+                                while let Some(msg) = next_bus_msg(&mut stream).await {
+                                    let active_ap = active_ap_sig
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone();
+                                    match tb520fu_sys::wifi::classify_nm_signal(&msg, &active_ap) {
+                                        tb520fu_sys::wifi::NmSignalRelevance::Ignore => continue,
+                                        tb520fu_sys::wifi::NmSignalRelevance::AccessPointChanged => {
+                                            if !store_nm_sig.is_wifi_drawer_open()
+                                                || last_ap_signal.elapsed()
+                                                    < Duration::from_millis(900)
+                                            {
+                                                continue;
+                                            }
+                                            last_ap_signal = Instant::now();
+                                        }
+                                        tb520fu_sys::wifi::NmSignalRelevance::SettingsChanged => {
+                                            nm_inv_sig.store(
+                                                true,
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                        }
+                                        tb520fu_sys::wifi::NmSignalRelevance::CoreStateChanged => {}
+                                    }
+                                    nm_notify_tx.notify_one();
+                                }
+                                nm_notify_tx.notify_one();
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                            }
+                        });
+
+                        tokio::task::spawn_local(async move {
+                            let mut monitor = tb520fu_sys::wifi::WifiMonitor::new();
+                            loop {
+                                if nm_inv_wrk.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                                    monitor.invalidate_saved_ssids();
+                                }
+                                let drawer_open = store_nm.is_wifi_drawer_open();
+                                let retry_fast = match monitor.refresh(&sc_nm_rpc, drawer_open).await
+                                {
+                                    Ok(state) => {
+                                        *active_ap_shared
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner()) =
+                                            monitor.active_ap_path().to_string();
+                                        apply_wifi_state_to_store(&store_nm, state, drawer_open);
+                                        false
+                                    }
+                                    Err(()) => true,
+                                };
+                                let wait_cap = if retry_fast {
+                                    Duration::from_millis(1500)
+                                } else {
+                                    Duration::from_secs(20)
+                                };
+                                let signaled =
+                                    tokio::time::timeout(wait_cap, nm_notify.notified())
+                                        .await
+                                        .is_ok();
+                                if signaled {
+                                    tokio::time::sleep(Duration::from_millis(90)).await;
+                                }
+                            }
+                        });
+                    }
+
+                    // 3b. BtActor (`BluezCache` incremental in-memory mirror + outer stream reconnect loop)
+                    {
+                        let sc_bz_sig = sig_bus.clone();
+                        let sc_bz_rpc = sc.clone();
+                        let store_bz = store.clone();
+                        let bt_sig_tx = bt_actor_tx.clone();
+                        tokio::task::spawn_local(async move {
+                            let Ok(rule) = zbus::MatchRule::builder()
+                                .msg_type(zbus::message::Type::Signal)
+                                .path_namespace("/org/bluez")
+                                .map(|b| b.build())
+                            else {
+                                return;
+                            };
+                            loop {
+                                let Ok(mut stream) = zbus::MessageStream::for_match_rule(
+                                    rule.clone(),
+                                    &sc_bz_sig,
+                                    Some(128),
                                 )
                                 .await
-                                {
-                                    Ok(Some(_)) => true,
-                                    Ok(None) => break,
-                                    Err(_) => false,
+                                else {
+                                    tokio::time::sleep(Duration::from_secs(5)).await;
+                                    continue;
+                                };
+                                while let Some(msg) = next_bus_msg(&mut stream).await {
+                                    if bt_sig_tx.send(BtActorMsg::Signal(msg)).is_err() {
+                                        return;
+                                    }
                                 }
+                                let _ = bt_sig_tx.send(BtActorMsg::ForceReseed);
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                            }
+                        });
+
+                        tokio::task::spawn_local(async move {
+                            let mut cache = tb520fu_sys::bluetooth::BluezCache::new();
+                            let mut tracker = tb520fu_sys::bluetooth::BtPenTracker::new();
+                            let mut pending_recheck = if cache.seed(&sc_bz_rpc).await {
+                                let snap =
+                                    cache.snapshot(store_bz.is_bt_discovering(), &mut tracker);
+                                apply_bt_snapshot_to_store(&store_bz, snap)
                             } else {
-                                match next_bus_msg(&mut stream).await {
-                                    Some(_) => true,
-                                    None => break,
-                                }
+                                false
                             };
-                            if woke {
-                                let discovering =
-                                    BT_DISCOVERING.load(std::sync::atomic::Ordering::Relaxed);
-                                let min_gap = if discovering {
-                                    Duration::from_millis(650)
-                                } else {
-                                    Duration::from_millis(1800)
-                                };
-                                let since = last_bz_refresh.elapsed();
-                                let wait = if since < min_gap {
-                                    (min_gap - since).max(Duration::from_millis(250))
-                                } else {
-                                    Duration::from_millis(250)
-                                };
-                                let deadline = tokio::time::Instant::now() + wait;
-                                while matches!(
-                                    tokio::time::timeout_at(deadline, next_bus_msg(&mut stream))
-                                        .await,
-                                    Ok(Some(_))
-                                ) {}
-                            }
-                            last_bz_refresh = Instant::now();
-                            pending_recheck = refresh_bluez_dbus(
-                                &sc_bz,
-                                &bt_tracker_watch,
-                                &shared_bz,
-                                wakeup_fd,
-                            )
-                            .await;
-                        }
-                    });
-
-                    // 3c. PowerProfiles (`UPower.PowerProfiles` / `hadess.PowerProfiles`)
-                    let sc_pp = sc.clone();
-                    let shared_pp = shared.clone();
-                    tokio::task::spawn_local(async move {
-                        refresh_power_profile_dbus(&sc_pp, &shared_pp, wakeup_fd).await;
-                        let Ok(rule) = zbus::MatchRule::builder()
-                            .msg_type(zbus::message::Type::Signal)
-                            .interface("org.freedesktop.DBus.Properties")
-                            .and_then(|b| b.member("PropertiesChanged"))
-                            .map(|b| b.build())
-                        else {
-                            return;
-                        };
-                        let Ok(mut stream) =
-                            zbus::MessageStream::for_match_rule(rule, &sc_pp, Some(16)).await
-                        else {
-                            return;
-                        };
-                        while let Some(msg) = next_bus_msg(&mut stream).await {
-                            let is_pp = msg
-                                .header()
-                                .path()
-                                .map(|x| x.as_str().contains("PowerProfiles"))
-                                .unwrap_or(false);
-                            if is_pp {
-                                refresh_power_profile_dbus(&sc_pp, &shared_pp, wakeup_fd).await;
-                            }
-                        }
-                    });
-
-                    // 3d. systemd-logind (`Lock` / `Unlock` + startup LockedHint takeover)
-                    let sc_lg = sc.clone();
-                    let tx_lg = bus_tx.clone();
-                    tokio::task::spawn_local(async move {
-                        let mut seat0_path = find_seat0_session_path(&sc_lg).await;
-                        if session_daemon {
-                            if let Some(ref path) = seat0_path {
-                                if let Ok(prop) = sc_lg
-                                    .call_method(
-                                        Some("org.freedesktop.login1"),
-                                        path.as_str(),
-                                        Some("org.freedesktop.DBus.Properties"),
-                                        "Get",
-                                        &("org.freedesktop.login1.Session", "LockedHint"),
+                            loop {
+                                let recv_opt = if !cache.is_seeded() {
+                                    tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        bt_actor_rx.recv(),
                                     )
                                     .await
+                                    .unwrap_or(Some(BtActorMsg::ForceReseed))
+                                } else if pending_recheck {
+                                    tokio::time::timeout(
+                                        Duration::from_millis(2900),
+                                        bt_actor_rx.recv(),
+                                    )
+                                    .await
+                                    .unwrap_or(Some(BtActorMsg::TickDiscovery))
+                                } else {
+                                    bt_actor_rx.recv().await
+                                };
+                                let Some(first) = recv_opt else {
+                                    break;
+                                };
+                                let mut need_reseed = !cache.is_seeded();
+                                let mut changed = false;
+                                let mut apply_one = |m: BtActorMsg| match m {
+                                    BtActorMsg::Signal(sig) => {
+                                        if cache.is_seeded() && cache.apply_signal(&sig) {
+                                            changed = true;
+                                        }
+                                    }
+                                    BtActorMsg::ForceReseed => {
+                                        need_reseed = true;
+                                    }
+                                    BtActorMsg::TickDiscovery => {
+                                        changed = true;
+                                    }
+                                };
+                                apply_one(first);
+
+                                let debounce_ms = if store_bz.is_bt_discovering() {
+                                    320
+                                } else {
+                                    140
+                                };
+                                let deadline = tokio::time::Instant::now()
+                                    + Duration::from_millis(debounce_ms);
+                                while let Ok(Some(more)) =
+                                    tokio::time::timeout_at(deadline, bt_actor_rx.recv()).await
                                 {
-                                    if let Ok(val) = prop
-                                        .body()
-                                        .deserialize::<zbus::zvariant::OwnedValue>()
+                                    apply_one(more);
+                                }
+
+                                if need_reseed {
+                                    if cache.seed(&sc_bz_rpc).await {
+                                        changed = true;
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                                if changed {
+                                    let snap = cache
+                                        .snapshot(store_bz.is_bt_discovering(), &mut tracker);
+                                    pending_recheck = apply_bt_snapshot_to_store(&store_bz, snap);
+                                }
+                            }
+                        });
+                    }
+
+                    // 3c. PowerProfiles (`UPower.PowerProfiles` / `hadess.PowerProfiles` — path-scoped, zero global wildcard!)
+                    {
+                        let sc_pp_sig = sig_bus.clone();
+                        let sc_pp_rpc = sc.clone();
+                        let store_pp = store.clone();
+                        let pp_notify = Arc::new(tokio::sync::Notify::new());
+                        for pp_path in [
+                            "/org/freedesktop/UPower/PowerProfiles",
+                            "/net/hadess/PowerProfiles",
+                        ] {
+                            let sc_sub = sc_pp_sig.clone();
+                            let pp_tx = pp_notify.clone();
+                            tokio::task::spawn_local(async move {
+                                let Ok(rule) = zbus::MatchRule::builder()
+                                    .msg_type(zbus::message::Type::Signal)
+                                    .path(pp_path)
+                                    .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+                                    .and_then(|b| b.member("PropertiesChanged"))
+                                    .map(|b| b.build())
+                                else {
+                                    return;
+                                };
+                                let Ok(mut stream) =
+                                    zbus::MessageStream::for_match_rule(rule, &sc_sub, Some(16))
+                                        .await
+                                else {
+                                    return;
+                                };
+                                while next_bus_msg(&mut stream).await.is_some() {
+                                    pp_tx.notify_one();
+                                }
+                            });
+                        }
+                        tokio::task::spawn_local(async move {
+                            refresh_power_profile_dbus(&sc_pp_rpc, &store_pp).await;
+                            loop {
+                                pp_notify.notified().await;
+                                refresh_power_profile_dbus(&sc_pp_rpc, &store_pp).await;
+                            }
+                        });
+                    }
+
+                    // 3d. systemd-logind (`Lock` / `Unlock` + startup LockedHint takeover)
+                    {
+                        let sc_lg_sig = sig_bus.clone();
+                        let sc_lg_rpc = sc.clone();
+                        let tx_lg = bus_tx.clone();
+                        tokio::task::spawn_local(async move {
+                            let mut seat0_path = find_seat0_session_path(&sc_lg_rpc).await;
+                            if session_daemon {
+                                if let Some(ref path) = seat0_path {
+                                    if let Ok(prop) = sc_lg_rpc
+                                        .call_method(
+                                            Some("org.freedesktop.login1"),
+                                            path.as_str(),
+                                            Some("org.freedesktop.DBus.Properties"),
+                                            "Get",
+                                            &("org.freedesktop.login1.Session", "LockedHint"),
+                                        )
+                                        .await
                                     {
-                                        if bool::try_from(val).unwrap_or(false) {
-                                            let _ = tx_lg.send(
-                                                crate::notifications::ShellBusEvent::LockRequested,
-                                            );
-                                            wake_fd(wakeup_fd);
+                                        if let Ok(val) =
+                                            prop.body().deserialize::<zbus::zvariant::OwnedValue>()
+                                        {
+                                            if bool::try_from(val).unwrap_or(false) {
+                                                let _ = tx_lg.send(
+                                                    crate::notifications::ShellBusEvent::LockRequested,
+                                                );
+                                                wake_fd(wakeup_fd);
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        let Some(rule) = build_logind_session_match_rule(
-                            seat0_path.as_ref().map(|p| p.as_str()),
-                        ) else {
-                            return;
-                        };
-                        let Ok(mut stream) =
-                            zbus::MessageStream::for_match_rule(rule, &sc_lg, Some(16)).await
-                        else {
-                            return;
-                        };
-                        while let Some(msg) = next_bus_msg(&mut stream).await {
-                            // Defense-in-depth: require signal path to match our own seat0 session
-                            // and sender to be the UID-0 owner of `org.freedesktop.login1`.
-                            if seat0_path.is_none() {
-                                seat0_path = find_seat0_session_path(&sc_lg).await;
-                            }
-                            let expected_path = match seat0_path.as_ref() {
-                                Some(p) => p.as_str(),
-                                None => continue,
+                            let Some(rule) = build_logind_session_match_rule(
+                                seat0_path.as_ref().map(|p| p.as_str()),
+                            ) else {
+                                return;
                             };
-                            let (msg_path, sender, ev_opt) = {
-                                let hdr = msg.header();
-                                (
-                                    hdr.path().map(|p| p.as_str().to_string()),
-                                    hdr.sender().map(|s| s.as_str().to_string()),
-                                    hdr.member().and_then(|m| {
-                                        crate::notifications::decode_logind_signal(m.as_str())
-                                    }),
-                                )
-                            };
-                            if msg_path.as_deref() != Some(expected_path) {
-                                continue;
+                            let (lg_tx, mut lg_rx) = tokio::sync::mpsc::unbounded_channel::<(
+                                Option<String>,
+                                Option<String>,
+                                Option<crate::notifications::ShellBusEvent>,
+                            )>();
+                            tokio::task::spawn_local(async move {
+                                let Ok(mut stream) =
+                                    zbus::MessageStream::for_match_rule(rule, &sc_lg_sig, Some(32))
+                                        .await
+                                else {
+                                    return;
+                                };
+                                while let Some(msg) = next_bus_msg(&mut stream).await {
+                                    let hdr = msg.header();
+                                    let item = (
+                                        hdr.path().map(|p| p.as_str().to_string()),
+                                        hdr.sender().map(|s| s.as_str().to_string()),
+                                        hdr.member().and_then(|m| {
+                                            crate::notifications::decode_logind_signal(m.as_str())
+                                        }),
+                                    );
+                                    if lg_tx.send(item).is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+
+                            while let Some((msg_path, sender, ev_opt)) = lg_rx.recv().await {
+                                if seat0_path.is_none() {
+                                    seat0_path = find_seat0_session_path(&sc_lg_rpc).await;
+                                }
+                                let expected_path = match seat0_path.as_ref() {
+                                    Some(p) => p.as_str(),
+                                    None => continue,
+                                };
+                                if msg_path.as_deref() != Some(expected_path) {
+                                    continue;
+                                }
+                                let Some(sender) = sender else {
+                                    continue;
+                                };
+                                if !sender_is_root_login1(&sc_lg_rpc, &sender).await {
+                                    continue;
+                                }
+                                if let Some(ev) = ev_opt {
+                                    let _ = tx_lg.send(ev);
+                                    wake_fd(wakeup_fd);
+                                }
                             }
-                            let Some(sender) = sender else {
-                                continue;
-                            };
-                            if !sender_is_root_login1(&sc_lg, &sender).await {
-                                continue;
-                            }
-                            if let Some(ev) = ev_opt {
-                                let _ = tx_lg.send(ev);
-                                wake_fd(wakeup_fd);
-                            }
-                        }
-                    });
+                        });
+                    }
 
                     // 3d-ii. `PrepareForSleep`:
                     //   - `true` (entering S3): pause active MPRIS players over session D-Bus
                     //     (0 forks) and immediately drop our `sleep` delay inhibitor;
-                    //   - `false` (S3 resume): re-arm delay inhibitor + instant clock/battery/DPMS sync.
-                    let sc_resume = sc.clone();
-                    let ses_sleep = ses_conn.clone();
-                    let shared_resume = shared.clone();
-                    let tx_resume = bus_tx.clone();
-                    tokio::task::spawn_local(async move {
-                        let Ok(rule) = zbus::MatchRule::builder()
-                            .msg_type(zbus::message::Type::Signal)
-                            .interface("org.freedesktop.login1.Manager")
-                            .and_then(|b| b.member("PrepareForSleep"))
-                            .map(|b| b.build())
-                        else {
-                            return;
-                        };
-                        let Ok(mut stream) =
-                            zbus::MessageStream::for_match_rule(rule, &sc_resume, Some(8)).await
-                        else {
-                            return;
-                        };
-                        let mut sleep_inhibit = if ses_sleep.is_some() {
-                            acquire_mpris_sleep_inhibitor(&sc_resume).await
-                        } else {
-                            None
-                        };
-                        while let Some(msg) = next_bus_msg(&mut stream).await {
-                            match msg.body().deserialize::<bool>() {
-                                Ok(true) => {
+                    //   - `false` (S3 resume): re-arm delay inhibitor + instant clock/battery/DPMS/sensor sync.
+                    {
+                        let sc_resume_sig = sig_bus.clone();
+                        let sc_resume_rpc = sc.clone();
+                        let ses_sleep = ses_conn.clone();
+                        let store_resume = store.clone();
+                        let nm_resume_notify = nm_actor_notify.clone();
+                        let bt_resume_tx = bt_actor_tx.clone();
+                        let tx_resume = bus_tx.clone();
+                        let (sleep_tx, mut sleep_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+                        tokio::task::spawn_local(async move {
+                            let Ok(rule) = zbus::MatchRule::builder()
+                                .msg_type(zbus::message::Type::Signal)
+                                .interface("org.freedesktop.login1.Manager")
+                                .and_then(|b| b.member("PrepareForSleep"))
+                                .map(|b| b.build())
+                            else {
+                                return;
+                            };
+                            let Ok(mut stream) =
+                                zbus::MessageStream::for_match_rule(rule, &sc_resume_sig, Some(16))
+                                    .await
+                            else {
+                                return;
+                            };
+                            while let Some(msg) = next_bus_msg(&mut stream).await {
+                                if let Ok(entering_sleep) = msg.body().deserialize::<bool>() {
+                                    if sleep_tx.send(entering_sleep).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+
+                        tokio::task::spawn_local(async move {
+                            let mut sleep_inhibit = if ses_sleep.is_some() {
+                                acquire_mpris_sleep_inhibitor(&sc_resume_rpc).await
+                            } else {
+                                None
+                            };
+                            while let Some(entering_sleep) = sleep_rx.recv().await {
+                                if entering_sleep {
                                     if let Some(ref ses) = ses_sleep {
                                         pause_active_mpris_before_sleep(ses).await;
                                     }
                                     // Always release the delay lock so logind proceeds into S3.
                                     sleep_inhibit = None;
-                                }
-                                Ok(false) => {
+                                } else {
                                     if ses_sleep.is_some() && sleep_inhibit.is_none() {
                                         sleep_inhibit =
-                                            acquire_mpris_sleep_inhibitor(&sc_resume).await;
+                                            acquire_mpris_sleep_inhibitor(&sc_resume_rpc).await;
                                     }
-                                    update_shared_sys(
-                                        &shared_resume,
-                                        wakeup_fd,
-                                        poll_inprocess_hw_and_clock,
-                                    );
+                                    store_resume.update_truth(poll_inprocess_hw_and_clock);
+                                    nm_resume_notify.notify_one();
+                                    let _ = bt_resume_tx.send(BtActorMsg::ForceReseed);
                                     let _ = tx_resume
                                         .send(crate::notifications::ShellBusEvent::SystemResumed);
                                     wake_fd(wakeup_fd);
+                                    notify_auto_rotate_changed();
+                                    tokio::task::spawn_local(async {
+                                        tokio::time::sleep(Duration::from_millis(900)).await;
+                                        notify_auto_rotate_changed();
+                                    });
                                 }
-                                Err(_) => {}
                             }
-                        }
-                    });
+                        });
+                    }
 
-                    // 3e. `iio-sensor-proxy` accelerometer auto-rotate (event-driven `PropertiesChanged` + 2s claim sync)
-                    let sc_rot = sc.clone();
-                    tokio::task::spawn_local(async move {
-                        let mut claimed = false;
-                        let mut last_orient = String::new();
-                        let mut stream_opt = zbus::MatchRule::builder()
-                            .msg_type(zbus::message::Type::Signal)
-                            .path("/net/hadess/SensorProxy")
-                            .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
-                            .and_then(|b| b.member("PropertiesChanged"))
-                            .ok()
-                            .map(|b| b.build());
-                        let mut prop_stream = match stream_opt.take() {
-                            Some(r) => zbus::MessageStream::for_match_rule(r, &sc_rot, Some(8))
-                                .await
-                                .ok(),
-                            None => None,
-                        };
+                    // 3e. `iio-sensor-proxy` accelerometer auto-rotate (non-RPC signal forwarders on `sig_bus`
+                    //     filtering out `LightLevel` ALS chatter + dedicated RPC worker on `sc`)
+                    if session_daemon {
+                        let sc_rot_sig = sig_bus.clone();
+                        let sc_rot_owner_sig = sig_bus.clone();
+                        let sc_rot_rpc = sc.clone();
+                        let rot_notify = AUTO_ROTATE_NOTIFY
+                            .get_or_init(|| Arc::new(tokio::sync::Notify::new()))
+                            .clone();
+                        let pending_sig_orient: Arc<Mutex<Option<Option<String>>>> =
+                            Arc::new(Mutex::new(None));
 
-                        loop {
-                            let panel_on =
-                                tb520fu_sys::daemon::read_dsi_panel_dpms_on().unwrap_or(true);
-                            let want = auto_rotate_flag.load(std::sync::atomic::Ordering::Relaxed)
-                                && panel_on;
-                            if want != claimed {
-                                let m = if want {
-                                    "ClaimAccelerometer"
-                                } else {
-                                    "ReleaseAccelerometer"
+                        {
+                            let orient_slot = pending_sig_orient.clone();
+                            let notify_tx = rot_notify.clone();
+                            tokio::task::spawn_local(async move {
+                                let Ok(rule) = zbus::MatchRule::builder()
+                                    .msg_type(zbus::message::Type::Signal)
+                                    .path("/net/hadess/SensorProxy")
+                                    .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+                                    .and_then(|b| b.member("PropertiesChanged"))
+                                    .map(|b| b.build())
+                                else {
+                                    return;
                                 };
-                                if sc_rot
-                                    .call_method(
-                                        Some("net.hadess.SensorProxy"),
-                                        "/net/hadess/SensorProxy",
-                                        Some("net.hadess.SensorProxy"),
-                                        m,
-                                        &(),
+                                let Ok(mut stream) =
+                                    zbus::MessageStream::for_match_rule(rule, &sc_rot_sig, Some(32))
+                                        .await
+                                else {
+                                    return;
+                                };
+                                while let Some(msg) = next_bus_msg(&mut stream).await {
+                                    // Ignore `LightLevel` ALS noise completely in O(1); only wake on
+                                    // actual `AccelerometerOrientation` changes!
+                                    if let Some(orient_update) =
+                                        extract_sensor_orientation_from_signal(&msg)
+                                    {
+                                        *orient_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some(orient_update);
+                                        notify_tx.notify_one();
+                                    }
+                                }
+                            });
+                        }
+
+                        {
+                            let notify_tx = rot_notify.clone();
+                            tokio::task::spawn_local(async move {
+                                let Ok(rule) = zbus::MatchRule::builder()
+                                    .msg_type(zbus::message::Type::Signal)
+                                    .interface("org.freedesktop.DBus")
+                                    .and_then(|b| b.member("NameOwnerChanged"))
+                                    .and_then(|b| b.arg(0, "net.hadess.SensorProxy"))
+                                    .map(|b| b.build())
+                                else {
+                                    return;
+                                };
+                                let Ok(mut stream) = zbus::MessageStream::for_match_rule(
+                                    rule,
+                                    &sc_rot_owner_sig,
+                                    Some(16),
+                                )
+                                .await
+                                else {
+                                    return;
+                                };
+                                while next_bus_msg(&mut stream).await.is_some() {
+                                    notify_tx.notify_one();
+                                }
+                            });
+                        }
+
+                        tokio::task::spawn_local(async move {
+                            let mut claimed = false;
+                            let mut last_orient = String::new();
+                            let mut sensor_owner: Option<String> = None;
+                            let mut post_claim_rechecks_left: u8 = 0;
+                            let mut next_recheck_at: Option<tokio::time::Instant> = None;
+                            let mut owner_tick: u8 = 0;
+
+                            loop {
+                                let panel_on = tb520fu_sys::daemon::read_dsi_panel_dpms_on()
+                                    .unwrap_or(true);
+                                let want = auto_rotate_flag
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                    && panel_on;
+
+                                // Detect `iio-sensor-proxy` restart across S3 suspend/resume (`tb520fu-sns-sleep.service`)
+                                // so `claimed` is never stuck `true` against a dead D-Bus unique name.
+                                if !claimed || owner_tick == 0 {
+                                    let cur_owner = tokio::time::timeout(
+                                        Duration::from_millis(400),
+                                        sc_rot_rpc.call_method(
+                                            Some("org.freedesktop.DBus"),
+                                            "/org/freedesktop/DBus",
+                                            Some("org.freedesktop.DBus"),
+                                            "GetNameOwner",
+                                            &("net.hadess.SensorProxy",),
+                                        ),
                                     )
                                     .await
-                                    .is_ok()
-                                {
-                                    claimed = want;
-                                    if claimed {
+                                    .ok()
+                                    .and_then(|r| r.ok())
+                                    .and_then(|m| m.body().deserialize::<String>().ok());
+                                    if cur_owner != sensor_owner {
+                                        sensor_owner = cur_owner;
+                                        claimed = false;
+                                        last_orient.clear();
+                                        post_claim_rechecks_left = 0;
+                                        next_recheck_at = None;
+                                    }
+                                }
+                                owner_tick = (owner_tick + 1) % 3;
+
+                                if want && !claimed && sensor_owner.is_some() {
+                                    if tokio::time::timeout(
+                                        Duration::from_millis(800),
+                                        sc_rot_rpc.call_method(
+                                            Some("net.hadess.SensorProxy"),
+                                            "/net/hadess/SensorProxy",
+                                            Some("net.hadess.SensorProxy"),
+                                            "ClaimAccelerometer",
+                                            &(),
+                                        ),
+                                    )
+                                    .await
+                                    .is_ok_and(|r| r.is_ok())
+                                    {
+                                        claimed = true;
+                                        last_orient.clear();
                                         if let Some(val) = dbus_get_prop(
-                                            &sc_rot,
+                                            &sc_rot_rpc,
                                             "net.hadess.SensorProxy",
                                             "/net/hadess/SensorProxy",
                                             "net.hadess.SensorProxy",
@@ -2594,52 +3867,126 @@ pub fn spawn_shell_async_runtime(
                                                 apply_sensor_orientation(&orient, &mut last_orient);
                                             }
                                         }
+                                        // QSH/libssc delivers its first fresh accelerometer sample ~300-500ms
+                                        // after opening an idle stream; re-check at +320ms and +750ms.
+                                        post_claim_rechecks_left = 2;
+                                        next_recheck_at = Some(
+                                            tokio::time::Instant::now()
+                                                + Duration::from_millis(320),
+                                        );
+                                    }
+                                } else if !want && claimed {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(500),
+                                        sc_rot_rpc.call_method(
+                                            Some("net.hadess.SensorProxy"),
+                                            "/net/hadess/SensorProxy",
+                                            Some("net.hadess.SensorProxy"),
+                                            "ReleaseAccelerometer",
+                                            &(),
+                                        ),
+                                    )
+                                    .await;
+                                    claimed = false;
+                                    last_orient.clear();
+                                    post_claim_rechecks_left = 0;
+                                    next_recheck_at = None;
+                                }
+
+                                let sig_update = pending_sig_orient
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .take();
+                                if claimed {
+                                    match sig_update {
+                                        Some(Some(orient)) => {
+                                            apply_sensor_orientation(&orient, &mut last_orient);
+                                        }
+                                        Some(None) => {
+                                            if let Some(val) = dbus_get_prop(
+                                                &sc_rot_rpc,
+                                                "net.hadess.SensorProxy",
+                                                "/net/hadess/SensorProxy",
+                                                "net.hadess.SensorProxy",
+                                                "AccelerometerOrientation",
+                                            )
+                                            .await
+                                            {
+                                                if let Ok(orient) = String::try_from(val) {
+                                                    apply_sensor_orientation(
+                                                        &orient,
+                                                        &mut last_orient,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        None => {}
                                     }
                                 }
-                            }
 
-                            if let Some(ref mut st) = prop_stream {
-                                if tokio::time::timeout(
-                                    Duration::from_millis(2000),
-                                    next_bus_msg(st),
-                                )
-                                .await
-                                .is_ok()
-                                    && claimed
-                                {
-                                    if let Some(val) = dbus_get_prop(
-                                        &sc_rot,
-                                        "net.hadess.SensorProxy",
-                                        "/net/hadess/SensorProxy",
-                                        "net.hadess.SensorProxy",
-                                        "AccelerometerOrientation",
-                                    )
-                                    .await
-                                    {
-                                        if let Ok(orient) = String::try_from(val) {
-                                            apply_sensor_orientation(&orient, &mut last_orient);
+                                if let Some(deadline) = next_recheck_at {
+                                    if tokio::time::Instant::now() >= deadline {
+                                        if post_claim_rechecks_left > 1 {
+                                            post_claim_rechecks_left -= 1;
+                                            next_recheck_at = Some(
+                                                tokio::time::Instant::now()
+                                                    + Duration::from_millis(450),
+                                            );
+                                        } else {
+                                            post_claim_rechecks_left = 0;
+                                            next_recheck_at = None;
+                                        }
+                                        if claimed {
+                                            if let Some(val) = dbus_get_prop(
+                                                &sc_rot_rpc,
+                                                "net.hadess.SensorProxy",
+                                                "/net/hadess/SensorProxy",
+                                                "net.hadess.SensorProxy",
+                                                "AccelerometerOrientation",
+                                            )
+                                            .await
+                                            {
+                                                if let Ok(orient) = String::try_from(val) {
+                                                    apply_sensor_orientation(
+                                                        &orient,
+                                                        &mut last_orient,
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                            } else {
-                                tokio::time::sleep(Duration::from_millis(2000)).await;
+
+                                let sleep_dur = match next_recheck_at {
+                                    Some(dl) => dl.saturating_duration_since(
+                                        tokio::time::Instant::now(),
+                                    ),
+                                    None => Duration::from_millis(2500),
+                                };
+
+                                tokio::select! {
+                                    _ = rot_notify.notified() => {
+                                        owner_tick = 0;
+                                    }
+                                    _ = tokio::time::sleep(sleep_dur) => {}
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                 }
 
-                // 4. Session D-Bus MPRIS media watcher (`0` forks!)
+                // 4. Session D-Bus MPRIS media watcher (`0` forks, non-RPC signal forwarders on `ses_sig`)
                 let active_mpris = Arc::new(Mutex::new(None::<String>));
                 if let Some(ref ses) = ses_conn {
+                    let ses_sig_bus = ses_sig.as_ref().unwrap_or(ses).clone();
                     let ses_mp = ses.clone();
-                    let shared_mp = shared.clone();
+                    let store_mp = store.clone();
                     let act_mp = active_mpris.clone();
-                    tokio::task::spawn_local(async move {
-                        refresh_mpris_dbus(&ses_mp, &act_mp, &shared_mp, wakeup_fd).await;
+                    let mpris_notify = Arc::new(tokio::sync::Notify::new());
 
-                        let ses_owner = ses_mp.clone();
-                        let shared_owner = shared_mp.clone();
-                        let act_owner = act_mp.clone();
+                    {
+                        let ses_owner_sig = ses_sig_bus.clone();
+                        let notify_tx = mpris_notify.clone();
                         tokio::task::spawn_local(async move {
                             let Ok(rule) = zbus::MatchRule::builder()
                                 .msg_type(zbus::message::Type::Signal)
@@ -2650,7 +3997,7 @@ pub fn spawn_shell_async_runtime(
                                 return;
                             };
                             let Ok(mut stream) =
-                                zbus::MessageStream::for_match_rule(rule, &ses_owner, Some(16))
+                                zbus::MessageStream::for_match_rule(rule, &ses_owner_sig, Some(32))
                                     .await
                             else {
                                 return;
@@ -2660,40 +4007,44 @@ pub fn spawn_shell_async_runtime(
                                     msg.body().deserialize::<(String, String, String)>()
                                 {
                                     if name.starts_with("org.mpris.MediaPlayer2.") {
-                                        refresh_mpris_dbus(
-                                            &ses_owner,
-                                            &act_owner,
-                                            &shared_owner,
-                                            wakeup_fd,
-                                        )
-                                        .await;
+                                        notify_tx.notify_one();
                                     }
                                 }
                             }
                         });
+                    }
 
-                        let Ok(rule) = zbus::MatchRule::builder()
-                            .msg_type(zbus::message::Type::Signal)
-                            .path("/org/mpris/MediaPlayer2")
-                            .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
-                            .and_then(|b| b.member("PropertiesChanged"))
-                            .map(|b| b.build())
-                        else {
-                            return;
-                        };
-                        let Ok(mut stream) =
-                            zbus::MessageStream::for_match_rule(rule, &ses_mp, Some(16)).await
-                        else {
-                            return;
-                        };
-                        while next_bus_msg(&mut stream).await.is_some() {
-                            let deadline =
-                                tokio::time::Instant::now() + Duration::from_millis(80);
-                            while tokio::time::timeout_at(deadline, next_bus_msg(&mut stream))
-                                .await
-                                .is_ok()
-                            {}
-                            refresh_mpris_dbus(&ses_mp, &act_mp, &shared_mp, wakeup_fd).await;
+                    {
+                        let ses_prop_sig = ses_sig_bus;
+                        let notify_tx = mpris_notify.clone();
+                        tokio::task::spawn_local(async move {
+                            let Ok(rule) = zbus::MatchRule::builder()
+                                .msg_type(zbus::message::Type::Signal)
+                                .path("/org/mpris/MediaPlayer2")
+                                .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+                                .and_then(|b| b.member("PropertiesChanged"))
+                                .map(|b| b.build())
+                            else {
+                                return;
+                            };
+                            let Ok(mut stream) =
+                                zbus::MessageStream::for_match_rule(rule, &ses_prop_sig, Some(32))
+                                    .await
+                            else {
+                                return;
+                            };
+                            while next_bus_msg(&mut stream).await.is_some() {
+                                notify_tx.notify_one();
+                            }
+                        });
+                    }
+
+                    tokio::task::spawn_local(async move {
+                        refresh_mpris_dbus(&ses_mp, &act_mp, &store_mp).await;
+                        loop {
+                            mpris_notify.notified().await;
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            refresh_mpris_dbus(&ses_mp, &act_mp, &store_mp).await;
                         }
                     });
                 }
@@ -2714,11 +4065,18 @@ pub fn spawn_shell_async_runtime(
                                 })
                                 .await;
                             }
+                            nm_actor_notify.notify_one();
+                        }
+                        AsyncBusCmd::SetWifiDrawerOpen(open) => {
+                            store.set_wifi_drawer_open(open);
+                            if open {
+                                nm_actor_notify.notify_one();
+                            }
                         }
                         AsyncBusCmd::TriggerWifiScan => {
                             if let Some(ref sc) = sys_conn {
                                 let sc_scan = sc.clone();
-                                let shared_scan = shared.clone();
+                                let nm_kick = nm_actor_notify.clone();
                                 tokio::task::spawn_local(async move {
                                     if !tb520fu_sys::wifi::trigger_wifi_scan_dbus(&sc_scan).await {
                                         let _ = tokio::task::spawn_blocking(
@@ -2726,17 +4084,9 @@ pub fn spawn_shell_async_runtime(
                                         )
                                         .await;
                                     }
-                                    let mut dev_cache: Option<OwnedObjectPath> = None;
-                                    for delay_ms in [1200u64, 1500, 1600] {
-                                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                                        refresh_nm_dbus(
-                                            &sc_scan,
-                                            &mut dev_cache,
-                                            &shared_scan,
-                                            wakeup_fd,
-                                        )
-                                        .await;
-                                    }
+                                    nm_kick.notify_one();
+                                    tokio::time::sleep(Duration::from_millis(1600)).await;
+                                    nm_kick.notify_one();
                                 });
                             } else {
                                 let _ = tokio::task::spawn_blocking(
@@ -2746,8 +4096,10 @@ pub fn spawn_shell_async_runtime(
                         }
                         AsyncBusCmd::ConnectWifi { ssid, password } => {
                             let sc_opt = sys_conn.clone();
-                            let shared_cw = shared.clone();
+                            let nm_kick = nm_actor_notify.clone();
+                            let nm_inv = nm_invalidate_saved.clone();
                             tokio::task::spawn_local(async move {
+                                nm_kick.notify_one();
                                 let dbus_ok = if let Some(ref sc) = sc_opt {
                                     tb520fu_sys::wifi::connect_wifi_dbus(
                                         sc,
@@ -2766,14 +4118,10 @@ pub fn spawn_shell_async_runtime(
                                     })
                                     .await;
                                 }
-                                if let Some(sc) = sc_opt {
-                                    let mut dev_cache: Option<OwnedObjectPath> = None;
-                                    refresh_nm_dbus(&sc, &mut dev_cache, &shared_cw, wakeup_fd)
-                                        .await;
-                                    tokio::time::sleep(Duration::from_millis(2200)).await;
-                                    refresh_nm_dbus(&sc, &mut dev_cache, &shared_cw, wakeup_fd)
-                                        .await;
-                                }
+                                nm_inv.store(true, std::sync::atomic::Ordering::Relaxed);
+                                nm_kick.notify_one();
+                                tokio::time::sleep(Duration::from_millis(2000)).await;
+                                nm_kick.notify_one();
                             });
                         }
                         AsyncBusCmd::SetBtEnabled(on) => {
@@ -2788,40 +4136,26 @@ pub fn spawn_shell_async_runtime(
                                     .status()
                                     .await;
                             }
+                            let _ = bt_actor_tx.send(BtActorMsg::ForceReseed);
                         }
                         AsyncBusCmd::SetBtDiscovery(active) => {
                             if let Some(ref sc) = sys_conn {
                                 let _ = tb520fu_sys::bluetooth::set_bt_discovery(sc, active).await;
-                                let sc_ref = sc.clone();
-                                let shared_ref = shared.clone();
-                                let tracker_ref = shared_bt_tracker.clone();
-                                tokio::task::spawn_local(async move {
-                                    let _ = refresh_bluez_dbus(
-                                        &sc_ref,
-                                        &tracker_ref,
-                                        &shared_ref,
-                                        wakeup_fd,
-                                    )
-                                    .await;
-                                    if active {
+                                let _ = bt_actor_tx.send(BtActorMsg::TickDiscovery);
+                                if active {
+                                    let bt_kick = bt_actor_tx.clone();
+                                    let store_disc = store.clone();
+                                    tokio::task::spawn_local(async move {
                                         for delay_ms in [1800u64, 3800] {
-                                            if !BT_DISCOVERING
-                                                .load(std::sync::atomic::Ordering::Relaxed)
-                                            {
+                                            if !store_disc.is_bt_discovering() {
                                                 break;
                                             }
                                             tokio::time::sleep(Duration::from_millis(delay_ms))
                                                 .await;
-                                            let _ = refresh_bluez_dbus(
-                                                &sc_ref,
-                                                &tracker_ref,
-                                                &shared_ref,
-                                                wakeup_fd,
-                                            )
-                                            .await;
+                                            let _ = bt_kick.send(BtActorMsg::TickDiscovery);
                                         }
-                                    }
-                                });
+                                    });
+                                }
                             }
                         }
                         AsyncBusCmd::ToggleBtDevice {
@@ -2830,8 +4164,7 @@ pub fn spawn_shell_async_runtime(
                             paired,
                         } => {
                             let sc_opt = sys_conn.clone();
-                            let shared_bt = shared.clone();
-                            let tracker_ref = shared_bt_tracker.clone();
+                            let bt_kick = bt_actor_tx.clone();
                             tokio::task::spawn_local(async move {
                                 let ok = match sc_opt {
                                     Some(ref sc) => {
@@ -2868,15 +4201,7 @@ pub fn spawn_shell_async_runtime(
                                             .await;
                                     }
                                 }
-                                if let Some(ref sc) = sc_opt {
-                                    let _ = refresh_bluez_dbus(
-                                        sc,
-                                        &tracker_ref,
-                                        &shared_bt,
-                                        wakeup_fd,
-                                    )
-                                    .await;
-                                }
+                                let _ = bt_kick.send(BtActorMsg::ForceReseed);
                             });
                         }
                         AsyncBusCmd::MediaCmd(mc) => {
@@ -2911,81 +4236,60 @@ pub fn spawn_shell_async_runtime(
                         }
                         AsyncBusCmd::FlushSliders => {
                             if !vol_flushing.get()
-                                && PENDING_VOL_PCT.load(std::sync::atomic::Ordering::Acquire) >= 0
+                                && store
+                                    .pending_vol_hw
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                    >= 0
                             {
                                 vol_flushing.set(true);
                                 let vf = vol_flushing.clone();
-                                let shared_vol = shared.clone();
+                                let store_vol = store.clone();
                                 tokio::task::spawn_local(async move {
                                     loop {
-                                        let v = PENDING_VOL_PCT
+                                        let v = store_vol
+                                            .pending_vol_hw
                                             .swap(-1, std::sync::atomic::Ordering::AcqRel);
                                         if v < 0 {
                                             break;
                                         }
                                         let v_u8 = (v as u8).min(100);
-                                        shared_vol
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .volume_pct = v_u8;
-                                        LAST_VOL_DRAG_MS.store(
-                                            mono_millis(),
-                                            std::sync::atomic::Ordering::Relaxed,
-                                        );
                                         tb520fu_sys::audio::set_output_volume_raw_async(v_u8).await;
-                                        LAST_VOL_DRAG_MS.store(
-                                            mono_millis(),
-                                            std::sync::atomic::Ordering::Relaxed,
-                                        );
                                     }
                                     vf.set(false);
                                 });
                             }
                             if !bri_flushing.get()
-                                && PENDING_BRI_PCT.load(std::sync::atomic::Ordering::Acquire) >= 0
+                                && store
+                                    .pending_bri_hw
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                    >= 0
                             {
                                 bri_flushing.set(true);
                                 let bf = bri_flushing.clone();
-                                let shared_bri = shared.clone();
+                                let store_bri = store.clone();
                                 tokio::task::spawn_local(async move {
                                     loop {
-                                        let b = PENDING_BRI_PCT
+                                        let b = store_bri
+                                            .pending_bri_hw
                                             .swap(-1, std::sync::atomic::Ordering::AcqRel);
                                         if b < 0 {
                                             break;
                                         }
                                         let b_u8 = (b as u8).clamp(1, 100);
-                                        shared_bri
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .brightness_pct = b_u8;
-                                        LAST_BRI_DRAG_MS.store(
-                                            mono_millis(),
-                                            std::sync::atomic::Ordering::Relaxed,
-                                        );
                                         let _ = tokio::task::spawn_blocking(move || {
                                             tb520fu_sys::daemon::set_brightness_with_fallback(b_u8);
                                         })
                                         .await;
-                                        LAST_BRI_DRAG_MS.store(
-                                            mono_millis(),
-                                            std::sync::atomic::Ordering::Relaxed,
-                                        );
                                     }
                                     bf.set(false);
                                 });
                             }
                         }
                         AsyncBusCmd::SetAutobright(on) => {
-                            shared.lock().unwrap_or_else(|e| e.into_inner()).autobright = on;
-                            LAST_BRI_DRAG_MS
-                                .store(mono_millis(), std::sync::atomic::Ordering::Relaxed);
                             let _ = tokio::task::spawn_blocking(move || {
                                 tb520fu_sys::daemon::set_autobright_fast(on);
                             })
                             .await;
-                            LAST_BRI_DRAG_MS
-                                .store(mono_millis(), std::sync::atomic::Ordering::Relaxed);
                         }
                         AsyncBusCmd::ToggleTorch => {
                             let _ = tokio::task::spawn_blocking(
@@ -3001,11 +4305,35 @@ pub fn spawn_shell_async_runtime(
                         }
                         AsyncBusCmd::ToggleMute => {
                             tb520fu_sys::audio::toggle_output_mute_async().await;
-                            refresh_audio_wpctl(&shared, wakeup_fd).await;
+                            refresh_audio_wpctl(&store).await;
                         }
                         AsyncBusCmd::ToggleMicMute => {
                             tb520fu_sys::audio::toggle_mic_mute_async().await;
-                            refresh_audio_wpctl(&shared, wakeup_fd).await;
+                            refresh_audio_wpctl(&store).await;
+                        }
+                        AsyncBusCmd::SetLinkEdgeLocked(locked) => {
+                            let store_link = store.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let mut patch = tb520fu_link::ipc::SetPrefsPatch::default();
+                                patch.edge_locked = Some(locked);
+                                if let Ok(resp) = tb520fu_link::ipc::ipc_call(
+                                    &tb520fu_link::ipc::IpcReq::SetPrefs { patch },
+                                ) {
+                                    if let Some(snap) = resp.snapshot {
+                                        let peers = snap
+                                            .nodes
+                                            .iter()
+                                            .filter(|n| !n.is_local)
+                                            .count()
+                                            .min(99)
+                                            as u8;
+                                        store_link.update_truth(|sys| {
+                                            sys.link_peers = peers;
+                                            sys.link_edge_locked = snap.edge_locked;
+                                        });
+                                    }
+                                }
+                            });
                         }
                         AsyncBusCmd::SetLogindLockedHint(locked, ack) => {
                             let ok = match sys_conn {
@@ -3795,6 +5123,43 @@ mod tests {
     }
 
     #[test]
+    fn stage1_backend_store_enforces_zero_fake_startup_and_unidirectional_ttl_overrides() {
+        let store = BackendStore::new();
+        let t0 = Instant::now();
+        let s0 = store.snapshot_at(t0);
+        assert!(!s0.wifi_on);
+        assert_eq!(s0.wifi_link, WifiLinkState::RadioOff);
+        assert!(s0.wifi_ssid.is_empty());
+        assert_eq!(s0.wifi_signal, 0);
+        assert!(!s0.bt_on);
+
+        // 1. UI slider override takes effect immediately without mutating truth
+        store.apply_override_at(t0, |ov, _| {
+            ov.volume_pct = Some(TimedOverride::new(78, Duration::from_millis(700), t0));
+            ov.wifi_on = Some(TimedOverride::new(true, Duration::from_millis(1000), t0));
+        });
+        let s1 = store.snapshot_at(t0 + Duration::from_millis(50));
+        assert_eq!(s1.volume_pct, 78);
+        assert!(s1.wifi_on);
+        assert_eq!(s1.wifi_link, WifiLinkState::Disconnected);
+
+        // 2. Stale background truth poll within TTL cannot clobber in-flight slider override
+        store.update_truth_at(t0 + Duration::from_millis(150), |truth| {
+            truth.volume_pct = 55;
+        });
+        assert_eq!(store.snapshot_at(t0 + Duration::from_millis(200)).volume_pct, 78);
+
+        // 3. Matching truth acknowledges and clears override early; unacknowledged override expires after TTL
+        store.update_truth_at(t0 + Duration::from_millis(300), |truth| {
+            truth.volume_pct = 78;
+        });
+        assert_eq!(store.snapshot_at(t0 + Duration::from_millis(800)).volume_pct, 78);
+        let s_exp = store.snapshot_at(t0 + Duration::from_millis(1100));
+        assert!(!s_exp.wifi_on, "unacknowledged radio toggle must revert to truth after TTL");
+        assert_eq!(s_exp.wifi_link, WifiLinkState::RadioOff);
+    }
+
+    #[test]
     fn pactl_filter_matches_sink_and_ignores_sink_input_stream_churn() {
         assert!(tb520fu_sys::audio::is_relevant_pactl_event("Event 'change' on sink #52"));
         assert!(tb520fu_sys::audio::is_relevant_pactl_event("Event 'change' on source #53"));
@@ -3835,10 +5200,7 @@ mod tests {
             parse_shell_ctrl_line("bri +6"),
             Some(ShellBusEvent::HardwareKeyOsd(HwOsdCmd::BrightnessDelta(6)))
         ));
-        assert!(matches!(
-            parse_shell_ctrl_line("standby"),
-            Some(ShellBusEvent::StartStandby)
-        ));
+        assert!(parse_shell_ctrl_line("standby").is_none());
         assert!(matches!(
             parse_shell_ctrl_line("win-menu 42 512.5 58.0 1"),
             Some(ShellBusEvent::OpenWindowMenu {
@@ -4197,5 +5559,273 @@ mod tests {
         assert_eq!(parsed.exec_argv, vec!["htop"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sensor_orientation_maps_to_valid_niri_26_wire_transforms() {
+        for (sensor, expected_wire) in [
+            ("normal", "Normal"),
+            ("left-up", "90"),
+            ("bottom-up", "180"),
+            ("right-up", "270"),
+        ] {
+            let tr = sensor_orientation_to_niri_transform(sensor).expect(sensor);
+            assert_eq!(tr, expected_wire);
+            let js = crate::niri_ipc::build_dsi_transform_json(tr).expect("valid niri json");
+            assert!(
+                js.contains(&format!("\"transform\":\"{expected_wire}\"")),
+                "unexpected json for {sensor}: {js}"
+            );
+        }
+        assert!(sensor_orientation_to_niri_transform("undefined").is_none());
+        assert!(sensor_orientation_to_niri_transform("").is_none());
+    }
+}
+
+#[cfg(test)]
+mod pve_c4_tests {
+    use super::*;
+
+    #[test]
+    fn c4_shell_prefs_pen_slot_action_set_pref_and_unified_roundtrip() {
+        let mut p = ShellPrefs::default();
+        assert_eq!(p.pen_slot_action, "none");
+        assert!(p.apply_set_pref("pen_slot_action", "\"quick_note\""));
+        assert_eq!(p.pen_slot_action, "quick_note");
+        assert!(!p.apply_set_pref("pen_slot_action", "\"bogus\""));
+        assert_eq!(p.pen_slot_action, "quick_note");
+        assert!(p.apply_set_pref("pen_slot_action", "\"pen_orb\""));
+        assert_eq!(p.pen_slot_action, "pen_orb");
+
+        let mut c = tb520fu_sys::config::UnifiedConfig::default();
+        p.apply_to_unified(&mut c);
+        assert_eq!(c.input.pen_slot_action, "pen_orb");
+        let round = ShellPrefs::from_unified(&c);
+        assert_eq!(round.pen_slot_action, "pen_orb");
+    }
+
+    fn g40b_temp_sock_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tb520fu-g40b-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir.join("tb520fu-link.sock")
+    }
+
+    fn g40b_spawn_mock_link_server(
+        sock_path: &Path,
+        handler: impl FnOnce(tb520fu_link::ipc::IpcReq) -> tb520fu_link::ipc::IpcResp + Send + 'static,
+    ) -> std::thread::JoinHandle<Option<tb520fu_link::ipc::IpcReq>> {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        let listener = UnixListener::bind(sock_path).expect("bind mock unix socket");
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return None;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().ok()?);
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let req: tb520fu_link::ipc::IpcReq = serde_json::from_str(line.trim()).ok()?;
+            let resp = handler(req.clone());
+            let mut out = serde_json::to_string(&resp).ok()?;
+            out.push('\n');
+            let _ = stream.write_all(out.as_bytes());
+            Some(req)
+        })
+    }
+
+    #[test]
+    fn g40b_ext_display_subtitle_variants() {
+        let inactive = ExtDisplayTileState::default();
+        assert_eq!(ext_display_subtitle(&inactive), "扩展屏");
+
+        let active_peer = ExtDisplayTileState {
+            active: true,
+            role: "viewer".into(),
+            peer_name: "MateBook-Pro".into(),
+            pending: false,
+            gen: 1,
+        };
+        assert_eq!(ext_display_subtitle(&active_peer), "MateBook-Pro");
+
+        let active_empty_peer = ExtDisplayTileState {
+            active: true,
+            role: "viewer".into(),
+            peer_name: "   ".into(),
+            pending: false,
+            gen: 2,
+        };
+        assert_eq!(ext_display_subtitle(&active_empty_peer), "3K 120Hz");
+    }
+
+    #[test]
+    fn g40b_mock_sock_enable_success_updates_state_and_toast() {
+        let sock = g40b_temp_sock_path("enable-ok");
+        let srv = g40b_spawn_mock_link_server(&sock, |req| {
+            assert!(matches!(
+                req,
+                tb520fu_link::ipc::IpcReq::SetExtDisplay { enabled: true }
+            ));
+            let mut snap = tb520fu_link::ipc::ClusterSnapshot::default();
+            snap.ext_display.active = true;
+            snap.ext_display.role = "viewer".into();
+            snap.ext_display.peer_name = "ThinkPad-X1".into();
+            tb520fu_link::ipc::IpcResp {
+                ok: true,
+                error: None,
+                message: Some("started".into()),
+                snapshot: Some(snap),
+            }
+        });
+
+        let outcome = toggle_ext_display_at(&sock, true, Duration::from_secs(2));
+        let req = srv.join().unwrap();
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+
+        assert!(matches!(
+            req,
+            Some(tb520fu_link::ipc::IpcReq::SetExtDisplay { enabled: true })
+        ));
+        assert!(outcome.ok);
+        assert!(outcome.target_enabled);
+        assert!(outcome.active);
+        assert_eq!(outcome.peer_name, "ThinkPad-X1");
+
+        let prev = ExtDisplayTileState::default();
+        let mut next = prev.clone();
+        apply_ext_display_toggle_outcome(&mut next, &prev, &outcome);
+        assert!(next.active);
+        assert_eq!(next.peer_name, "ThinkPad-X1");
+
+        let toast = format_ext_display_toast(&outcome).expect("toast present");
+        assert_eq!(toast.0, "monitor_dp");
+        assert!(toast.1.contains("ThinkPad-X1"));
+    }
+
+    #[test]
+    fn g40b_mock_sock_disable_success_clears_active() {
+        let sock = g40b_temp_sock_path("disable-ok");
+        let srv = g40b_spawn_mock_link_server(&sock, |req| {
+            assert!(matches!(
+                req,
+                tb520fu_link::ipc::IpcReq::SetExtDisplay { enabled: false }
+            ));
+            tb520fu_link::ipc::IpcResp {
+                ok: true,
+                error: None,
+                message: None,
+                snapshot: Some(tb520fu_link::ipc::ClusterSnapshot::default()),
+            }
+        });
+
+        let outcome = toggle_ext_display_at(&sock, false, Duration::from_secs(2));
+        let _ = srv.join().unwrap();
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+
+        assert!(outcome.ok);
+        assert!(!outcome.active);
+        let prev = ExtDisplayTileState {
+            active: true,
+            role: "viewer".into(),
+            peer_name: "ThinkPad-X1".into(),
+            pending: true,
+            gen: 3,
+        };
+        let mut next = prev.clone();
+        apply_ext_display_toggle_outcome(&mut next, &prev, &outcome);
+        assert!(!next.active);
+        assert!(!next.pending);
+        assert!(next.peer_name.is_empty());
+        let toast = format_ext_display_toast(&outcome).unwrap();
+        assert_eq!(toast.1, "已关闭有线副屏");
+    }
+
+    #[test]
+    fn g40b_mock_sock_unplugged_error_rolls_back_and_reports_toast() {
+        let sock = g40b_temp_sock_path("unplugged");
+        let srv = g40b_spawn_mock_link_server(&sock, |_req| tb520fu_link::ipc::IpcResp {
+            ok: false,
+            error: Some("未检测到有线直连设备".into()),
+            message: None,
+            snapshot: None,
+        });
+
+        let outcome = toggle_ext_display_at(&sock, true, Duration::from_secs(2));
+        let _ = srv.join().unwrap();
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+
+        assert!(!outcome.ok);
+        assert_eq!(outcome.error.as_deref(), Some("未检测到有线直连设备"));
+
+        let prev = ExtDisplayTileState {
+            active: false,
+            role: String::new(),
+            peer_name: String::new(),
+            pending: true,
+            gen: 4,
+        };
+        let mut next = prev.clone();
+        apply_ext_display_toggle_outcome(&mut next, &prev, &outcome);
+        assert!(!next.active);
+        assert!(!next.pending);
+
+        let toast = format_ext_display_toast(&outcome).unwrap();
+        assert_eq!(toast.0, "monitor_dp");
+        assert_eq!(toast.1, "未检测到有线直连设备");
+    }
+
+    #[test]
+    fn g40b_missing_sock_degrades_gracefully() {
+        let sock = g40b_temp_sock_path("missing");
+        let _ = fs::remove_file(&sock);
+
+        assert!(query_ext_display_snapshot_at(&sock, Duration::from_millis(200)).is_none());
+
+        let outcome = toggle_ext_display_at(&sock, true, Duration::from_millis(200));
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+
+        assert!(!outcome.ok);
+        assert!(!outcome.active);
+        assert!(outcome
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("tb520fu-link")));
+    }
+
+    #[test]
+    fn g40b_mock_sock_get_snapshot_parses_ext_display() {
+        let sock = g40b_temp_sock_path("snapshot");
+        let srv = g40b_spawn_mock_link_server(&sock, |req| {
+            assert!(matches!(req, tb520fu_link::ipc::IpcReq::GetSnapshot));
+            let mut snap = tb520fu_link::ipc::ClusterSnapshot::default();
+            snap.ext_display.active = true;
+            snap.ext_display.role = "viewer".into();
+            snap.ext_display.peer_name = "Workstation-PC".into();
+            snap.ext_display.fps = 120.0;
+            tb520fu_link::ipc::IpcResp {
+                ok: true,
+                error: None,
+                message: None,
+                snapshot: Some(snap),
+            }
+        });
+
+        let st = query_ext_display_snapshot_at(&sock, Duration::from_secs(2))
+            .expect("snapshot ext_display");
+        let _ = srv.join().unwrap();
+        let _ = fs::remove_dir_all(sock.parent().unwrap());
+
+        assert!(st.active);
+        assert_eq!(st.role, "viewer");
+        assert_eq!(st.peer_name, "Workstation-PC");
     }
 }

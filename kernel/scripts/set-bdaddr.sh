@@ -24,7 +24,7 @@ addr=${TB520FU_BT_ADDR:-}
 if [ -z "$addr" ]; then
 	for conf in "${W:-/nonexistent}/device.local.conf" "$HERE/../../device.local.conf"; do
 		[ -r "$conf" ] || continue
-		addr=$(sed -n 's/^BT_ADDR=//p' "$conf" | tr -d ' \r')
+		addr=$(sed -n 's/^BT_ADDR=//p' "$conf" | head -n 1 | tr -d ' \t\r\n')
 		[ -n "$addr" ] && break
 	done
 fi
@@ -33,14 +33,16 @@ if [ "$addr" = none ]; then
 	echo "set-bdaddr: keeping the placeholder Bluetooth address" >&2
 	exit 0
 fi
-if ! echo "$addr" | grep -Eq '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$'; then
+if [ "$(printf '%s\n' "$addr" | wc -l)" -ne 1 ] || ! printf '%s\n' "$addr" | grep -Eq '^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$'; then
 	echo "set-bdaddr: no Bluetooth address (set TB520FU_BT_ADDR or BT_ADDR in device.local.conf," >&2
 	echo "            or TB520FU_BT_ADDR=none to keep the placeholder)" >&2
 	exit 1
 fi
 
-# local-bd-address is little-endian: reverse the bytes.
-bytes=$(echo "$addr" | tr ':' '\n' | sed '1!G;h;$!d' | tr '\n' ' ')
+# local-bd-address is little-endian: reverse the bytes (glob expansion disabled).
+bytes=$(printf '%s\n' "$addr" | tr ':' '\n' | sed '1!G;h;$!d' | tr '\n' ' ')
+set -f
 # shellcheck disable=SC2086
 fdtput -t bx "$DTB" "$NODE" local-bd-address $bytes
+set +f
 echo "set-bdaddr: local-bd-address = $(fdtget -t bx "$DTB" "$NODE" local-bd-address)" >&2

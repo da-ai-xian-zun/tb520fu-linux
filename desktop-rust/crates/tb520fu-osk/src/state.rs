@@ -15,8 +15,10 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::fcitx::{lookup_evdev_code, FcitxCmd};
 use crate::layouts::{
-    alternates_for, build_keys, hint_for, KbLayout, KbMetrics, KbMode, KeyDef, KeyKind, Lang,
-    EMOJI_CATS, NUM_LIST, SYM_CATS,
+    alternates_for, build_keys, hint_for, layout_picker_rects, toolbox_cell_geom,
+    ClipboardPanelGeom, DockCandidatesGeom, DockEmojiGeom, DockSymbolsGeom, FeedbackPanelGeom,
+    KbLayout, KbMetrics, KbMode, KeyDef, KeyKind, Lang, SideCandidatesGeom, SideEmojiGeom,
+    SideSymbolsGeom, TextEditPanelGeom, EMOJI_CATS, NUM_LIST, SYM_CATS,
 };
 use crate::sound::{ClickKind, SoundEngine, SoundStyle};
 
@@ -24,17 +26,12 @@ fn default_haptic_level() -> u8 {
     3
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OskPrefs {
     pub skin: Skin,
     #[serde(default)]
     pub accent: AccentColor,
-    #[serde(default = "default_true")]
-    pub auto_popup: bool,
+    /// Active keyboard mode persisted in `config.toml` `[osk].mode` via `ConfigStore`.
     pub mode: KbMode,
     pub hadj: f32,
     pub vol: u8,
@@ -58,7 +55,6 @@ impl Default for OskPrefs {
         Self {
             skin: Skin::GlassDark,
             accent: AccentColor::Blue,
-            auto_popup: true,
             mode: KbMode::Dock,
             hadj: 1.0,
             vol: 5,
@@ -83,22 +79,15 @@ impl OskPrefs {
         tb520fu_sys::config::config_path()
     }
 
-    pub fn load() -> Self {
-        let cfg = tb520fu_sys::config::load_or_migrate();
-        let mode = match cfg.osk.mode.to_ascii_lowercase().as_str() {
-            "split" => KbMode::Split,
-            "float" => KbMode::Float,
-            _ => KbMode::Dock,
-        };
+    pub fn from_unified(cfg: &tb520fu_sys::config::UnifiedConfig) -> Self {
         Self {
             skin: Skin::from_name(&cfg.appearance.skin),
             accent: AccentColor::from_name(&cfg.appearance.accent),
-            auto_popup: cfg.osk.auto_popup,
-            mode,
+            mode: KbMode::from_name(&cfg.osk.mode),
             hadj: cfg.osk.height_scale,
             vol: cfg.osk.sound_volume,
             haptic_level: cfg.osk.haptic_level,
-            sound: cfg.osk.sound,
+            sound: cfg.osk.sound.clone(),
             sound_on: cfg.osk.sound_on,
             bubble: cfg.osk.bubble,
             flick: cfg.osk.flick,
@@ -107,22 +96,21 @@ impl OskPrefs {
             sym_lock: cfg.osk.sym_lock,
             float_x: cfg.osk.float_x,
             float_y: cfg.osk.float_y,
-            pinned: cfg.osk.pinned,
-            recent_emoji: cfg.osk.recent_emoji,
+            pinned: cfg.osk.pinned.clone(),
+            recent_emoji: cfg.osk.recent_emoji.clone(),
         }
     }
 
+    pub fn load() -> Self {
+        let cfg = tb520fu_sys::config::ConfigStore::global().snapshot();
+        Self::from_unified(&cfg)
+    }
+
     pub fn save(&self) {
-        let mode_str = match self.mode {
-            KbMode::Dock => "dock",
-            KbMode::Split => "split",
-            KbMode::Float => "float",
-        };
-        let _ = tb520fu_sys::config::mutate(|c| {
+        let _ = tb520fu_sys::config::ConfigStore::global().update(|c| {
             c.appearance.skin = self.skin.as_str().into();
             c.appearance.accent = self.accent.as_str().into();
-            c.osk.auto_popup = self.auto_popup;
-            c.osk.mode = mode_str.into();
+            c.osk.mode = self.mode.as_str().into();
             c.osk.height_scale = self.hadj;
             c.osk.sound_volume = self.vol;
             c.osk.haptic_level = self.haptic_level;
@@ -138,6 +126,21 @@ impl OskPrefs {
             c.osk.pinned = self.pinned.clone();
             c.osk.recent_emoji = self.recent_emoji.clone();
         });
+    }
+}
+
+/// Exclusive destination for composition drawing and selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateOwner {
+    Suppressed,
+    Keyboard,
+    SidePopup,
+    PhysicalPopup,
+}
+
+impl CandidateOwner {
+    pub fn allows_popup(self) -> bool {
+        matches!(self, Self::SidePopup | Self::PhysicalPopup)
     }
 }
 
@@ -247,6 +250,29 @@ enum BandGestureMode {
     ScrollCands,
 }
 
+/// Page size for `KbMode::Side` candidate pagination when `candidates.len() > 8`
+/// (`sd1..sd7` select candidates 1..7 on the current page; `sd9`/`sd0` flip pages `▲`/`▼`).
+pub const SIDE_CAND_PAGE_SIZE: usize = 7;
+const MAX_FCITX_PREEDIT_BYTES: usize = 1024;
+const MAX_FCITX_CANDIDATES: usize = 240;
+const MAX_FCITX_CANDIDATE_BYTES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideDigitRole {
+    Candidate {
+        global_idx: usize,
+        label_num: u8,
+        primary: bool,
+    },
+    InactiveSlot(u8),
+    PagePrev {
+        enabled: bool,
+    },
+    PageNext {
+        enabled: bool,
+    },
+}
+
 pub struct OskState {
     pub prefs: OskPrefs,
     pub pal: Palette,
@@ -270,6 +296,7 @@ pub struct OskState {
     pub has_prev: bool,
     pub has_next: bool,
     pub cand_cursor: i32,
+    pub side_cand_page: usize,
 
     pub sym_cat: usize,
     pub emo_cat: usize,
@@ -305,7 +332,12 @@ pub struct OskState {
     pub enter_label: Option<&'static str>,
     /// Whether live `fcitx5` D-Bus service is connected (`false` automatically activates offline Pinyin!).
     pub fcitx_online: bool,
+    /// Whether `fcitx5` currently holds a focused client `InputContext` (`/y700osk` `HasFocus`).
+    /// When `false` (e.g. XWayland, terminals, canvas/Electron windows without Wayland text-input),
+    /// `use_internal_ime()` activates built-in offline Pinyin and commits via `zwp_virtual_keyboard_v1`!
+    pub fcitx_ic_focused: bool,
     internal_pinyin: String,
+    last_enter_osk_at: Option<Instant>,
 
     touch_pts: HashMap<i32, (f32, f32)>,
     pinch_start_dist: Option<f32>,
@@ -357,6 +389,7 @@ impl OskState {
             has_prev: false,
             has_next: false,
             cand_cursor: 0,
+            side_cand_page: 0,
             sym_cat: 0,
             emo_cat: 0,
             clip_cat: 0,
@@ -383,7 +416,9 @@ impl OskState {
             lock_english: false,
             enter_label: None,
             fcitx_online: true,
+            fcitx_ic_focused: true,
             internal_pinyin: String::new(),
+            last_enter_osk_at: None,
             touch_pts: HashMap::new(),
             pinch_start_dist: None,
             gestures: HashMap::new(),
@@ -484,8 +519,166 @@ impl OskState {
         !self.preedit.is_empty() || !self.candidates.is_empty()
     }
 
+    pub fn candidate_owner(&self, locked: bool) -> CandidateOwner {
+        if locked || self.lock_english {
+            CandidateOwner::Suppressed
+        } else if !self.shown {
+            CandidateOwner::PhysicalPopup
+        } else if self.is_side_active() {
+            CandidateOwner::SidePopup
+        } else {
+            CandidateOwner::Keyboard
+        }
+    }
+
+    /// True when the top band inside the OSK body should render/intercept the horizontal candidate strip.
+    /// In `KbMode::Side` (landscape vertical right-edge keyboard), candidates appear at the input box caret
+    /// via `tb520fu-ime-popup` and are selected via the outer `1..0` column (`sd1..sd0`), keeping the top
+    /// band purely as a compact toolbar.
+    pub fn uses_top_band_candidates(&self) -> bool {
+        self.composing() && self.candidate_owner(false) == CandidateOwner::Keyboard
+    }
+
+    pub fn set_fcitx_preedit(&mut self, p: String) -> bool {
+        let p = cap_utf8(&p, MAX_FCITX_PREEDIT_BYTES);
+        if self.preedit == p {
+            return false;
+        }
+        self.preedit = p;
+        self.side_cand_page = 0;
+        if self.preedit.is_empty()
+            && self.candidates.is_empty()
+            && self.panel == PanelKind::Candidates
+        {
+            self.panel = PanelKind::None;
+        }
+        true
+    }
+
+    pub fn set_fcitx_candidates(
+        &mut self,
+        list: Vec<String>,
+        has_prev: bool,
+        has_next: bool,
+        cursor: i32,
+    ) {
+        let truncated = list.len() > MAX_FCITX_CANDIDATES;
+        self.candidates = list
+            .into_iter()
+            .take(MAX_FCITX_CANDIDATES)
+            .map(|candidate| cap_utf8(&candidate, MAX_FCITX_CANDIDATE_BYTES))
+            .collect();
+        self.has_prev = has_prev;
+        self.has_next = has_next || truncated;
+        let max_cursor = self.candidates.len().saturating_sub(1) as i32;
+        self.cand_cursor = cursor.clamp(-1, max_cursor);
+        self.cand_scroll_x = 0.0;
+        self.side_cand_page = 0;
+        if self.candidates.is_empty() && self.panel == PanelKind::Candidates {
+            self.panel = PanelKind::None;
+        }
+    }
+
+    /// Active `(start, end, has_prev, has_next)` candidate slice for `KbMode::Side` + `tb520fu-ime-popup`.
+    pub fn side_cand_window(&self) -> (usize, usize, bool, bool) {
+        let len = self.candidates.len();
+        if len == 0 {
+            return (0, 0, false, false);
+        }
+        if len <= 8 {
+            return (0, len, false, false);
+        }
+        let max_page = (len - 1) / SIDE_CAND_PAGE_SIZE;
+        let page = self.side_cand_page.min(max_page);
+        let start = page * SIDE_CAND_PAGE_SIZE;
+        let end = (start + SIDE_CAND_PAGE_SIZE).min(len);
+        (start, end, page > 0, end < len)
+    }
+
+    pub fn step_side_cand_page(&mut self, next: bool) -> bool {
+        let len = self.candidates.len();
+        if len <= 8 {
+            return false;
+        }
+        let max_page = (len - 1) / SIDE_CAND_PAGE_SIZE;
+        let cur = self.side_cand_page.min(max_page);
+        let target = if next {
+            (cur + 1).min(max_page)
+        } else {
+            cur.saturating_sub(1)
+        };
+        if target != cur {
+            self.side_cand_page = target;
+            true
+        } else {
+            self.side_cand_page = cur;
+            false
+        }
+    }
+
+    pub fn side_digit_slot_role(&self, key_id: &str) -> Option<SideDigitRole> {
+        if !self.is_side_active() || !self.composing() || self.candidates.is_empty() {
+            return None;
+        }
+        let slot: usize = match key_id {
+            "sd1" => 1,
+            "sd2" => 2,
+            "sd3" => 3,
+            "sd4" => 4,
+            "sd5" => 5,
+            "sd6" => 6,
+            "sd7" => 7,
+            "sd8" => 8,
+            "sd9" => 9,
+            "sd0" => 10,
+            _ => return None,
+        };
+        let (start, end, has_prev, has_next) = self.side_cand_window();
+        let count = end.saturating_sub(start);
+        let paginated = self.candidates.len() > 8;
+        let primary_local = if start == 0 {
+            (self.cand_cursor.max(0) as usize).min(count.saturating_sub(1))
+        } else {
+            0
+        };
+        if paginated {
+            match slot {
+                1..=7 => {
+                    if slot - 1 < count {
+                        Some(SideDigitRole::Candidate {
+                            global_idx: start + (slot - 1),
+                            label_num: slot as u8,
+                            primary: (slot - 1) == primary_local,
+                        })
+                    } else {
+                        Some(SideDigitRole::InactiveSlot(slot as u8))
+                    }
+                }
+                8 => Some(SideDigitRole::InactiveSlot(8)),
+                9 => Some(SideDigitRole::PagePrev { enabled: has_prev }),
+                _ => Some(SideDigitRole::PageNext { enabled: has_next }),
+            }
+        } else if slot <= count {
+            Some(SideDigitRole::Candidate {
+                global_idx: slot - 1,
+                label_num: slot as u8,
+                primary: (slot - 1) == primary_local,
+            })
+        } else {
+            Some(SideDigitRole::InactiveSlot(if slot == 10 {
+                0
+            } else {
+                slot as u8
+            }))
+        }
+    }
+
     pub fn reload_prefs_from_disk(&mut self) {
-        let fresh = OskPrefs::load();
+        let cfg = tb520fu_sys::config::ConfigStore::global().reload_from_disk();
+        let mut fresh = OskPrefs::from_unified(&cfg);
+        if self.lock_english && fresh.mode == KbMode::Float {
+            fresh.mode = KbMode::Dock;
+        }
         let mode_changed = fresh.mode != self.prefs.mode || (fresh.hadj - self.prefs.hadj).abs() > 0.001;
         self.prefs = fresh;
         self.pal = Palette::for_skin_and_accent(self.prefs.skin, self.prefs.accent);
@@ -517,6 +710,7 @@ impl OskState {
         self.internal_pinyin.clear();
         self.preedit.clear();
         self.candidates.clear();
+        self.side_cand_page = 0;
         self.rebuild_geometry();
         self.outbox.clear();
     }
@@ -531,6 +725,10 @@ impl OskState {
 
     pub fn rebuild_geometry(&mut self) {
         self.metrics = KbMetrics::compute(self.prefs.mode, self.prefs.hadj, self.screen_w, self.screen_h);
+        self.cand_rects.clear();
+        if self.panel == PanelKind::Candidates && self.candidate_owner(false) != CandidateOwner::Keyboard {
+            self.panel = PanelKind::None;
+        }
         self.keys = build_keys(self.prefs.mode, self.layout, self.lang, &self.metrics);
         self.gestures.clear();
         self.shift_held = 0;
@@ -558,13 +756,22 @@ impl OskState {
             self.forced_open = true;
         }
         self.pull_y = 0.0;
+        let now = Instant::now();
         if !self.shown {
             self.shown = true;
             self.slide_y.set_target(0.0);
+            self.last_enter_osk_at = Some(now);
             self.outbox.push(OutgoingAction::Fcitx(FcitxCmd::EnterOnScreenMode));
             self.outbox.push(OutgoingAction::ReconfigureSurface);
         } else {
             self.slide_y.set_target(0.0);
+            if self
+                .last_enter_osk_at
+                .map_or(true, |t| now.saturating_duration_since(t) >= Duration::from_millis(120))
+            {
+                self.last_enter_osk_at = Some(now);
+                self.outbox.push(OutgoingAction::Fcitx(FcitxCmd::EnterOnScreenMode));
+            }
         }
     }
 
@@ -572,6 +779,7 @@ impl OskState {
         if !self.shown {
             return;
         }
+        self.last_enter_osk_at = None;
         if notify_fcitx {
             if self.composing() {
                 self.outbox.push(OutgoingAction::Fcitx(FcitxCmd::ClearComposition));
@@ -582,6 +790,17 @@ impl OskState {
         self.shown = false;
         self.forced_open = false;
         self.panel = PanelKind::None;
+        // Always clear composition state even when `notify_fcitx == false` (focus-out `HideRequested`)
+        // so stale `preedit`/`candidates` never trap `KbMode::Side` `1..0` (`sd1..sd0`), `Space`, or `BackSpace`!
+        self.internal_pinyin.clear();
+        self.preedit.clear();
+        self.candidates.clear();
+        self.cand_rects.clear();
+        self.has_prev = false;
+        self.has_next = false;
+        self.cand_cursor = 0;
+        self.cand_scroll_x = 0.0;
+        self.side_cand_page = 0;
         self.gestures.clear();
         self.shift_held = 0;
         self.touch_pts.clear();
@@ -752,8 +971,10 @@ impl OskState {
         })
     }
 
+    /// Honor Shift / Caps Lock (`self.shift > 0 || self.shift_held > 0`) in ALL language modes
+    /// including Chinese (`Lang::Zh`), fixing Caps Lock / Shift uppercase entry during Chinese IME.
     pub fn cap_of(&self, k: &str) -> String {
-        if !self.lang.is_cjk() && (self.shift > 0 || self.shift_held > 0) {
+        if self.shift > 0 || self.shift_held > 0 {
             k.to_ascii_uppercase()
         } else {
             k.to_string()
@@ -773,16 +994,76 @@ impl OskState {
     fn screen_x_for(&self, bx: f32) -> f32 {
         if self.prefs.mode == KbMode::Float {
             self.prefs.float_x as f32 + self.metrics.fpad + bx
+        } else if self.is_side_active() {
+            (self.screen_w as f32 - self.metrics.kb_w).max(0.0) + bx
         } else {
             self.metrics.fpad + bx
         }
     }
 
     fn use_internal_ime(&self) -> bool {
-        self.direct_text_sink || !self.fcitx_online
+        self.direct_text_sink || !self.fcitx_online || !self.fcitx_ic_focused
+    }
+
+    /// Update live `fcitx5` `InputContext` focus state. Returns `true` if UI redraw is needed.
+    pub fn set_fcitx_ic_focused(&mut self, focused: bool) -> bool {
+        if self.fcitx_ic_focused == focused {
+            return false;
+        }
+        self.fcitx_ic_focused = focused;
+        if focused && !self.internal_pinyin.is_empty() {
+            self.internal_pinyin.clear();
+            self.refresh_internal_pinyin();
+            return true;
+        }
+        false
+    }
+
+    /// When a `TypeKey` bounced back from `fcitx.rs` because `HasFocus() == false`, feed it into
+    /// offline Chinese Pinyin if applicable so even the first letter starts composing instead of dropping!
+    pub fn try_consume_unfocused_fallback_key(&mut self, key_name: &str) -> bool {
+        self.fcitx_ic_focused = false;
+        if self.lang != Lang::Zh || self.lock_english {
+            return false;
+        }
+        if key_name.len() == 1 && key_name.as_bytes()[0].is_ascii_lowercase() {
+            self.internal_pinyin.push_str(key_name);
+            self.refresh_internal_pinyin();
+            return true;
+        }
+        if !self.internal_pinyin.is_empty() {
+            match key_name {
+                "space" => {
+                    self.select_candidate_idx(0);
+                    return true;
+                }
+                "Return" => {
+                    let raw = std::mem::take(&mut self.internal_pinyin);
+                    self.refresh_internal_pinyin();
+                    self.emit_committed_str(&raw);
+                    return true;
+                }
+                "BackSpace" => {
+                    self.internal_pinyin.pop();
+                    self.refresh_internal_pinyin();
+                    return true;
+                }
+                "apostrophe" => {
+                    self.internal_pinyin.push('\'');
+                    self.refresh_internal_pinyin();
+                    return true;
+                }
+                _ => {
+                    self.select_candidate_idx(0);
+                    return false;
+                }
+            }
+        }
+        false
     }
 
     fn refresh_internal_pinyin(&mut self) {
+        self.side_cand_page = 0;
         if self.internal_pinyin.is_empty() {
             self.preedit.clear();
             self.candidates.clear();
@@ -813,6 +1094,7 @@ impl OskState {
     }
 
     pub fn select_candidate_idx(&mut self, idx: usize) {
+        self.side_cand_page = 0;
         if self.use_internal_ime() && !self.internal_pinyin.is_empty() {
             if let Some(chosen) = self.candidates.get(idx).cloned() {
                 self.internal_pinyin.clear();
@@ -969,9 +1251,11 @@ impl OskState {
                 if *mode == BandGestureMode::Undecided && dx.hypot(dy) > 10.0 * u {
                     *tapped_cand = None;
                     *tapped_tool = None;
-                    if self.composing() && dx.abs() > dy.abs() {
+                    if self.uses_top_band_candidates() && dx.abs() > dy.abs() {
                         *mode = BandGestureMode::ScrollCands;
-                    } else if dy > 0.0 && self.prefs.mode != KbMode::Float {
+                    } else if (dy > 0.0 || (self.is_side_active() && dx > 0.0))
+                        && self.prefs.mode != KbMode::Float
+                    {
                         *mode = BandGestureMode::PullHide;
                     }
                 }
@@ -982,12 +1266,13 @@ impl OskState {
                         redraw = true;
                     }
                     BandGestureMode::PullHide => {
-                        if dy >= 70.0 * u {
+                        let pull = if self.is_side_active() { dy.max(dx) } else { dy };
+                        if pull >= 70.0 * u {
                             self.pull_y = 0.0;
                             self.hide(true);
                             return true;
                         }
-                        self.pull_y = (dy.max(0.0)).min(140.0 * u) * 0.6;
+                        self.pull_y = (pull.max(0.0)).min(140.0 * u) * 0.6;
                         redraw = true;
                     }
                     BandGestureMode::Undecided => {}
@@ -1247,7 +1532,9 @@ impl OskState {
         let key_rect = self.keys[kidx].rect;
 
         // Two-thumb rollover: commit any pending earlier letter immediately
-        self.commit_pending_letters(kind == KeyKind::Shift);
+        let acts_as_shift =
+            kind == KeyKind::Shift || (kind == KeyKind::Sep && !self.composing());
+        self.commit_pending_letters(acts_as_shift);
 
         let (click, hap) = match kind {
             KeyKind::Space => (ClickKind::Space, HapticKind::Space),
@@ -1274,6 +1561,11 @@ impl OskState {
                 self.do_delete();
             }
             KeyKind::Shift => {
+                self.shift_held = self.shift_held.saturating_add(1);
+                self.shift_was_once = self.shift == 1;
+                self.shift_used = false;
+            }
+            KeyKind::Sep if !self.composing() => {
                 self.shift_held = self.shift_held.saturating_add(1);
                 self.shift_was_once = self.shift == 1;
                 self.shift_used = false;
@@ -1374,8 +1666,30 @@ impl OskState {
                     }
                 }
             }
-            KeyKind::Punct | KeyKind::Digit => {
+            KeyKind::Punct => {
                 self.type_text(kd.ch);
+            }
+            KeyKind::Digit => {
+                if let Some(role) = self.side_digit_slot_role(kd.id) {
+                    match role {
+                        SideDigitRole::Candidate { global_idx, .. } => {
+                            self.select_candidate_idx(global_idx);
+                        }
+                        SideDigitRole::PagePrev { enabled } => {
+                            if enabled {
+                                self.step_side_cand_page(false);
+                            }
+                        }
+                        SideDigitRole::PageNext { enabled } => {
+                            if enabled {
+                                self.step_side_cand_page(true);
+                            }
+                        }
+                        SideDigitRole::InactiveSlot(_) => {}
+                    }
+                } else {
+                    self.type_text(kd.ch);
+                }
             }
             KeyKind::List => {
                 self.num_list_hot = None;
@@ -1390,6 +1704,12 @@ impl OskState {
             KeyKind::Space => {
                 if kt.cursor_mode {
                     self.cursor_mode = false;
+                } else if self.is_side_active()
+                    && !self.candidates.is_empty()
+                    && self.side_cand_page > 0
+                {
+                    let (start, _, _, _) = self.side_cand_window();
+                    self.select_candidate_idx(start);
                 } else if self.use_internal_ime() {
                     if !self.internal_pinyin.is_empty() {
                         self.select_candidate_idx(0);
@@ -1408,23 +1728,15 @@ impl OskState {
                 self.clear_pill = None;
             }
             KeyKind::Enter => {
-                if self.use_internal_ime() {
-                    if !self.internal_pinyin.is_empty() {
-                        let raw = std::mem::take(&mut self.internal_pinyin);
-                        self.refresh_internal_pinyin();
-                        self.emit_committed_str(&raw);
-                    } else if self.direct_text_sink {
-                        self.outbox.push(OutgoingAction::DirectEnter);
-                    } else {
-                        self.outbox
-                            .push(OutgoingAction::Fcitx(FcitxCmd::TypeKey("Return".into())));
-                    }
+                if self.use_internal_ime() && !self.internal_pinyin.is_empty() {
+                    let raw = std::mem::take(&mut self.internal_pinyin);
+                    self.refresh_internal_pinyin();
+                    self.emit_committed_str(&raw);
                 } else {
-                    self.outbox
-                        .push(OutgoingAction::Fcitx(FcitxCmd::TypeKey("Return".into())));
+                    self.emit_enter_key();
                 }
             }
-            KeyKind::Sep => {
+            KeyKind::Sep if self.composing() => {
                 if self.use_internal_ime() && !self.internal_pinyin.is_empty() {
                     self.internal_pinyin.push('\'');
                     self.refresh_internal_pinyin();
@@ -1433,7 +1745,7 @@ impl OskState {
                         .push(OutgoingAction::Fcitx(FcitxCmd::TypeKey("apostrophe".into())));
                 }
             }
-            KeyKind::Shift => {
+            KeyKind::Shift | KeyKind::Sep => {
                 self.commit_pending_letters(false);
                 self.shift_held = self.shift_held.saturating_sub(1);
                 let now = Instant::now();
@@ -1477,6 +1789,7 @@ impl OskState {
     }
 
     fn type_letter(&mut self, k: &str) {
+        let was_shifted = self.shift > 0 || self.shift_held > 0;
         let ch = self.cap_of(k);
         if self.shift_held > 0 {
             self.shift_used = true;
@@ -1484,12 +1797,17 @@ impl OskState {
             self.shift = 0;
             self.last_shift_tap = None;
         }
-        if self.use_internal_ime() {
+        // Only bypass live `fcitx5` when `direct_text_sink` is active, `fcitx5` is offline,
+        // or an offline `internal_pinyin` buffer is already mid-composition.
+        // Never trap `KbMode::Side` permanently in `fcitx_ic_focused == false` after a transient
+        // window resize on ZUI (`zwp_text_input_v3 -> zui-wm -> BridgeIME`)!
+        let force_offline =
+            self.direct_text_sink || !self.fcitx_online || !self.internal_pinyin.is_empty();
+        if force_offline {
             if self.lang == Lang::Zh
                 && ch.len() == 1
                 && ch.as_bytes()[0].is_ascii_lowercase()
-                && self.shift == 0
-                && self.shift_held == 0
+                && !was_shifted
             {
                 self.internal_pinyin.push_str(&ch);
                 self.refresh_internal_pinyin();
@@ -1543,6 +1861,18 @@ impl OskState {
         }
     }
 
+    fn emit_enter_key(&mut self) {
+        if self.direct_text_sink {
+            self.outbox.push(OutgoingAction::DirectEnter);
+        } else if self.composing() {
+            self.outbox
+                .push(OutgoingAction::Fcitx(FcitxCmd::TypeKey("Return".into())));
+        } else {
+            self.outbox
+                .push(OutgoingAction::Fcitx(FcitxCmd::ForwardKey("Return".into())));
+        }
+    }
+
     pub fn do_delete(&mut self) {
         if self.use_internal_ime() {
             if !self.internal_pinyin.is_empty() {
@@ -1558,11 +1888,9 @@ impl OskState {
         if self.composing() {
             self.outbox
                 .push(OutgoingAction::Fcitx(FcitxCmd::TypeKey("BackSpace".into())));
-        } else if let Some(ev) = lookup_evdev_code("BackSpace") {
-            self.outbox.push(OutgoingAction::VkCombo {
-                evdev_code: ev,
-                mods: 0,
-            });
+        } else {
+            self.outbox
+                .push(OutgoingAction::Fcitx(FcitxCmd::ForwardKey("BackSpace".into())));
         }
     }
 
@@ -1599,7 +1927,9 @@ impl OskState {
             return;
         }
         self.lang = lang;
-        self.shift = 0;
+        if self.shift != 2 {
+            self.shift = 0;
+        }
         self.shift_held = 0;
         self.internal_pinyin.clear();
         if self.use_internal_ime() {
@@ -1660,6 +1990,29 @@ impl OskState {
 
     pub fn toolbar_buttons(&self) -> Vec<(&'static str, &'static str, RectF)> {
         let u = self.metrics.u;
+        if self.is_side_active() {
+            let items: &[(&str, &str)] = &[
+                ("toolbox", "expand"),
+                ("emoji", "emoji"),
+                ("layout", "keyboard"),
+                ("voice", "mic"),
+                ("clip", "clipboard"),
+                ("collapse", "collapse"),
+            ];
+            let pad = (5.0 * u).round();
+            let btn_sz = (38.0 * u).round().min((self.metrics.band_h - 4.0).max(24.0));
+            let y = (self.metrics.band_h - btn_sz) * 0.5;
+            let avail = (self.metrics.kb_w - 2.0 * pad).max(120.0);
+            let step = avail / (items.len() as f32);
+            return items
+                .iter()
+                .enumerate()
+                .map(|(i, &(id, ic))| {
+                    let x = pad + (i as f32) * step + (step - btn_sz) * 0.5;
+                    (id, ic, RectF::new(x, y, btn_sz, btn_sz))
+                })
+                .collect();
+        }
         let fl = self.prefs.mode == KbMode::Float;
         let sp = self.prefs.mode == KbMode::Split;
         let pad = if fl { 6.0 * u } else { 20.0 * u };
@@ -1712,7 +2065,7 @@ impl OskState {
         let mut tapped_cand = None;
         let mut tapped_tool = None;
 
-        if self.composing() {
+        if self.uses_top_band_candidates() {
             // Rightmost expand button (`60 * u`)
             if bx >= self.metrics.kb_w - 62.0 * u && by >= 22.0 * u {
                 tapped_tool = Some("expand_cands");
@@ -1847,29 +2200,15 @@ impl OskState {
     }
 
     pub fn edit_trackpad_rect(&self) -> RectF {
-        let u = self.metrics.u;
-        let fl = self.prefs.mode == KbMode::Float;
-        let inset = 12.5 * u;
-        let gap = 12.0 * u;
-        let row_h = 58.0 * u;
-        let top_y = self.metrics.band_h + 6.0 * u;
-        let area_w = self.metrics.kb_w - 2.0 * inset;
-        let area_h = self.metrics.kb_h - top_y - self.metrics.bot_h;
-        let cw = (area_w - 4.0 * gap) / 5.0;
-        let pw = if fl { area_w } else { 3.0 * cw + 2.0 * gap };
-        let ph = if fl {
-            (area_h - row_h - 2.0 * gap) * 0.48
-        } else {
-            area_h - row_h - gap
-        };
-        RectF::new(inset, top_y, pw, ph)
+        TextEditPanelGeom::compute(
+            &self.metrics,
+            self.prefs.mode == KbMode::Float || self.is_side_active(),
+        )
+        .pad_rect
     }
 
     pub fn feedback_vol_rect(&self) -> RectF {
-        let u = self.metrics.u;
-        let inset = 16.0 * u;
-        let col_w = self.metrics.kb_w - 2.0 * inset;
-        RectF::new(inset, self.metrics.band_h + 44.0 * u, col_w, 54.0 * u)
+        FeedbackPanelGeom::compute(&self.metrics).vol_rect
     }
 
     fn handle_panel_tap(&mut self, bx: f32, by: f32) {
@@ -1928,19 +2267,15 @@ impl OskState {
     }
 
     fn tap_toolbox(&mut self, bx: f32, by: f32) {
-        let u = self.metrics.u;
-        let fl = self.prefs.mode == KbMode::Float;
-        let inset = 12.5 * u;
-        let gap = 12.0 * u;
-        let top_y = self.metrics.band_h + 6.0 * u;
-        let cols = if fl { 4 } else { 6 };
-        let grid_w = self.metrics.kb_w - 2.0 * inset;
-        let grid_h = self.metrics.kb_h - top_y - self.metrics.bot_h;
-        let cw = (grid_w - ((cols - 1) as f32) * gap) / (cols as f32);
-        let rows = (Self::toolbox_tiles().len() + cols - 1) / cols;
-        let ch = (grid_h - ((rows - 1) as f32) * gap) / (rows as f32);
+        let tiles = Self::toolbox_tiles();
+        let (inset, gap, top_y, cols, cw, ch) = toolbox_cell_geom(
+            &self.metrics,
+            self.prefs.mode == KbMode::Float,
+            self.is_side_active(),
+            tiles.len(),
+        );
 
-        for (i, &(id, _, _, _)) in Self::toolbox_tiles().iter().enumerate() {
+        for (i, &(id, _, _, _)) in tiles.iter().enumerate() {
             let c = i % cols;
             let r = i / cols;
             let rect = RectF::new(inset + (c as f32) * (cw + gap), top_y + (r as f32) * (ch + gap), cw, ch);
@@ -2006,17 +2341,11 @@ impl OskState {
     }
 
     fn tap_layout_picker(&mut self, bx: f32, by: f32) {
-        let u = self.metrics.u;
-        let inset = 16.0 * u;
-        let gap = 12.0 * u;
-        let w = self.metrics.kb_w - 2.0 * inset;
-        let row1_y = self.metrics.band_h + 36.0 * u;
-        let row2_y = row1_y + 78.0 * u + 36.0 * u;
+        let (lang_rects, _, mode_rects) =
+            layout_picker_rects(&self.metrics, self.is_side_active());
         let row1 = ["zh", "en", "ja", "num", "sym"];
-        let cw1 = (w - 4.0 * gap) / 5.0;
         for (i, &id) in row1.iter().enumerate() {
-            let r = RectF::new(inset + (i as f32) * (cw1 + gap), row1_y, cw1, 74.0 * u);
-            if r.contains(bx, by) {
+            if lang_rects[i].contains(bx, by) {
                 self.sound.play(ClickKind::Tool);
                 self.panel = PanelKind::None;
                 match id {
@@ -2048,11 +2377,10 @@ impl OskState {
             ("dock", KbMode::Dock),
             ("split", KbMode::Split),
             ("float", KbMode::Float),
+            ("side", KbMode::Side),
         ];
-        let cw2 = (w - 2.0 * gap) / 3.0;
         for (i, &(_, mode)) in row2.iter().enumerate() {
-            let r = RectF::new(inset + (i as f32) * (cw2 + gap), row2_y, cw2, 74.0 * u);
-            if r.contains(bx, by) {
+            if mode_rects[i].contains(bx, by) {
                 self.sound.play(ClickKind::Tool);
                 self.panel = PanelKind::None;
                 self.set_mode(mode);
@@ -2062,14 +2390,9 @@ impl OskState {
     }
 
     fn tap_feedback(&mut self, bx: f32, by: f32) {
-        let u = self.metrics.u;
-        let inset = 16.0 * u;
-        let style_y = self.metrics.band_h + 132.0 * u;
-        let w = self.feedback_vol_rect().w;
-        let sw = (w - 16.0 * u) / 3.0;
+        let fg = FeedbackPanelGeom::compute(&self.metrics);
         for (i, &(code, _)) in [("std", "标准"), ("soft", "柔和"), ("mech", "机械")].iter().enumerate() {
-            let r = RectF::new(inset + 4.0 * u + (i as f32) * (sw + 4.0 * u), style_y + 4.0 * u, sw, 46.0 * u);
-            if r.contains(bx, by) {
+            if fg.style_rects[i].contains(bx, by) {
                 self.prefs.sound = code.into();
                 self.sound.set_style(SoundStyle::from_name(code));
                 self.sound.play(ClickKind::Char);
@@ -2080,40 +2403,13 @@ impl OskState {
     }
 
     fn tap_text_edit(&mut self, bx: f32, by: f32) {
-        let u = self.metrics.u;
-        let fl = self.prefs.mode == KbMode::Float;
-        let inset = 12.5 * u;
-        let gap = 12.0 * u;
-        let row_h = 58.0 * u;
-        let top_y = self.metrics.band_h + 6.0 * u;
-        let area_w = self.metrics.kb_w - 2.0 * inset;
-        let area_h = self.metrics.kb_h - top_y - self.metrics.bot_h;
-        let pad_r = self.edit_trackpad_rect();
-
-        // 3x3 cross
-        let cross_x = if fl { inset } else { pad_r.x + pad_r.w + gap };
-        let cross_y = if fl { pad_r.y + pad_r.h + gap } else { top_y };
-        let cross_w = if fl { area_w } else { inset + area_w - cross_x };
-        let cross_h = pad_r.h;
-        let bw = (cross_w - 20.0 * u) / 3.0;
-        let bh = (cross_h - 20.0 * u) / 3.0;
-        let cells = [
-            (0, 0, "Home"),
-            (1, 0, "Up"),
-            (2, 0, "End"),
-            (0, 1, "Left"),
-            (1, 1, "SELECT"),
-            (2, 1, "Right"),
-            (1, 2, "Down"),
-        ];
-        for (c, r, act) in cells {
-            let rect = RectF::new(
-                cross_x + (c as f32) * (bw + 10.0 * u),
-                cross_y + (r as f32) * (bh + 10.0 * u),
-                bw,
-                bh,
-            );
-            if rect.contains(bx, by) {
+        let eg = TextEditPanelGeom::compute(
+            &self.metrics,
+            self.prefs.mode == KbMode::Float || self.is_side_active(),
+        );
+        let cross_acts = ["Home", "Up", "End", "Left", "SELECT", "Right", "Down"];
+        for (i, &act) in cross_acts.iter().enumerate() {
+            if eg.cross_rects[i].contains(bx, by) {
                 self.sound.play(ClickKind::Tool);
                 if act == "SELECT" {
                     self.edit_selecting = !self.edit_selecting;
@@ -2125,9 +2421,6 @@ impl OskState {
             }
         }
 
-        // Bottom row: 全选 / 剪切 / 复制 / 粘贴 / 删除
-        let bot_y = top_y + area_h - row_h;
-        let act_w = (area_w - 4.0 * gap) / 5.0;
         let bot_acts: &[(&str, u32, Option<&str>)] = &[
             ("a", 4, None),
             ("x", 4, Some("已剪切")),
@@ -2136,8 +2429,7 @@ impl OskState {
             ("BackSpace", 0, None),
         ];
         for (i, &(kname, mods, toast)) in bot_acts.iter().enumerate() {
-            let rect = RectF::new(inset + (i as f32) * (act_w + gap), bot_y, act_w, row_h);
-            if rect.contains(bx, by) {
+            if eg.bot_rects[i].contains(bx, by) {
                 self.sound.play(ClickKind::Char);
                 if let Some(ev) = lookup_evdev_code(kname) {
                     self.outbox.push(OutgoingAction::VkCombo { evdev_code: ev, mods });
@@ -2151,36 +2443,79 @@ impl OskState {
     }
 
     fn tap_symbols(&mut self, bx: f32, by: f32) {
-        let u = self.metrics.u;
-        let fl = self.prefs.mode == KbMode::Float;
-        let inset = 12.5 * u;
-        let gap = 10.0 * u;
-        let row_h = 56.0 * u;
-        let top_y = self.metrics.band_h + 6.0 * u;
-        let cat_y = self.metrics.kb_w.min(self.metrics.kb_h); // unused dummy
-        let _ = cat_y;
-        let bar_y = self.metrics.kb_h - self.metrics.bot_h - row_h;
-        let grid_h = bar_y - top_y - 10.0 * u;
-        let right_w = if fl { 74.0 * u } else { 108.0 * u };
-        let grid_w = self.metrics.kb_w - 2.0 * inset - right_w - gap;
+        if self.is_side_active() {
+            let sg = SideSymbolsGeom::compute(&self.metrics, self.sym_cat);
+            for (i, cr) in sg.cat_rects.iter().enumerate() {
+                if cr.contains(bx, by) {
+                    self.sound.play(ClickKind::Tool);
+                    if i < SYM_CATS.len() {
+                        self.sym_cat = i;
+                        self.panel_scroll_y = 0.0;
+                    } else {
+                        self.prefs.sym_lock = !self.prefs.sym_lock;
+                        self.prefs.save();
+                    }
+                    return;
+                }
+            }
+            for (bi, br) in sg.bot_rects.iter().enumerate() {
+                if br.contains(bx, by) {
+                    match bi {
+                        0 => {
+                            self.sound.play(ClickKind::Tool);
+                            self.panel = PanelKind::None;
+                        }
+                        1 => {
+                            self.sound.play(ClickKind::Char);
+                            self.type_text(" ");
+                        }
+                        2 => {
+                            self.sound.play(ClickKind::Del);
+                            self.do_delete();
+                        }
+                        _ => {
+                            self.sound.play(ClickKind::Char);
+                            self.panel = PanelKind::None;
+                            self.emit_enter_key();
+                        }
+                    }
+                    return;
+                }
+            }
+            if sg.grid_rect.contains(bx, by) {
+                let syms = SYM_CATS[self.sym_cat.min(SYM_CATS.len() - 1)].1;
+                let c = ((bx - sg.grid_rect.x) / sg.cw).floor() as usize;
+                let r = ((by - sg.grid_rect.y + self.panel_scroll_y) / sg.ch).floor() as usize;
+                let idx = r * sg.cols + c;
+                if c < sg.cols && idx < syms.len() {
+                    self.sound.play(ClickKind::Char);
+                    self.type_text(syms[idx]);
+                    if !self.prefs.sym_lock {
+                        self.panel = PanelKind::None;
+                    }
+                }
+            }
+            return;
+        }
 
-        // Bottom category bar (`返回` + 7 categories + `锁定`)
-        if by >= bar_y && by <= bar_y + row_h {
-            if bx < inset + 84.0 * u {
-                self.sound.play(ClickKind::Tool);
-                self.panel = PanelKind::None;
-                return;
-            }
-            if bx >= self.metrics.kb_w - inset - 92.0 * u {
-                self.sound.play(ClickKind::Tool);
-                self.prefs.sym_lock = !self.prefs.sym_lock;
-                self.prefs.save();
-                return;
-            }
-            let mid_x = inset + 92.0 * u;
-            let mid_w = self.metrics.kb_w - 2.0 * inset - 192.0 * u;
-            let cw = mid_w / (SYM_CATS.len() as f32);
-            let idx = ((bx - mid_x) / cw).floor() as isize;
+        let sg = DockSymbolsGeom::compute(
+            &self.metrics,
+            self.prefs.mode == KbMode::Float,
+            self.sym_cat,
+        );
+        if sg.back_rect.contains(bx, by) {
+            self.sound.play(ClickKind::Tool);
+            self.panel = PanelKind::None;
+            return;
+        }
+        if sg.lock_rect.contains(bx, by) {
+            self.sound.play(ClickKind::Tool);
+            self.prefs.sym_lock = !self.prefs.sym_lock;
+            self.prefs.save();
+            return;
+        }
+        if sg.cat_track_rect.contains(bx, by) {
+            let idx = ((bx - sg.cat_track_rect.x) / sg.cat_w).floor() as isize;
             if idx >= 0 && (idx as usize) < SYM_CATS.len() {
                 self.sound.play(ClickKind::Tool);
                 self.sym_cat = idx as usize;
@@ -2188,42 +2523,28 @@ impl OskState {
             }
             return;
         }
-
-        // Right column (`退格 / 空格 / 回车`)
-        let rx = self.metrics.kb_w - inset - right_w;
-        if bx >= rx && by >= top_y && by <= top_y + grid_h {
-            let rh = (grid_h - 12.0 * u) / 3.0;
-            let idx = ((by - top_y) / (rh + 6.0 * u)).floor() as usize;
-            self.sound.play(ClickKind::Char);
-            match idx {
-                0 => self.do_delete(),
-                1 => self.type_text(" "),
-                _ => {
-                    self.panel = PanelKind::None;
-                    if self.direct_text_sink {
-                        self.outbox.push(OutgoingAction::DirectEnter);
-                    } else {
-                        self.outbox
-                            .push(OutgoingAction::Fcitx(FcitxCmd::TypeKey("Return".into())));
+        for (i, rr) in sg.right_rects.iter().enumerate() {
+            if rr.contains(bx, by) {
+                self.sound.play(ClickKind::Char);
+                match i {
+                    0 => self.do_delete(),
+                    1 => self.type_text(" "),
+                    _ => {
+                        self.panel = PanelKind::None;
+                        self.emit_enter_key();
                     }
                 }
+                return;
             }
-            return;
         }
-
-        // Symbol grid
-        if bx >= inset && bx <= inset + grid_w && by >= top_y && by <= top_y + grid_h {
+        if sg.grid_rect.contains(bx, by) {
             let syms = SYM_CATS[self.sym_cat.min(SYM_CATS.len() - 1)].1;
-            let cols = if fl { 5 } else if self.sym_cat == 1 { 11 } else { 10 };
-            let cw = grid_w / (cols as f32);
-            let ch = grid_h / 3.0;
-            let c = ((bx - inset) / cw).floor() as usize;
-            let r = ((by - top_y + self.panel_scroll_y) / ch).floor() as usize;
-            let idx = r * cols + c;
-            if c < cols && idx < syms.len() {
+            let c = ((bx - sg.grid_rect.x) / sg.cw).floor() as usize;
+            let r = ((by - sg.grid_rect.y + self.panel_scroll_y) / sg.ch).floor() as usize;
+            let idx = r * sg.cols + c;
+            if c < sg.cols && idx < syms.len() {
                 self.sound.play(ClickKind::Char);
-                let s = syms[idx];
-                self.type_text(s);
+                self.type_text(syms[idx]);
                 if !self.prefs.sym_lock {
                     self.panel = PanelKind::None;
                 }
@@ -2240,30 +2561,59 @@ impl OskState {
     }
 
     fn tap_emoji(&mut self, bx: f32, by: f32) {
-        let u = self.metrics.u;
-        let fl = self.prefs.mode == KbMode::Float;
-        let inset = 12.5 * u;
-        let row_h = 56.0 * u;
-        let top_y = self.metrics.band_h + 6.0 * u;
-        let bar_y = self.metrics.kb_h - self.metrics.bot_h - row_h;
-        let grid_h = bar_y - top_y - 10.0 * u;
-        let grid_w = self.metrics.kb_w - 2.0 * inset;
-
-        if by >= bar_y && by <= bar_y + row_h {
-            if bx < inset + 84.0 * u {
+        if self.is_side_active() {
+            let eg = SideEmojiGeom::compute(&self.metrics);
+            if eg.back_rect.contains(bx, by) {
                 self.sound.play(ClickKind::Tool);
                 self.panel = PanelKind::None;
                 return;
             }
-            if bx >= self.metrics.kb_w - inset - 84.0 * u {
+            if eg.del_rect.contains(bx, by) {
                 self.sound.play(ClickKind::Del);
                 self.do_delete();
                 return;
             }
-            let mid_x = inset + 92.0 * u;
-            let mid_w = self.metrics.kb_w - 2.0 * inset - 184.0 * u;
-            let cw = mid_w / (EMOJI_CATS.len() as f32);
-            let idx = ((bx - mid_x) / cw).floor() as isize;
+            if eg.cat_track_rect.contains(bx, by) {
+                let idx = ((bx - eg.cat_track_rect.x) / eg.cat_w).floor() as isize;
+                if idx >= 0 && (idx as usize) < EMOJI_CATS.len() {
+                    self.sound.play(ClickKind::Tool);
+                    self.emo_cat = idx as usize;
+                    self.panel_scroll_y = 0.0;
+                }
+                return;
+            }
+            if eg.grid_rect.contains(bx, by) {
+                let items = self.emoji_items(self.emo_cat);
+                let c = ((bx - eg.grid_rect.x) / eg.cw).floor() as usize;
+                let r = ((by - eg.grid_rect.y + self.panel_scroll_y) / eg.ch).floor() as usize;
+                let idx = r * eg.cols + c;
+                if c < eg.cols && idx < items.len() {
+                    self.sound.play(ClickKind::Char);
+                    let em = items[idx].clone();
+                    self.prefs.recent_emoji.retain(|e| e != &em);
+                    self.prefs.recent_emoji.insert(0, em.clone());
+                    if self.prefs.recent_emoji.len() > 28 {
+                        self.prefs.recent_emoji.truncate(28);
+                    }
+                    self.prefs.save();
+                    self.type_text(&em);
+                }
+            }
+            return;
+        }
+        let eg = DockEmojiGeom::compute(&self.metrics, self.prefs.mode == KbMode::Float);
+        if eg.back_rect.contains(bx, by) {
+            self.sound.play(ClickKind::Tool);
+            self.panel = PanelKind::None;
+            return;
+        }
+        if eg.del_rect.contains(bx, by) {
+            self.sound.play(ClickKind::Del);
+            self.do_delete();
+            return;
+        }
+        if eg.cat_track_rect.contains(bx, by) {
+            let idx = ((bx - eg.cat_track_rect.x) / eg.cat_w).floor() as isize;
             if idx >= 0 && (idx as usize) < EMOJI_CATS.len() {
                 self.sound.play(ClickKind::Tool);
                 self.emo_cat = idx as usize;
@@ -2271,16 +2621,12 @@ impl OskState {
             }
             return;
         }
-
-        if bx >= inset && bx <= inset + grid_w && by >= top_y && by <= top_y + grid_h {
+        if eg.grid_rect.contains(bx, by) {
             let items = self.emoji_items(self.emo_cat);
-            let cols = if fl { 7 } else { 13 };
-            let cw = grid_w / (cols as f32);
-            let ch = 56.0 * u;
-            let c = ((bx - inset) / cw).floor() as usize;
-            let r = ((by - top_y + self.panel_scroll_y) / ch).floor() as usize;
-            let idx = r * cols + c;
-            if c < cols && idx < items.len() {
+            let c = ((bx - eg.grid_rect.x) / eg.cw).floor() as usize;
+            let r = ((by - eg.grid_rect.y + self.panel_scroll_y) / eg.ch).floor() as usize;
+            let idx = r * eg.cols + c;
+            if c < eg.cols && idx < items.len() {
                 self.sound.play(ClickKind::Char);
                 let em = items[idx].clone();
                 self.prefs.recent_emoji.retain(|e| e != &em);
@@ -2295,39 +2641,55 @@ impl OskState {
     }
 
     fn tap_candidates(&mut self, bx: f32, by: f32) {
-        let u = self.metrics.u;
-        let fl = self.prefs.mode == KbMode::Float;
-        let inset = 12.5 * u;
-        let gap = 10.0 * u;
-        let top_y = self.metrics.band_h + 6.0 * u;
-        let area_h = self.metrics.kb_h - top_y - self.metrics.bot_h;
-        let right_w = if fl { 78.0 * u } else { 112.0 * u };
-        let grid_w = self.metrics.kb_w - 2.0 * inset - right_w - gap;
-        let rx = self.metrics.kb_w - inset - right_w;
-
-        if bx >= rx && by >= top_y && by <= top_y + area_h {
-            let rh = (area_h - 16.0 * u) / 3.0;
-            let idx = ((by - top_y) / (rh + 8.0 * u)).floor() as usize;
-            self.sound.play(ClickKind::Tool);
-            match idx {
-                0 => self.panel = PanelKind::None,
-                1 => self.do_delete(),
-                _ => {
-                    self.outbox.push(OutgoingAction::Fcitx(FcitxCmd::ClearComposition));
-                    self.panel = PanelKind::None;
+        if self.is_side_active() {
+            let cg = SideCandidatesGeom::compute(&self.metrics);
+            for (bi, br) in cg.bot_rects.iter().enumerate() {
+                if br.contains(bx, by) {
+                    self.sound.play(ClickKind::Tool);
+                    match bi {
+                        0 => self.panel = PanelKind::None,
+                        1 => self.do_delete(),
+                        _ => {
+                            self.outbox.push(OutgoingAction::Fcitx(FcitxCmd::ClearComposition));
+                            self.panel = PanelKind::None;
+                        }
+                    }
+                    return;
+                }
+            }
+            if cg.grid_rect.contains(bx, by) {
+                let c = ((bx - cg.grid_rect.x) / cg.cw).floor() as usize;
+                let r = ((by - cg.grid_rect.y + self.panel_scroll_y) / cg.ch).floor() as usize;
+                let idx = r * cg.cols + c;
+                if c < cg.cols && idx < self.candidates.len() {
+                    self.sound.play(ClickKind::Char);
+                    self.haptics
+                        .pulse_at_x(self.screen_x_for(bx), self.screen_w as f32, HapticKind::Char);
+                    self.select_candidate_idx(idx);
                 }
             }
             return;
         }
-
-        if bx >= inset && bx <= inset + grid_w && by >= top_y && by <= top_y + area_h {
-            let cols = if fl { 3 } else { 6 };
-            let cw = grid_w / (cols as f32);
-            let ch = 62.0 * u;
-            let c = ((bx - inset) / cw).floor() as usize;
-            let r = ((by - top_y + self.panel_scroll_y) / ch).floor() as usize;
-            let idx = r * cols + c;
-            if c < cols && idx < self.candidates.len() {
+        let cg = DockCandidatesGeom::compute(&self.metrics, self.prefs.mode == KbMode::Float);
+        for (i, rr) in cg.right_rects.iter().enumerate() {
+            if rr.contains(bx, by) {
+                self.sound.play(ClickKind::Tool);
+                match i {
+                    0 => self.panel = PanelKind::None,
+                    1 => self.do_delete(),
+                    _ => {
+                        self.outbox.push(OutgoingAction::Fcitx(FcitxCmd::ClearComposition));
+                        self.panel = PanelKind::None;
+                    }
+                }
+                return;
+            }
+        }
+        if cg.grid_rect.contains(bx, by) {
+            let c = ((bx - cg.grid_rect.x) / cg.cw).floor() as usize;
+            let r = ((by - cg.grid_rect.y + self.panel_scroll_y) / cg.ch).floor() as usize;
+            let idx = r * cg.cols + c;
+            if c < cg.cols && idx < self.candidates.len() {
                 self.sound.play(ClickKind::Char);
                 self.haptics.pulse_at_x(self.screen_x_for(bx), self.screen_w as f32, HapticKind::Char);
                 self.select_candidate_idx(idx);
@@ -2361,14 +2723,14 @@ impl OskState {
     }
 
     fn tap_clipboard(&mut self, bx: f32, by: f32) {
-        let u = self.metrics.u;
-        let fl = self.prefs.mode == KbMode::Float;
-        let inset = 12.5 * u;
-        let gap = 10.0 * u;
+        let cg = ClipboardPanelGeom::compute(
+            &self.metrics,
+            self.prefs.mode == KbMode::Float || self.is_side_active(),
+        );
         let now = Instant::now();
 
         // Top-right Clear button
-        if by < self.metrics.band_h && bx >= self.metrics.kb_w - 110.0 * u {
+        if cg.clear_hit_rect.contains(bx, by) {
             self.sound.play(ClickKind::Tool);
             if self.clip_clear_armed_until.is_some_and(|t| now < t) {
                 self.clip_clear_armed_until = None;
@@ -2380,34 +2742,28 @@ impl OskState {
             return;
         }
 
-        // Category pills (`band_h + 6 .. band_h + 46`)
-        let cat_y = self.metrics.band_h + 8.0 * u;
-        if by >= cat_y && by <= cat_y + 38.0 * u {
-            let cw = 84.0 * u;
-            let idx = ((bx - inset) / (cw + 8.0 * u)).floor() as isize;
-            if (0..4).contains(&idx) {
+        // Category pills
+        for (i, cr) in cg.cat_rects.iter().enumerate() {
+            if cr.contains(bx, by) {
                 self.sound.play(ClickKind::Tool);
-                self.clip_cat = idx as usize;
+                self.clip_cat = i;
                 self.panel_scroll_y = 0.0;
+                return;
             }
-            return;
         }
 
-        let grid_y = self.metrics.band_h + 54.0 * u;
-        let grid_w = self.metrics.kb_w - 2.0 * inset;
-        if by >= grid_y && bx >= inset && bx <= inset + grid_w {
+        if cg.grid_rect.contains(bx, by) {
             let items = self.filtered_clipboard();
-            let cols = if fl { 1 } else { 3 };
-            let cw = (grid_w - ((cols - 1) as f32) * gap) / (cols as f32);
-            let ch = 82.0 * u;
-            let c = ((bx - inset) / (cw + gap)).floor() as usize;
-            let r = ((by - grid_y + self.panel_scroll_y) / (ch + gap)).floor() as usize;
-            let idx = r * cols + c;
-            if c < cols && idx < items.len() {
-                let card_x = inset + (c as f32) * (cw + gap);
+            let c = ((bx - cg.grid_rect.x) / (cg.cw + cg.gap)).floor() as usize;
+            let r = ((by - cg.grid_rect.y + self.panel_scroll_y) / (cg.ch + cg.gap)).floor() as usize;
+            let idx = r * cg.cols + c;
+            if c < cg.cols && idx < items.len() {
+                let card = cg.card_local_rect(idx, self.panel_scroll_y);
+                if !card.contains(bx, by) {
+                    return;
+                }
                 let (txt, pinned) = &items[idx];
-                // Top-right pin button on card (`42 * u` wide)
-                if bx >= card_x + cw - 46.0 * u {
+                if bx >= card.x + card.w - cg.pin_hit_w {
                     self.sound.play(ClickKind::Tool);
                     if *pinned {
                         self.prefs.pinned.retain(|x| x != txt);
@@ -2425,6 +2781,11 @@ impl OskState {
                 }
             }
         }
+    }
+
+    /// True when the side-docked vertical-column keyboard is active (landscape only).
+    pub fn is_side_active(&self) -> bool {
+        self.prefs.mode.is_side_landscape(self.metrics.portrait)
     }
 
     /// Compute the `zwlr_layer_shell_v1` configuration for hosting this OSK as an Overlay surface.
@@ -2446,8 +2807,29 @@ impl OskState {
                 margin_left: self.prefs.float_x,
                 kb_focus: KbFocus::None,
             }
+        } else if self.is_side_active() {
+            let excl = if self.shown {
+                self.metrics.kb_w.round() as i32
+            } else {
+                0
+            };
+            LayerConfig {
+                layer: LayerKind::Overlay,
+                anchor_top: true,
+                anchor_bottom: true,
+                anchor_left: false,
+                anchor_right: true,
+                width: self.metrics.surf_w,
+                height: 0,
+                exclusive_zone: excl,
+                margin_top: 0,
+                margin_right: 0,
+                margin_bottom: 0,
+                margin_left: 0,
+                kb_focus: KbFocus::None,
+            }
         } else {
-            let excl = if self.shown && self.prefs.mode == KbMode::Dock {
+            let excl = if self.shown && matches!(self.prefs.mode, KbMode::Dock | KbMode::Side) {
                 self.metrics.kb_h.round() as i32
             } else {
                 0
@@ -2471,9 +2853,165 @@ impl OskState {
     }
 }
 
+fn cap_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn side_mode_uses_right_exclusive_zone_in_landscape_and_bottom_in_portrait() {
+        let mut st = OskState::new(1472, 920);
+        st.prefs.mode = KbMode::Side;
+        st.rebuild_geometry();
+        assert!(st.is_side_active());
+        assert_eq!(st.layer_cfg().exclusive_zone, 0);
+        assert!(st.metrics.kb_w >= 240.0 && st.metrics.kb_w <= 340.0);
+        assert!(st.keys.len() >= 44);
+
+        // Outer Col 0 (`sd1..sd9, sd0`) sits strictly to the left of `Q..P` (`Col 1`)
+        let sd1 = st.keys.iter().find(|k| k.id == "sd1").expect("sd1 key");
+        let sd0 = st.keys.iter().find(|k| k.id == "sd0").expect("sd0 key");
+        let qk = st.keys.iter().find(|k| k.id == "q").expect("q key");
+        let pk = st.keys.iter().find(|k| k.id == "p").expect("p key");
+        assert!(sd1.rect.x + sd1.rect.w < qk.rect.x);
+        assert!((sd1.rect.y - qk.rect.y).abs() < 1.0);
+        assert!((sd0.rect.y - pk.rect.y).abs() < 1.0);
+
+        // Toolbar buttons in `Side` mode must all fit inside `[0, kb_w]` without overlapping
+        let btns = st.toolbar_buttons();
+        assert_eq!(btns.len(), 6);
+        for (i, (_, _, r)) in btns.iter().enumerate() {
+            assert!(r.x >= 0.0 && r.x + r.w <= st.metrics.kb_w + 0.5);
+            if i > 0 {
+                assert!(r.x >= btns[i - 1].2.x + btns[i - 1].2.w - 0.5);
+            }
+        }
+
+        st.show(true);
+        let cfg = st.layer_cfg();
+        assert!(cfg.anchor_right && cfg.anchor_top && cfg.anchor_bottom && !cfg.anchor_left);
+        assert_eq!(cfg.height, 0);
+        assert_eq!(cfg.exclusive_zone, st.metrics.kb_w.round() as i32);
+        st.hide(true);
+        assert_eq!(st.layer_cfg().exclusive_zone, 0);
+
+        // Portrait automatically falls back to bottom-docked horizontal QWERTY
+        let mut st_p = OskState::new(920, 1472);
+        st_p.prefs.mode = KbMode::Side;
+        st_p.rebuild_geometry();
+        assert!(!st_p.is_side_active());
+        st_p.show(true);
+        let cfg_p = st_p.layer_cfg();
+        assert!(cfg_p.anchor_bottom && cfg_p.anchor_left && cfg_p.anchor_right && !cfg_p.anchor_top);
+        assert_eq!(cfg_p.exclusive_zone, st_p.metrics.kb_h.round() as i32);
+    }
+
+    #[test]
+    fn side_mode_suppresses_top_band_candidates_and_selects_via_outer_digit_column() {
+        let mut st = OskState::new(1472, 920);
+        st.prefs = OskPrefs::default();
+        st.prefs.mode = KbMode::Side;
+        st.lang = Lang::Zh;
+        st.fcitx_online = true;
+        st.direct_text_sink = false;
+        st.rebuild_geometry();
+        st.show(true);
+        st.slide_y.snap(0.0);
+        st.outbox.clear();
+
+        // 1. Not composing: outer `sd3` types literal digit "3"
+        let sd3_c = st.keys.iter().find(|k| k.id == "sd3").unwrap().rect.center();
+        assert!(st.on_touch_down(1, sd3_c.0, sd3_c.1));
+        assert!(st.on_touch_up(1));
+        assert!(st.outbox.iter().any(|a| matches!(a, OutgoingAction::Fcitx(FcitxCmd::TypeKey(s)) if s == "3")));
+        st.outbox.clear();
+
+        // 2. Composing 12 candidates: top band stays as toolbar (`!uses_top_band_candidates()`),
+        //    `sd0` flips to page 1 (candidates 7..12), `sd2` selects global candidate 8 (`7 + 1`),
+        //    and `Space` on page 1 commits candidate 7 (`start = 7`).
+        st.set_fcitx_preedit("ni'hao".into());
+        let cands: Vec<String> = (0..12).map(|i| format!("词{i}")).collect();
+        st.set_fcitx_candidates(cands.clone(), false, false, 0);
+        assert!(st.composing());
+        assert!(!st.uses_top_band_candidates());
+        assert_eq!(st.side_cand_window(), (0, 7, false, true));
+
+        // Top band tap hits toolbar ("collapse"), NOT candidate strip!
+        let collapse_c = st
+            .toolbar_buttons()
+            .into_iter()
+            .find(|(id, _, _)| *id == "collapse")
+            .unwrap()
+            .2
+            .center();
+        assert!(st.on_touch_down(2, collapse_c.0, collapse_c.1));
+        assert!(st.on_touch_up(2));
+        assert!(!st.shown);
+        st.show(true);
+        st.slide_y.snap(0.0);
+        st.set_fcitx_preedit("ni'hao".into());
+        st.set_fcitx_candidates(cands, false, false, 0);
+        st.outbox.clear();
+
+        // Tap `sd0` (`▼` next page) -> page 1 (`7..12`)
+        let sd0_c = st.keys.iter().find(|k| k.id == "sd0").unwrap().rect.center();
+        assert!(st.on_touch_down(3, sd0_c.0, sd0_c.1));
+        assert!(st.on_touch_up(3));
+        assert_eq!(st.side_cand_page, 1);
+        assert_eq!(st.side_cand_window(), (7, 12, true, false));
+        assert!(st.outbox.is_empty());
+
+        // Tap `sd2` on page 1 -> selects global index 8 (`SelectCandidate(8)`) and resets page to 0
+        let sd2_c = st.keys.iter().find(|k| k.id == "sd2").unwrap().rect.center();
+        assert!(st.on_touch_down(4, sd2_c.0, sd2_c.1));
+        assert!(st.on_touch_up(4));
+        assert_eq!(st.side_cand_page, 0);
+        assert!(st
+            .outbox
+            .iter()
+            .any(|a| matches!(a, OutgoingAction::Fcitx(FcitxCmd::SelectCandidate(8)))));
+        st.outbox.clear();
+
+        // Flip to page 1 again and press `Space` -> commits primary candidate of page 1 (`SelectCandidate(7)`)
+        assert!(st.step_side_cand_page(true));
+        let sp_c = st.keys.iter().find(|k| k.id == "space").unwrap().rect.center();
+        assert!(st.on_touch_down(5, sp_c.0, sp_c.1));
+        assert!(st.on_touch_up(5));
+        assert!(st
+            .outbox
+            .iter()
+            .any(|a| matches!(a, OutgoingAction::Fcitx(FcitxCmd::SelectCandidate(7)))));
+    }
+
+    #[test]
+    fn fcitx_composition_inputs_are_utf8_safe_and_bounded() {
+        let mut st = OskState::new(1472, 920);
+        let huge_preedit = "你".repeat(900);
+        assert!(st.set_fcitx_preedit(huge_preedit));
+        assert!(st.preedit.len() <= MAX_FCITX_PREEDIT_BYTES);
+        assert!(st.preedit.is_char_boundary(st.preedit.len()));
+
+        let huge_candidates: Vec<String> = (0..=MAX_FCITX_CANDIDATES)
+            .map(|i| format!("{}-{i}", "字".repeat(180)))
+            .collect();
+        st.set_fcitx_candidates(huge_candidates, false, false, i32::MAX);
+        assert_eq!(st.candidates.len(), MAX_FCITX_CANDIDATES);
+        assert!(st.has_next, "truncating candidates must preserve pagination");
+        assert!(st.candidates.iter().all(|c| {
+            c.len() <= MAX_FCITX_CANDIDATE_BYTES && c.is_char_boundary(c.len())
+        }));
+        assert_eq!(st.cand_cursor, (MAX_FCITX_CANDIDATES - 1) as i32);
+    }
 
     #[test]
     fn hide_emits_reconfigure_and_clears_dock_exclusive_zone_immediately() {
@@ -3073,5 +3611,139 @@ mod tests {
         assert!(!st.voice_active && !st.is_voice_connected());
         srv.join().unwrap();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn hide_without_notify_clears_stale_composition_and_unfocused_ic_falls_back_to_offline_pinyin() {
+        let mut st = OskState::new(1472, 920);
+        st.prefs = OskPrefs::default();
+        st.prefs.mode = KbMode::Side;
+        st.lang = Lang::Zh;
+        st.fcitx_online = true;
+        st.fcitx_ic_focused = true;
+        st.direct_text_sink = false;
+        st.rebuild_geometry();
+        st.show(true);
+        st.slide_y.snap(0.0);
+
+        // Simulate in-flight fcitx5 composition interrupted by focus-out (`hide(false)`):
+        let _ = st.set_fcitx_preedit("ni".into());
+        st.set_fcitx_candidates(vec!["你".into(), "泥".into()], false, false, 0);
+        assert!(st.composing());
+        st.hide(false);
+        assert!(!st.composing(), "stale preedit/candidates must be cleared on hide(false)");
+
+        // Re-open in Side mode -> outer digit `sd1` must type literal "1" and BackSpace must emit `ForwardKey("BackSpace")`!
+        st.show(true);
+        st.slide_y.snap(0.0);
+        st.outbox.clear();
+        let sd1_c = st.keys.iter().find(|k| k.id == "sd1").unwrap().rect.center();
+        assert!(st.on_touch_down(1, sd1_c.0, sd1_c.1));
+        assert!(st.on_touch_up(1));
+        assert!(st
+            .outbox
+            .iter()
+            .any(|a| matches!(a, OutgoingAction::Fcitx(FcitxCmd::TypeKey(s)) if s == "1")));
+        st.outbox.clear();
+        st.do_delete();
+        assert!(st
+            .outbox
+            .iter()
+            .any(|a| matches!(a, OutgoingAction::Fcitx(FcitxCmd::ForwardKey(s)) if s == "BackSpace")));
+
+        // When `fcitx5` reports no focused IC (`try_consume_unfocused_fallback_key`), Chinese Pinyin
+        // seamlessly switches to built-in offline Pinyin and commits via `CommitString`!
+        st.outbox.clear();
+        assert!(st.try_consume_unfocused_fallback_key("n"));
+        assert!(st.try_consume_unfocused_fallback_key("i"));
+        assert!(!st.fcitx_ic_focused);
+        assert!(st.composing() && !st.candidates.is_empty());
+        assert!(st.try_consume_unfocused_fallback_key("space"));
+        assert!(st
+            .outbox
+            .iter()
+            .any(|a| matches!(a, OutgoingAction::Fcitx(FcitxCmd::CommitString(s)) if !s.is_empty())));
+    }
+
+    #[test]
+    fn v2_regression_zh_capslock_and_shift_emit_uppercase_and_side_recovers_fcitx_channel() {
+        // Bug #1: Caps Lock (`shift == 2`) & one-shot Shift (`shift == 1`) in Chinese mode (`Lang::Zh`)
+        let mut st = clean_dock_state(1472, 920);
+        st.lang = Lang::Zh;
+        st.rebuild_geometry();
+
+        st.last_shift_tap = None;
+        tap_key(&mut st, 0, "sep");
+        tap_key(&mut st, 0, "sep");
+        assert_eq!(st.shift, 2, "double-tap Row-2 lead key in Zh mode (not composing) must engage CapsLock");
+        assert_eq!(st.cap_of("a"), "A");
+        st.outbox.clear();
+        tap_key(&mut st, 0, "a");
+        tap_key(&mut st, 0, "z");
+        let typed: Vec<String> = st
+            .outbox
+            .iter()
+            .filter_map(|a| match a {
+                OutgoingAction::Fcitx(FcitxCmd::TypeKey(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typed, vec!["A", "Z"]);
+
+        // Bug #3: In `KbMode::Side`, after a transient `fcitx_ic_focused = false` during ZUI window
+        // resize, once composition finishes, the next letter MUST re-probe `FcitxCmd::TypeKey`
+        // (`zwp_text_input_v3 -> zui-wm -> BridgeIME`) rather than staying trapped in offline XKB fallback.
+        st.shift = 0;
+        st.prefs.mode = KbMode::Side;
+        st.rebuild_geometry();
+        let _ = st.set_fcitx_ic_focused(false);
+        st.internal_pinyin.clear();
+        st.outbox.clear();
+        let nk = st.keys.iter().find(|k| k.id == "n").unwrap().rect.center();
+        assert!(st.on_touch_down(1, nk.0, nk.1));
+        assert!(st.on_touch_up(1));
+        assert!(st
+            .outbox
+            .iter()
+            .any(|a| matches!(a, OutgoingAction::Fcitx(FcitxCmd::TypeKey(s)) if s == "n")));
+    }
+
+    #[test]
+    fn side_symbols_panel_categories_lock_grid_and_bottom_actions_work() {
+        let mut st = clean_dock_state(1472, 920);
+        st.prefs.mode = KbMode::Side;
+        st.prefs.sym_lock = false;
+        st.rebuild_geometry();
+        st.open_panel(PanelKind::Symbols);
+        assert!(st.is_side_active());
+
+        // Tap category 2 ("网络") in the 4×2 header grid and lock toggle (slot 7)
+        let sg0 = SideSymbolsGeom::compute(&st.metrics, st.sym_cat);
+        let (cx2, cy2) = sg0.cat_rects[2].center();
+        assert!(st.on_touch_down(0, cx2, cy2));
+        assert!(st.on_touch_up(0));
+        assert_eq!(st.sym_cat, 2);
+
+        let (lx, ly) = sg0.cat_rects[7].center();
+        assert!(st.on_touch_down(0, lx, ly));
+        assert!(st.on_touch_up(0));
+        assert!(st.prefs.sym_lock);
+
+        // Tap first symbol cell in category 2 (`https://` / URL prefix, 3-column layout)
+        let sg2 = SideSymbolsGeom::compute(&st.metrics, st.sym_cat);
+        assert_eq!(sg2.cols, 3);
+        st.outbox.clear();
+        let sx = sg2.grid_rect.x + sg2.cw * 0.5;
+        let sy = sg2.grid_rect.y + sg2.ch * 0.5;
+        assert!(st.on_touch_down(0, sx, sy));
+        assert!(st.on_touch_up(0));
+        assert_eq!(st.panel, PanelKind::Symbols, "sym_lock keeps panel open");
+        assert!(!st.outbox.is_empty());
+
+        // Tap bottom Back button (`bot_rects[0]`) -> closes panel
+        let (bx, by) = sg2.bot_rects[0].center();
+        assert!(st.on_touch_down(0, bx, by));
+        assert!(st.on_touch_up(0));
+        assert_eq!(st.panel, PanelKind::None);
     }
 }

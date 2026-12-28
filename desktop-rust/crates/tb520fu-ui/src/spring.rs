@@ -95,16 +95,43 @@ impl Spring1D {
             return changed;
         }
         let dt = dt.clamp(0.0005, 0.05);
-        // Sub-step at <= 4ms so high omega never explodes on a dropped frame
+        let k = self.omega * self.omega;
+
+        // design spec (Ruderman 2020, arXiv:2003.05670v3): For non-underdamped springs (`zeta >= 0.99`),
+        // use the exact closed-form Gaussian solution of `x2' = -k*x1 - (x2^2 / |x1|)*sign(x2)` in the
+        // approaching II/IV quadrants (`x1 * vel < 0`), guaranteeing 0.000000 px overshoot for ANY initial
+        // fling velocity `v0` in O(1) with a single `exp()` and C^inf soft landing.
+        if self.zeta >= 0.99 {
+            let x1 = self.pos - self.target;
+            if x1 * self.vel < 0.0 && x1.abs() > 1e-6 {
+                let alpha = (self.vel / x1).abs();
+                let x1_next = x1 * (-alpha * dt - 0.5 * k * dt * dt).exp();
+                self.vel = -(alpha + k * dt) * x1_next;
+                self.pos = self.target + x1_next;
+                if !self.is_animating() {
+                    self.pos = self.target;
+                    self.vel = 0.0;
+                }
+                return true;
+            }
+        }
+
+        // Sub-step at <= 4ms for receding / stationary start or explicitly underdamped (`zeta < 0.99`) springs.
         let steps = ((dt / 0.004).ceil() as usize).max(1);
         let h = dt / (steps as f32);
-        let k = self.omega * self.omega;
         let c = 2.0 * self.zeta * self.omega;
         for _ in 0..steps {
             let disp = self.pos - self.target;
-            let acc = -k * disp - c * self.vel;
-            self.vel += acc * h;
-            self.pos += self.vel * h;
+            if self.zeta >= 0.99 && disp * self.vel < 0.0 && disp.abs() > 1e-6 {
+                let alpha = (self.vel / disp).abs();
+                let disp_next = disp * (-alpha * h - 0.5 * k * h * h).exp();
+                self.vel = -(alpha + k * h) * disp_next;
+                self.pos = self.target + disp_next;
+            } else {
+                let acc = -k * disp - c * self.vel;
+                self.vel += acc * h;
+                self.pos += self.vel * h;
+            }
         }
         if !self.is_animating() {
             self.pos = self.target;
@@ -211,5 +238,26 @@ mod tests {
         assert_eq!((s.pos, s.target, s.vel), (42.0, 42.0, 0.0));
         assert!(!s.is_animating());
         assert!(!s.step(1.0 / 120.0));
+    }
+
+    #[test]
+    fn g47_ruderman_nonlinear_damping_zero_overshoot_up_to_50000_px_s() {
+        for &v0 in &[0.0_f32, 6_000.0, 10_000.0, 20_000.0, 50_000.0, -10_000.0] {
+            let mut s = Spring1D::new(0.0);
+            s.fling(200.0, v0);
+            let mut ticks = 0usize;
+            while s.step(1.0 / 120.0) {
+                ticks += 1;
+                assert!(ticks < 240, "v0={v0} failed to settle in 240 frames");
+                assert!(
+                    s.pos <= 200.0 + 1e-5,
+                    "v0={v0} overshot target 200.0 at tick {ticks}: pos={}",
+                    s.pos
+                );
+            }
+            assert_eq!(s.pos, 200.0);
+            assert_eq!(s.vel, 0.0);
+            assert!(!s.step(1.0 / 120.0));
+        }
     }
 }

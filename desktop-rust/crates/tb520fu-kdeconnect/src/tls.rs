@@ -101,43 +101,115 @@ impl DeviceIdentityTls {
     }
 }
 
-/// Extracts X.509 Subject `CommonName` (OID `2.5.4.3` = `55 04 03`) from DER bytes.
-pub fn extract_x509_subject_cn(cert_der: &[u8]) -> Option<String> {
-    let (cert_seq, _) = read_der_tlv(cert_der, 0x30)?;
-    let (mut cur, _) = read_der_tlv(cert_seq, 0x30)?;
-    if cur.first().copied() == Some(0xa0) { cur = read_der_tag_val(cur)?.2; }
-    for _ in 0..4 { cur = read_der_tag_val(cur)?.2; }
-    let (mut rdns, _) = read_der_tlv(cur, 0x30)?;
-    while !rdns.is_empty() {
-        let (mut atvs, next_rdns) = read_der_tlv(rdns, 0x31)?;
-        rdns = next_rdns;
-        while !atvs.is_empty() {
-            let (atv, next_atvs) = read_der_tlv(atvs, 0x30)?;
-            atvs = next_atvs;
-            let (oid, val_raw) = read_der_tlv(atv, 0x06)?;
-            if oid == [0x55, 0x04, 0x03] {
-                let (tag, val, _) = read_der_tag_val(val_raw)?;
-                if matches!(tag, 0x0c | 0x13 | 0x16) { return std::str::from_utf8(val).ok().map(str::to_string); }
-            }
-        }
-    }
-    None
+/// Parsed X.509 certificate metadata extracted via standard ASN.1 DER (`yasna`) + `webpki`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedX509Meta {
+    /// Subject CommonName (`2.5.4.3`), present ONLY when the certificate carries at most one CN.
+    pub single_cn: Option<String>,
+    pub not_before_unix: i64,
+    pub not_after_unix: i64,
 }
 
-fn read_der_tag_val(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (&tag, &len0) = (input.first()?, input.get(1)?);
-    let (len, hdr) = if len0 & 0x80 == 0 {
-        (len0 as usize, 2)
+fn read_asn1_time_unix(reader: yasna::BERReader<'_, '_>) -> Result<i64, yasna::ASN1Error> {
+    let tag = reader.lookahead_tag()?;
+    if tag == yasna::tags::TAG_UTCTIME {
+        Ok(reader.read_utctime()?.datetime().unix_timestamp())
+    } else if tag == yasna::tags::TAG_GENERALIZEDTIME {
+        Ok(reader.read_generalized_time()?.datetime().unix_timestamp())
     } else {
-        let n = (len0 & 0x7f) as usize;
-        if n == 0 || n > 4 || input.len() < 2 + n { return None; }
-        (input[2..2 + n].iter().fold(0usize, |a, &b| (a << 8) | b as usize), 2 + n)
-    };
-    (input.len() >= hdr + len).then(|| (tag, &input[hdr..hdr + len], &input[hdr + len..]))
+        Err(yasna::ASN1Error::new(yasna::ASN1ErrorKind::Invalid))
+    }
 }
-fn read_der_tlv(input: &[u8], expected: u8) -> Option<(&[u8], &[u8])> {
-    let (t, v, r) = read_der_tag_val(input)?;
-    (t == expected).then_some((v, r))
+
+/// Strict RFC 5280 ASN.1 DER parser via `yasna` + `rustls-webpki`:
+/// - Validates X.509v3 end-entity DER grammar via `webpki::EndEntityCert::try_from`.
+/// - Extracts `Validity` (`notBefore`, `notAfter`) as exact Unix timestamps.
+/// - Scans `Subject` RDNs and rejects certificates containing multiple `CommonName` attributes (`cn_count > 1`).
+pub fn parse_x509_meta(cert_der: &[u8]) -> Option<ParsedX509Meta> {
+    let ee_der = CertificateDer::from(cert_der);
+    let _ = webpki::EndEntityCert::try_from(&ee_der).ok()?;
+
+    let cn_oid = yasna::models::ObjectIdentifier::from_slice(&[2, 5, 4, 3]);
+    yasna::parse_der(cert_der, |reader| {
+        reader.read_sequence(|cert_r| {
+            let meta = cert_r.next().read_sequence(|tbs_r| {
+                // Optional [0] EXPLICIT Version
+                let _ = tbs_r.read_optional(|r| {
+                    r.read_tagged(yasna::Tag::context(0), |vr| vr.read_i64())
+                })?;
+                // serialNumber, signature, issuer
+                let _ = tbs_r.next().read_der()?;
+                let _ = tbs_r.next().read_der()?;
+                let _ = tbs_r.next().read_der()?;
+                // validity ::= SEQUENCE { notBefore Time, notAfter Time }
+                let (nb, na) = tbs_r.next().read_sequence(|val_r| {
+                    let nb = read_asn1_time_unix(val_r.next())?;
+                    let na = read_asn1_time_unix(val_r.next())?;
+                    Ok((nb, na))
+                })?;
+                // subject ::= SEQUENCE OF RelativeDistinguishedName (SET OF AttributeTypeAndValue)
+                let mut found_cn: Option<String> = None;
+                let mut multi_cn = false;
+                tbs_r.next().read_sequence_of(|rdn_r| {
+                    rdn_r.read_set_of(|atv_r| {
+                        atv_r.read_sequence(|seq_r| {
+                            let oid = seq_r.next().read_oid()?;
+                            let raw_val = seq_r.next().read_der()?;
+                            if oid == cn_oid {
+                                let s = yasna::parse_der(&raw_val, |vr| {
+                                    let t = vr.lookahead_tag()?;
+                                    if t == yasna::tags::TAG_UTF8STRING {
+                                        vr.read_utf8string()
+                                    } else if t == yasna::tags::TAG_PRINTABLESTRING {
+                                        vr.read_printable_string()
+                                    } else if t == yasna::tags::TAG_IA5STRING {
+                                        vr.read_ia5_string()
+                                    } else {
+                                        Err(yasna::ASN1Error::new(yasna::ASN1ErrorKind::Invalid))
+                                    }
+                                })?;
+                                if found_cn.is_some() {
+                                    multi_cn = true;
+                                } else {
+                                    found_cn = Some(s);
+                                }
+                            }
+                            Ok(())
+                        })
+                    })
+                })?;
+                // subjectPublicKeyInfo + optional [1] issuerUniqueID, [2] subjectUniqueID, [3] extensions
+                let _ = tbs_r.next().read_der()?;
+                let _ = tbs_r.read_optional(|r| {
+                    r.read_tagged_implicit(yasna::Tag::context(1), |vr| vr.read_bitvec_bytes())
+                })?;
+                let _ = tbs_r.read_optional(|r| {
+                    r.read_tagged_implicit(yasna::Tag::context(2), |vr| vr.read_bitvec_bytes())
+                })?;
+                let _ = tbs_r.read_optional(|r| {
+                    r.read_tagged(yasna::Tag::context(3), |vr| vr.read_der())
+                })?;
+                if multi_cn {
+                    return Err(yasna::ASN1Error::new(yasna::ASN1ErrorKind::Invalid));
+                }
+                Ok(ParsedX509Meta {
+                    single_cn: found_cn,
+                    not_before_unix: nb,
+                    not_after_unix: na,
+                })
+            })?;
+            // signatureAlgorithm + signatureValue
+            let _ = cert_r.next().read_der()?;
+            let _ = cert_r.next().read_der()?;
+            Ok(meta)
+        })
+    })
+    .ok()
+}
+
+/// Extracts single verified X.509 Subject `CommonName` (`2.5.4.3`) from DER bytes.
+pub fn extract_x509_subject_cn(cert_der: &[u8]) -> Option<String> {
+    parse_x509_meta(cert_der)?.single_cn
 }
 
 #[derive(Debug)]
@@ -149,8 +221,18 @@ struct KdePeerVerifier {
 }
 
 impl KdePeerVerifier {
-    fn check_cert(&self, end: &CertificateDer<'_>) -> Result<(), TlsError> {
-        let (fp, cn) = (sha256_hex(end.as_ref()), extract_x509_subject_cn(end.as_ref()));
+    fn check_cert(&self, end: &CertificateDer<'_>, now: UnixTime) -> Result<(), TlsError> {
+        let meta = parse_x509_meta(end.as_ref())
+            .ok_or_else(|| TlsError::General("invalid X.509 DER or duplicate Subject CN".into()))?;
+        let now_i64 = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+        // Enforce certificate validity window with 300s clock-skew grace.
+        if now_i64.saturating_add(300) < meta.not_before_unix
+            || now_i64.saturating_sub(300) > meta.not_after_unix
+        {
+            return Err(TlsError::General("peer X.509 certificate expired or not yet valid".into()));
+        }
+        let fp = sha256_hex(end.as_ref());
+        let cn = meta.single_cn;
         if self.pinned_sha256_hex.as_ref().is_some_and(|exp| !ct_eq_hex(&fp, exp)) {
             return Err(TlsError::General("peer certificate SHA-256 mismatch".into()));
         }
@@ -164,8 +246,8 @@ impl KdePeerVerifier {
 fn ring_algs() -> WebPkiSupportedAlgorithms { rustls_ring::default_provider().signature_verification_algorithms }
 
 impl ServerCertVerifier for KdePeerVerifier {
-    fn verify_server_cert(&self, end: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, TlsError> {
-        self.check_cert(end).map(|()| ServerCertVerified::assertion())
+    fn verify_server_cert(&self, end: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], now: UnixTime) -> Result<ServerCertVerified, TlsError> {
+        self.check_cert(end, now).map(|()| ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { verify_tls12_signature(m, c, d, &ring_algs()) }
     fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { verify_tls13_signature(m, c, d, &ring_algs()) }
@@ -174,8 +256,8 @@ impl ServerCertVerifier for KdePeerVerifier {
 
 impl ClientCertVerifier for KdePeerVerifier {
     fn root_hint_subjects(&self) -> &[RustlsDn] { &self.roots }
-    fn verify_client_cert(&self, end: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: UnixTime) -> Result<ClientCertVerified, TlsError> {
-        self.check_cert(end).map(|()| ClientCertVerified::assertion())
+    fn verify_client_cert(&self, end: &CertificateDer<'_>, _: &[CertificateDer<'_>], now: UnixTime) -> Result<ClientCertVerified, TlsError> {
+        self.check_cert(end, now).map(|()| ClientCertVerified::assertion())
     }
     fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { verify_tls12_signature(m, c, d, &ring_algs()) }
     fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer<'_>, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, TlsError> { verify_tls13_signature(m, c, d, &ring_algs()) }

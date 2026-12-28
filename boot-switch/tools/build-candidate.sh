@@ -100,8 +100,16 @@ python3 "$MKBOOTIMG" --header_version 4 --kernel "$WORK/combined.Image" \
 # 4. 验签，并确认 AVB 信息除了摘要和盐以外和基准一样。
 "$AVBTOOL" verify_image --image "$IMG_TMP" --key "$KEY"
 info() { "$AVBTOOL" info_image --image "$1" | grep -vE '^\s*(Salt|Digest):'; }
-diff <(info "$BASE") <(info "$IMG_TMP") && echo "AVB 信息与基准一致（摘要和盐除外）"
-cmp -n 4096 "$BASE" "$IMG_TMP" && echo "boot 头与基准一致"
+if ! diff <(info "$BASE") <(info "$IMG_TMP"); then
+	echo "ERROR: AVB 信息与基准不一致（摘要和盐除外）" >&2
+	exit 1
+fi
+echo "AVB 信息与基准一致（摘要和盐除外）"
+if ! cmp -n 4096 "$BASE" "$IMG_TMP"; then
+	echo "ERROR: boot 头与基准不一致" >&2
+	exit 1
+fi
+echo "boot 头与基准一致"
 mv -f "$IMG_TMP" "$IMG"
 ln -sf "$(realpath "$IMG")" "$WORK/boot.img"
 echo "size   $(stat -c %s "$IMG") (expected $BOOT_SIZE)"

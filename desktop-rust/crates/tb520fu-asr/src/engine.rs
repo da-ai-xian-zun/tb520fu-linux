@@ -83,8 +83,8 @@ impl Default for EngineConfig {
             num_threads: 1,
             enable_endpoint: true,
             rule1_min_trailing_silence: 2.4,
-            rule2_min_trailing_silence: 1.2,
-            rule3_min_utterance_length: 20.0,
+            rule2_min_trailing_silence: 0.85,
+            rule3_min_utterance_length: 10.0,
             decoding_method: "greedy_search".to_string(),
         }
     }
@@ -121,6 +121,11 @@ impl AsrEngine {
         let mut sys_cfg = SherpaOnnxOnlineRecognizerConfig::default();
         sys_cfg.feat_config.sample_rate = MODEL_SAMPLE_RATE as i32;
         sys_cfg.model_config.tokens = push_path_cstr(&mut pool, &resolved.tokens)?;
+        let bpe_path = resolved.root_dir.join("bpe.vocab");
+        if bpe_path.is_file() {
+            sys_cfg.model_config.bpe_vocab = push_path_cstr(&mut pool, &bpe_path)?;
+            sys_cfg.model_config.modeling_unit = push_cstr(&mut pool, "cjkchar+bpe")?;
+        }
         sys_cfg.model_config.num_threads = num_threads as i32;
         sys_cfg.model_config.provider = push_cstr(&mut pool, "cpu")?;
         sys_cfg.decoding_method = push_cstr(&mut pool, &config.decoding_method)?;

@@ -11,7 +11,10 @@
 #   0004  softisp Adjust: default gamma/contrast/saturation from the tuning file
 #   0005  software ISP focus figure of merit (centre half, normalised by brightness)
 #   0006  simple: contrast-detect autofocus (continuous by default; auto/manual too)
-# Tuning files: ../tuning/*.yaml -> /opt/libcamera-tb520fu/share/libcamera/ipa/softisp/
+#   0007  simple + softisp: 16x12 AF window grid (AfMetering/AfWindows tap-to-focus) + sensor delays
+#   0008  DebayerEGL: 2D 17x13x4 per-Bayer-phase GPUISP LSC shader (APPLY_LSC_2D)
+# Tuning files: ../tuning-chromatix/*.yaml -> /opt/libcamera-tb520fu/share/libcamera/ipa/softisp/
+#   (pass TUNING_DIR=/path/to/tuning to install the legacy LSC-less ../tuning/*.yaml instead)
 set -e
 LIBCAMERA_REV=08c79822a408ea7dbe43320a8d795d2747ea6d33
 PIPEWIRE_VER=1.6.9-2~bpo13+1
@@ -33,7 +36,14 @@ meson setup builddir libcamera --prefix=$PREFIX --buildtype=release -Dpipelines=
   -Dtest=false -Dtracing=disabled -Dlc-compliance=disabled -Dcam=enabled
 ninja -C builddir
 sudo ninja -C builddir install
-sudo install -m644 "$HERE"/../tuning/*.yaml $PREFIX/share/libcamera/ipa/softisp/
+if [ -z "${TUNING_DIR:-}" ]; then
+  if [ -d "$HERE/../tuning-chromatix" ]; then
+    TUNING_DIR="$HERE/../tuning-chromatix"
+  else
+    TUNING_DIR="$HERE/../tuning"
+  fi
+fi
+sudo install -m644 "$TUNING_DIR"/*.yaml $PREFIX/share/libcamera/ipa/softisp/
 echo $PREFIX/lib | sudo tee /etc/ld.so.conf.d/tb520fu-libcamera.conf >/dev/null
 sudo ldconfig
 

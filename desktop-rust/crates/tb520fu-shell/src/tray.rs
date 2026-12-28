@@ -491,22 +491,29 @@ pub fn parse_menu_children(vals: &[OwnedValue]) -> Vec<MenuNode> {
         .collect()
 }
 
+const SNI_RPC_TIMEOUT: Duration = Duration::from_millis(1500);
+
 async fn fetch_menu(
     conn: &zbus::Connection,
     bus: &str,
     menu_path: &str,
 ) -> Option<Vec<MenuNode>> {
-    let p = zbus::Proxy::new(conn, bus, menu_path, "com.canonical.dbusmenu")
-        .await
-        .ok()?;
-    let _ = p.call_method("AboutToShow", &(0i32)).await;
-    let reply = p
-        .call_method("GetLayout", &(0i32, -1i32, Vec::<String>::new()))
-        .await
-        .ok()?;
-    let (_rev, layout): (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) =
-        reply.body().deserialize().ok()?;
-    Some(parse_menu_children(&layout.2))
+    tokio::time::timeout(SNI_RPC_TIMEOUT, async {
+        let p = zbus::Proxy::new(conn, bus, menu_path, "com.canonical.dbusmenu")
+            .await
+            .ok()?;
+        let _ = p.call_method("AboutToShow", &(0i32)).await;
+        let reply = p
+            .call_method("GetLayout", &(0i32, -1i32, Vec::<String>::new()))
+            .await
+            .ok()?;
+        let (_rev, layout): (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) =
+            reply.body().deserialize().ok()?;
+        Some(parse_menu_children(&layout.2))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 // ---------------- per-item task ----------------
@@ -539,6 +546,17 @@ async fn refresh_item(
     refresh_item_inner(proxy, id, shared, ui, 0).await;
 }
 
+async fn sni_prop_or<T>(proxy: &zbus::Proxy<'_>, prop: &str, default: T) -> T
+where
+    T: TryFrom<OwnedValue>,
+    T::Error: Into<zbus::Error>,
+{
+    match tokio::time::timeout(SNI_RPC_TIMEOUT, proxy.get_property::<T>(prop)).await {
+        Ok(Ok(v)) => v,
+        _ => default,
+    }
+}
+
 async fn refresh_item_inner(
     proxy: &zbus::Proxy<'_>,
     id: &str,
@@ -546,18 +564,17 @@ async fn refresh_item_inner(
     ui: &UiNotifier,
     retry: u8,
 ) {
-    let title: String = proxy.get_property("Title").await.unwrap_or_default();
-    let status: String = proxy
-        .get_property("Status")
-        .await
-        .unwrap_or_else(|_| "Active".into());
-    let icon_name: String = proxy.get_property("IconName").await.unwrap_or_default();
-    let icon_theme_path: String = proxy.get_property("IconThemePath").await.unwrap_or_default();
-    let pix: Vec<(i32, i32, Vec<u8>)> = proxy.get_property("IconPixmap").await.unwrap_or_default();
-    let menu: zbus::zvariant::OwnedObjectPath = proxy
-        .get_property("Menu")
-        .await
-        .unwrap_or_else(|_| zbus::zvariant::ObjectPath::from_str_unchecked("/").into());
+    let title: String = sni_prop_or(proxy, "Title", String::new()).await;
+    let status: String = sni_prop_or(proxy, "Status", "Active".into()).await;
+    let icon_name: String = sni_prop_or(proxy, "IconName", String::new()).await;
+    let icon_theme_path: String = sni_prop_or(proxy, "IconThemePath", String::new()).await;
+    let pix: Vec<(i32, i32, Vec<u8>)> = sni_prop_or(proxy, "IconPixmap", Vec::new()).await;
+    let menu: zbus::zvariant::OwnedObjectPath = sni_prop_or(
+        proxy,
+        "Menu",
+        zbus::zvariant::ObjectPath::from_str_unchecked("/").into(),
+    )
+    .await;
     let new_icon = pixmap_icon(&pix).or_else(|| resolve_tray_icon(&icon_name, &icon_theme_path, id));
     // Icon file not written yet (or IconName still empty right at registration):
     // retry with uncached D-Bus reads instead of stranding a fallback `[C]` badge.
@@ -605,7 +622,8 @@ async fn refresh_item_inner(
 }
 
 async fn item_task(
-    conn: zbus::Connection,
+    rpc_conn: zbus::Connection,
+    sig_conn: zbus::Connection,
     service: String,
     bus: String,
     path: String,
@@ -617,7 +635,7 @@ async fn item_task(
     // Tauri tray-icon) emit `NewIcon` / `NewIconThemePath` rather than
     // `org.freedesktop.DBus.Properties.PropertiesChanged`, so a cached proxy
     // permanently returns the stale initial `IconName`.
-    let Ok(proxy_builder) = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&conn)
+    let Ok(proxy_builder) = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&rpc_conn)
         .destination(bus.as_str())
         .and_then(|b| b.path(path.as_str()))
         .and_then(|b| b.interface("org.kde.StatusNotifierItem"))
@@ -631,15 +649,18 @@ async fn item_task(
     else {
         return;
     };
-    // Streams first: any failure here must leave no stale snapshot behind.
-    let mut item_stream = match signal_stream_async(&conn, &bus, "org.kde.StatusNotifierItem").await {
-        Some(s) => s,
-        None => return,
-    };
-    let mut menu_stream = match signal_stream_async(&conn, &bus, "com.canonical.dbusmenu").await {
-        Some(s) => s,
-        None => return,
-    };
+    // Subscribe all bounded `MessageStream`s on `sig_conn` (never on `rpc_conn`) so
+    // bursty SNI signals can never stall `rpc_conn`'s `SocketReader` during outgoing RPCs.
+    let mut item_stream =
+        match signal_stream_async(&sig_conn, &bus, "org.kde.StatusNotifierItem").await {
+            Some(s) => s,
+            None => return,
+        };
+    let mut menu_stream =
+        match signal_stream_async(&sig_conn, &bus, "com.canonical.dbusmenu").await {
+            Some(s) => s,
+            None => return,
+        };
     let owner_rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender("org.freedesktop.DBus")
@@ -647,7 +668,7 @@ async fn item_task(
         .and_then(|b| b.member("NameOwnerChanged").ok())
         .map(|b| b.build());
     let mut owner_stream = match owner_rule {
-        Some(rule) => match zbus::MessageStream::for_match_rule(rule, &conn, Some(32)).await {
+        Some(rule) => match zbus::MessageStream::for_match_rule(rule, &sig_conn, Some(32)).await {
             Ok(s) => s,
             Err(_) => return,
         },
@@ -664,7 +685,7 @@ async fn item_task(
         sh.item_txs.insert(id.clone(), item_tx);
     }
     refresh_item(&proxy, &id, &shared, &ui).await;
-    emit_watcher_signal(&conn, false, &service).await;
+    emit_watcher_signal(&rpc_conn, false, &service).await;
 
     let mut menu_proxy: Option<zbus::Proxy<'_>> = None;
     let mut menu_path = String::new();
@@ -691,7 +712,7 @@ async fn item_task(
                     let open = shared.lock().unwrap_or_else(|e| e.into_inner())
                         .menu_open.get(&id).copied().unwrap_or(false);
                     if open && !menu_path.is_empty() {
-                        if let Some(nodes) = fetch_menu(&conn, &bus, &menu_path).await {
+                        if let Some(nodes) = fetch_menu(&rpc_conn, &bus, &menu_path).await {
                             ui.send(TrayEvent::Menu { item_id: id.clone(), nodes });
                         }
                     }
@@ -712,30 +733,47 @@ async fn item_task(
                 let Some(c) = c else { break; };
                 match c {
                     ItemCmd::Activate(x, y) => {
-                        let _ = proxy.call_method("Activate", &(x, y)).await;
+                        let _ = tokio::time::timeout(
+                            SNI_RPC_TIMEOUT,
+                            proxy.call_method("Activate", &(x, y)),
+                        )
+                        .await;
                     }
                     ItemCmd::ContextMenu(x, y) => {
-                        let _ = proxy.call_method("ContextMenu", &(x, y)).await;
+                        let _ = tokio::time::timeout(
+                            SNI_RPC_TIMEOUT,
+                            proxy.call_method("ContextMenu", &(x, y)),
+                        )
+                        .await;
                     }
                     ItemCmd::OpenMenu => {
-                        let mp: zbus::zvariant::OwnedObjectPath = match proxy.get_property("Menu").await {
-                            Ok(p) => p,
-                            Err(_) => continue,
+                        let mp: zbus::zvariant::OwnedObjectPath = match tokio::time::timeout(
+                            SNI_RPC_TIMEOUT,
+                            proxy.get_property("Menu"),
+                        )
+                        .await
+                        {
+                            Ok(Ok(p)) => p,
+                            _ => continue,
                         };
                         menu_path = mp.as_str().to_string();
                         if menu_path.is_empty() || menu_path == "/" {
                             ui.send(TrayEvent::MenuClosed { item_id: id.clone() });
                             continue;
                         }
-                        if let Some(nodes) = fetch_menu(&conn, &bus, &menu_path).await {
-                            menu_proxy = zbus::Proxy::new_owned(
-                                conn.clone(),
-                                bus.clone(),
-                                menu_path.clone(),
-                                "com.canonical.dbusmenu".to_string(),
+                        if let Some(nodes) = fetch_menu(&rpc_conn, &bus, &menu_path).await {
+                            menu_proxy = tokio::time::timeout(
+                                SNI_RPC_TIMEOUT,
+                                zbus::Proxy::new_owned(
+                                    rpc_conn.clone(),
+                                    bus.clone(),
+                                    menu_path.clone(),
+                                    "com.canonical.dbusmenu".to_string(),
+                                ),
                             )
                             .await
-                            .ok();
+                            .ok()
+                            .and_then(|r| r.ok());
                             shared.lock().unwrap_or_else(|e| e.into_inner())
                                 .menu_open.insert(id.clone(), true);
                             ui.send(TrayEvent::Menu { item_id: id.clone(), nodes });
@@ -747,8 +785,16 @@ async fn item_task(
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_secs() as u32;
-                            let _ = mp.call_method("Event", &(mid, "clicked", Value::U32(0), ts)).await;
-                            let _ = mp.call_method("Event", &(0i32, "closed", Value::U32(0), ts)).await;
+                            let _ = tokio::time::timeout(
+                                SNI_RPC_TIMEOUT,
+                                mp.call_method("Event", &(mid, "clicked", Value::U32(0), ts)),
+                            )
+                            .await;
+                            let _ = tokio::time::timeout(
+                                SNI_RPC_TIMEOUT,
+                                mp.call_method("Event", &(0i32, "closed", Value::U32(0), ts)),
+                            )
+                            .await;
                         }
                         shared.lock().unwrap_or_else(|e| e.into_inner())
                             .menu_open.insert(id.clone(), false);
@@ -760,7 +806,11 @@ async fn item_task(
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_secs() as u32;
-                            let _ = mp.call_method("Event", &(0i32, "closed", Value::U32(0), ts)).await;
+                            let _ = tokio::time::timeout(
+                                SNI_RPC_TIMEOUT,
+                                mp.call_method("Event", &(0i32, "closed", Value::U32(0), ts)),
+                            )
+                            .await;
                         }
                         shared.lock().unwrap_or_else(|e| e.into_inner())
                             .menu_open.insert(id.clone(), false);
@@ -782,7 +832,7 @@ async fn item_task(
         sh.item_txs.remove(&id);
         sh.menu_open.remove(&id);
     }
-    emit_watcher_signal(&conn, true, &service).await;
+    emit_watcher_signal(&rpc_conn, true, &service).await;
     ui.items(&shared);
     ui.send(TrayEvent::MenuClosed { item_id: id });
 }
@@ -812,6 +862,12 @@ pub fn spawn_tray_bridge(
             rt.block_on(local.run_until(async move {
                 let Ok(conn) = zbus::Connection::session().await else {
                     return;
+                };
+                // Dedicated signal-only session bus connection so bounded SNI/dbusmenu
+                // `MessageStream`s never stall `conn`'s `SocketReader` during outgoing RPCs.
+                let sig_conn = match zbus::connection::Builder::session() {
+                    Ok(b) => b.build().await.unwrap_or_else(|_| conn.clone()),
+                    Err(_) => conn.clone(),
                 };
                 let shared = Arc::new(Mutex::new(Shared::default()));
                 let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
@@ -855,7 +911,11 @@ pub fn spawn_tray_bridge(
                             match j {
                                 Some(Job::Add { service, bus, path }) => {
                                     tokio::task::spawn_local(item_task(
-                                        conn.clone(), service, bus, path,
+                                        conn.clone(),
+                                        sig_conn.clone(),
+                                        service,
+                                        bus,
+                                        path,
                                         shared.clone(),
                                         UiNotifier { tx: ui.tx.clone(), wakeup_fd: ui.wakeup_fd },
                                     ));

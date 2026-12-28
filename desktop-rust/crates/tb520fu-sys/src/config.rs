@@ -13,7 +13,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
@@ -26,7 +27,7 @@ use crate::power_idle::{self, IdleConfig};
 pub const TOPBAR_EXCLUSIVE_PX: f64 = 36.0;
 pub const NIRI_GAPS_PX: f64 = 12.0;
 
-pub const ALL_CC_TILE_IDS: [&str; 22] = [
+pub const ALL_CC_TILE_IDS: [&str; 24] = [
     "auto_rotate",
     "auto_brightness",
     "keep_awake",
@@ -35,7 +36,7 @@ pub const ALL_CC_TILE_IDS: [&str; 22] = [
     "dnd",
     "torch",
     "virtual_keyboard",
-    "standby_display",
+    "live_captions",
     "night_light",
     "reading_mode",
     "dark_mode",
@@ -48,6 +49,8 @@ pub const ALL_CC_TILE_IDS: [&str; 22] = [
     "pen_orb",
     "pen_corners",
     "clipboard",
+    "link_edge_lock",
+    "ext_display",
     "lock_screen",
 ];
 
@@ -62,175 +65,8 @@ pub const DEFAULT_CC_TILES: [&str; 8] = [
     "virtual_keyboard",
 ];
 
-pub const DEFAULT_COMMENTED_TOML: &str = r#"# TB520FU 桌面统一配置文件 (`~/.config/tb520fu/config.toml`)
-# 直接编辑并保存此文件后，顶栏/控制中心 (`tb520fu-shell`)、屏幕键盘 (`tb520fu-osk`)、
-# 系统设置 (`tb520fu-settings`) 及 Niri 合成器会自动热重载生效。
-
-[appearance]
-# 界面外观: "glass-light" | "glass-dark" | "solid-light" | "solid-dark"
-skin = "glass-light"
-# 主题强调色: "blue" | "indigo" | "teal" | "amber" | "rose" | "emerald"
-accent = "blue"
-# 壁纸预设 ("stock" | "warm" | "aurora" | "nebula" | "snow") 或本地图片路径
-wallpaper = "stock"
-
-[display]
-# 内屏显示缩放倍率: 1.5 | 1.75 | 2.0 | 2.25
-scale = 2.0
-# 内屏 HDR 高动态范围 (Panel EDR + KTZ8866 HBM)
-hdr = true
-# HDR 峰值亮度目标 (cd/m², 650..=950)
-hdr_peak_nits = 900
-# 高刷新率 (true = 120Hz 动态 120/30 无缝调速, false = 锁 60Hz)
-high_refresh = true
-# 自动旋转屏幕
-auto_rotate = true
-# 护眼模式
-night_light = false
-# 阅读模式
-reading_mode = false
-# 外接显示器配置 (留空表示自动)
-ext_name = ""
-ext_enabled = true
-ext_mode = ""
-# 外接显示器排列方向: "left" | "above" | "right"
-ext_position = "right"
-
-[window]
-# 分栏宽度档位百分比 (2..=5 档, 范围 20..=100)
-width_presets = [33, 50, 67, 100]
-# 窗口等比缩放: 扣除 36px 顶栏高度后保持原生 16:10 屏幕比例，其余档位同步缩放
-aspect_locked_presets = true
-# 单列/聚焦列对齐方式: "never" (默认靠左) | "on-overflow" (溢出居中) | "always" (始终居中)
-center_focused_column = "never"
-# 应用菜单默认启动模式: "new-col" | "stack" | "new-ws"
-launch_mode = "new-col"
-
-[control_center]
-# 下拉控制中心已启用磁贴顺序 (也可在下拉控制中心点右上角「编辑」自由增删排序)
-# 全部可用 ID:
-#   "auto_rotate", "auto_brightness", "keep_awake", "high_refresh",
-#   "bypass_power", "dnd", "torch", "virtual_keyboard", "standby_display",
-#   "night_light", "reading_mode", "dark_mode", "hdr", "aspect_scale",
-#   "mute", "screenshot_annot", "quick_note", "pen_orb", "pen_corners",
-#   "clipboard", "lock_screen"
-tiles = [
-    "auto_rotate",
-    "auto_brightness",
-    "keep_awake",
-    "high_refresh",
-    "bypass_power",
-    "dnd",
-    "torch",
-    "virtual_keyboard",
-]
-# 应用抽屉常用列表 (Desktop ID)
-favorites = [
-    "fyi.tb520fu.Settings",
-    "foot",
-    "firefox",
-    "chromium",
-    "org.gnome.Nautilus",
-    "mpv",
-    "code",
-]
-
-[power]
-# 性能模式: "power-saver" (省电) | "balanced" (均衡) | "performance" (性能)
-profile = "balanced"
-# 屏幕常亮开关
-keep_awake = false
-# 屏幕常亮持久记忆 (true = 锁屏/重启后仍保留常亮状态; false = 锁屏或重启后自动关闭)
-keep_awake_persist = true
-# 插电待机显示
-standby_companion = true
-# 空闲自动锁屏秒数 (-1 = 永不, 60, 120, 300, 600)
-lock_secs = 600
-# 锁屏后自动休眠秒数 (0 = 不自动休眠, 300, 600, 1800)
-suspend_secs = 0
-
-[hardware]
-# 自动调节屏幕亮度
-autobright = true
-# 充电保护上限百分比 (90 = 旁路直供保护, 100 = 充满)
-charge_limit = 90
-
-[notifications]
-dnd = false
-dnd_fullscreen = true
-dnd_schedule_enabled = false
-dnd_start = "23:00"
-dnd_end = "07:30"
-# 锁屏通知显示: "full" | "redact" | "hide"
-lock_notif_mode = "full"
-# 横幅停留时长 (毫秒): 3000 | 4200 | 8000
-banner_timeout_ms = 4200
-seen_apps = ["系统通知", "日历"]
-muted_apps = []
-
-[input]
-tp_tap = true
-tp_natural_scroll = true
-tp_speed_pct = 55
-kb_caps_ctrl = false
-# 输入法切换快捷键: "ctrl-space" | "shift-l" | "super-space"
-ime_trigger = "ctrl-space"
-pen_corners = false
-pen_orb = false
-
-[osk]
-auto_popup = true
-# 键盘布局形态: "dock" | "split" | "float"
-mode = "dock"
-height_scale = 1.0
-sound_on = true
-# 按键音色: "std" | "soft" | "mech"
-sound = "std"
-sound_volume = 5
-haptic_level = 3
-bubble = true
-flick = true
-cursor_swipe = true
-tap_glow = true
-sym_lock = false
-float_x = 560
-float_y = 360
-pinned = []
-recent_emoji = []
-"#;
-
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn default_true() -> bool {
-    true
-}
-fn default_skin() -> String {
-    "glass-light".into()
-}
-fn default_accent() -> String {
-    "blue".into()
-}
-fn default_wallpaper() -> String {
-    "stock".into()
-}
-fn default_scale() -> f64 {
-    2.0
-}
-fn default_hdr_peak() -> u16 {
-    900
-}
-fn default_ext_pos() -> String {
-    "right".into()
-}
-fn default_width_presets() -> Vec<u8> {
-    vec![33, 50, 67, 100]
-}
-fn default_center_col() -> String {
-    "never".into()
-}
-fn default_launch_mode() -> String {
-    "new-col".into()
-}
 /// `#RGB`, `#RRGGBB` or `#RRGGBBAA` (niri color syntax).
 pub fn is_hex_color(s: &str) -> bool {
     let Some(hex) = s.strip_prefix('#') else {
@@ -239,201 +75,21 @@ pub fn is_hex_color(s: &str) -> bool {
     matches!(hex.len(), 3 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn default_gaps() -> u16 {
-    12
-}
-fn default_corner_radius() -> u16 {
-    8
-}
-fn default_border_width() -> u16 {
-    2
-}
-fn default_border_color() -> String {
-    "#3b82f6".into()
-}
-fn default_animation_speed() -> f32 {
-    1.0
-}
-fn default_font_scale() -> f32 {
-    1.0
-}
-fn default_cc_tiles() -> Vec<String> {
-    DEFAULT_CC_TILES.iter().map(|&s| s.to_string()).collect()
-}
-fn default_favorites() -> Vec<String> {
-    vec![
-        "fyi.tb520fu.Settings".into(),
-        "foot".into(),
-        "firefox".into(),
-        "chromium".into(),
-        "org.gnome.Nautilus".into(),
-        "mpv".into(),
-        "code".into(),
-    ]
-}
-fn default_lock_secs() -> i32 {
-    600
-}
-fn default_charge_limit() -> u8 {
-    90
-}
-fn default_dnd_start() -> String {
-    "23:00".into()
-}
-fn default_dnd_end() -> String {
-    "07:30".into()
-}
-fn default_lock_notif_mode() -> String {
-    "full".into()
-}
-fn default_banner_timeout_ms() -> u32 {
-    4200
-}
-fn default_seen_apps() -> Vec<String> {
-    vec!["系统通知".into(), "日历".into()]
-}
-fn default_tp_speed() -> u8 {
-    55
-}
-fn default_ime_trigger() -> String {
-    "ctrl-space".into()
-}
-fn default_osk_mode() -> String {
-    "dock".into()
-}
-fn default_height_scale() -> f32 {
-    1.0
-}
-fn default_osk_sound() -> String {
-    "std".into()
-}
-fn default_sound_vol() -> u8 {
-    5
-}
-fn default_haptic_level() -> u8 {
-    3
-}
-fn default_float_x() -> i32 {
-    560
-}
-fn default_float_y() -> i32 {
-    360
-}
+/// Selectable magnetic pen-slot removal actions (id, 中文标签).
+pub const PEN_SLOT_ACTIONS: &[(&str, &str)] = &[
+    ("none", "无动作"),
+    ("quick_note", "快速便签"),
+    ("pen_orb", "悬浮笔工具环"),
+];
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AppearanceSection {
-    #[serde(default = "default_skin")]
-    pub skin: String,
-    #[serde(default = "default_accent")]
-    pub accent: String,
-    #[serde(default = "default_wallpaper")]
-    pub wallpaper: String,
-    /// Shell-wide font scale multiplier (0.8..=1.4).
-    #[serde(default = "default_font_scale")]
-    pub font_scale: f32,
-}
-
-impl Default for AppearanceSection {
-    fn default() -> Self {
-        Self {
-            skin: default_skin(),
-            accent: default_accent(),
-            wallpaper: default_wallpaper(),
-            font_scale: default_font_scale(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DisplaySection {
-    #[serde(default = "default_scale")]
-    pub scale: f64,
-    #[serde(default = "default_true")]
-    pub hdr: bool,
-    #[serde(default = "default_hdr_peak")]
-    pub hdr_peak_nits: u16,
-    #[serde(default = "default_true")]
-    pub high_refresh: bool,
-    #[serde(default = "default_true")]
-    pub auto_rotate: bool,
-    #[serde(default)]
-    pub night_light: bool,
-    #[serde(default)]
-    pub reading_mode: bool,
-    #[serde(default)]
-    pub ext_name: String,
-    #[serde(default = "default_true")]
-    pub ext_enabled: bool,
-    #[serde(default)]
-    pub ext_mode: String,
-    #[serde(default = "default_ext_pos")]
-    pub ext_position: String,
-}
-
-impl Default for DisplaySection {
-    fn default() -> Self {
-        Self {
-            scale: default_scale(),
-            hdr: true,
-            hdr_peak_nits: default_hdr_peak(),
-            high_refresh: true,
-            auto_rotate: true,
-            night_light: false,
-            reading_mode: false,
-            ext_name: String::new(),
-            ext_enabled: true,
-            ext_mode: String::new(),
-            ext_position: default_ext_pos(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WindowSection {
-    #[serde(default = "default_width_presets")]
-    pub width_presets: Vec<u8>,
-    #[serde(default = "default_true")]
-    pub aspect_locked_presets: bool,
-    #[serde(default = "default_center_col")]
-    pub center_focused_column: String,
-    #[serde(default = "default_launch_mode")]
-    pub launch_mode: String,
-    /// Tiling gap in logical px (`layout { gaps }`), 0..=64.
-    #[serde(default = "default_gaps")]
-    pub gaps: u16,
-    /// Global window corner radius (`window-rule { geometry-corner-radius }`), 0..=48.
-    #[serde(default = "default_corner_radius")]
-    pub corner_radius: u16,
-    /// Focus ring on/off (off renders `focus-ring { width 0 }`).
-    #[serde(default = "default_true")]
-    pub focus_ring: bool,
-    /// Focus ring width in logical px, 0..=12.
-    #[serde(default = "default_border_width")]
-    pub border_width: u16,
-    /// Focus ring active color, `#RGB` / `#RRGGBB` / `#RRGGBBAA`.
-    #[serde(default = "default_border_color")]
-    pub border_color: String,
-    /// Animation speed multiplier (0.25..=3.0); rendered as `animations { slowdown 1/x }`.
-    #[serde(default = "default_animation_speed")]
-    pub animation_speed: f32,
-}
-
-impl Default for WindowSection {
-    fn default() -> Self {
-        Self {
-            width_presets: default_width_presets(),
-            aspect_locked_presets: true,
-            center_focused_column: default_center_col(),
-            launch_mode: default_launch_mode(),
-            gaps: default_gaps(),
-            corner_radius: default_corner_radius(),
-            focus_ring: true,
-            border_width: default_border_width(),
-            border_color: default_border_color(),
-            animation_speed: default_animation_speed(),
-        }
-    }
-}
+/// Selectable bottom-corner gesture actions (id, 中文标签).
+pub const CORNER_ACTIONS: &[(&str, &str)] = &[
+    ("none", "无动作"),
+    ("quick_note", "快速便签"),
+    ("screenshot_annot", "截屏批注"),
+    ("console", "三列控制台"),
+    ("control_center", "控制中心"),
+];
 
 /// One managed Niri key binding. The whole `binds {}` block is rendered into the
 /// managed fragment from this catalog; `config.toml [shortcuts]` stores only overrides.
@@ -482,12 +138,10 @@ pub const SHORTCUT_CATALOG: &[ShortcutDef] = &[
     ShortcutDef { id: "preset_width", label: "切换列宽预设", default_combo: "Mod+R", props: "", overlay_title: "", body: "switch-preset-column-width;" },
     ShortcutDef { id: "center_col", label: "居中列", default_combo: "Mod+C", props: "", overlay_title: "", body: "center-column;" },
     ShortcutDef { id: "floating", label: "切换浮动窗口", default_combo: "Mod+V", props: "", overlay_title: "", body: "toggle-window-floating;" },
-    ShortcutDef { id: "consume_left", label: "并入 / 移出左侧", default_combo: "Mod+BracketLeft", props: "", overlay_title: "", body: "consume-or-expel-window-left;" },
-    ShortcutDef { id: "consume_right", label: "并入 / 移出右侧", default_combo: "Mod+BracketRight", props: "", overlay_title: "", body: "consume-or-expel-window-right;" },
     ShortcutDef { id: "focus_left", label: "聚焦左列", default_combo: "Mod+Left", props: "", overlay_title: "", body: "focus-column-left;" },
     ShortcutDef { id: "focus_right", label: "聚焦右列", default_combo: "Mod+Right", props: "", overlay_title: "", body: "focus-column-right;" },
-    ShortcutDef { id: "focus_down", label: "聚焦下方窗口 / 工作区", default_combo: "Mod+Down", props: "", overlay_title: "", body: "focus-window-or-workspace-down;" },
-    ShortcutDef { id: "focus_up", label: "聚焦上方窗口 / 工作区", default_combo: "Mod+Up", props: "", overlay_title: "", body: "focus-window-or-workspace-up;" },
+    ShortcutDef { id: "focus_down", label: "聚焦下方工作区", default_combo: "Mod+Down", props: "", overlay_title: "", body: "focus-workspace-down;" },
+    ShortcutDef { id: "focus_up", label: "聚焦上方工作区", default_combo: "Mod+Up", props: "", overlay_title: "", body: "focus-workspace-up;" },
     ShortcutDef { id: "move_left", label: "左移列", default_combo: "Mod+Ctrl+Left", props: "", overlay_title: "", body: "move-column-left;" },
     ShortcutDef { id: "move_right", label: "右移列", default_combo: "Mod+Ctrl+Right", props: "", overlay_title: "", body: "move-column-right;" },
     ShortcutDef { id: "move_ws_down", label: "移到下方工作区", default_combo: "Mod+Ctrl+Down", props: "", overlay_title: "", body: "move-window-to-workspace-down;" },
@@ -555,300 +209,481 @@ pub fn is_valid_combo(s: &str) -> bool {
     true
 }
 
-/// Top-bar status cluster visibility switches.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TopbarSection {
-    pub show_power_w: bool,
-    pub show_netspeed: bool,
-    pub show_seconds: bool,
-    pub show_battery_pct: bool,
-    /// Collapse SNI tray icons behind a single expander chip.
-    pub tray_collapse: bool,
+/// Static a-priori field metadata derived from the Free-Applicative schema tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigFieldMeta {
+    pub section: &'static str,
+    pub key: &'static str,
+    pub ty: &'static str,
+    pub comment: &'static str,
 }
 
-impl Default for TopbarSection {
-    fn default() -> Self {
-        Self {
-            show_power_w: true,
-            show_netspeed: false,
-            show_seconds: false,
-            show_battery_pct: true,
-            tray_collapse: false,
+trait TomlFieldCodec: Sized {
+    fn put_toml(&self, tbl: &mut Table, key: &str);
+    fn to_json_val(&self) -> serde_json::Value;
+    fn assign_json_val(&mut self, val: &serde_json::Value) -> bool;
+}
+
+impl TomlFieldCodec for bool {
+    fn put_toml(&self, tbl: &mut Table, key: &str) {
+        tbl[key] = toml_edit::value(*self);
+    }
+    fn to_json_val(&self) -> serde_json::Value {
+        serde_json::Value::Bool(*self)
+    }
+    fn assign_json_val(&mut self, val: &serde_json::Value) -> bool {
+        let Some(b) = val.as_bool() else { return false };
+        *self = b;
+        true
+    }
+}
+impl TomlFieldCodec for u8 {
+    fn put_toml(&self, tbl: &mut Table, key: &str) {
+        tbl[key] = toml_edit::value(*self as i64);
+    }
+    fn to_json_val(&self) -> serde_json::Value {
+        serde_json::json!(*self)
+    }
+    fn assign_json_val(&mut self, val: &serde_json::Value) -> bool {
+        let Some(n) = val.as_u64().and_then(|x| u8::try_from(x).ok()) else {
+            return false;
+        };
+        *self = n;
+        true
+    }
+}
+impl TomlFieldCodec for u16 {
+    fn put_toml(&self, tbl: &mut Table, key: &str) {
+        tbl[key] = toml_edit::value(*self as i64);
+    }
+    fn to_json_val(&self) -> serde_json::Value {
+        serde_json::json!(*self)
+    }
+    fn assign_json_val(&mut self, val: &serde_json::Value) -> bool {
+        let Some(n) = val.as_u64().and_then(|x| u16::try_from(x).ok()) else {
+            return false;
+        };
+        *self = n;
+        true
+    }
+}
+impl TomlFieldCodec for u32 {
+    fn put_toml(&self, tbl: &mut Table, key: &str) {
+        tbl[key] = toml_edit::value(*self as i64);
+    }
+    fn to_json_val(&self) -> serde_json::Value {
+        serde_json::json!(*self)
+    }
+    fn assign_json_val(&mut self, val: &serde_json::Value) -> bool {
+        let Some(n) = val.as_u64().and_then(|x| u32::try_from(x).ok()) else {
+            return false;
+        };
+        *self = n;
+        true
+    }
+}
+impl TomlFieldCodec for i32 {
+    fn put_toml(&self, tbl: &mut Table, key: &str) {
+        tbl[key] = toml_edit::value(*self as i64);
+    }
+    fn to_json_val(&self) -> serde_json::Value {
+        serde_json::json!(*self)
+    }
+    fn assign_json_val(&mut self, val: &serde_json::Value) -> bool {
+        let Some(n) = val.as_i64().and_then(|x| i32::try_from(x).ok()) else {
+            return false;
+        };
+        *self = n;
+        true
+    }
+}
+impl TomlFieldCodec for f32 {
+    fn put_toml(&self, tbl: &mut Table, key: &str) {
+        let v = format!("{self}").parse::<f64>().unwrap_or(*self as f64);
+        tbl[key] = toml_edit::value(v);
+    }
+    fn to_json_val(&self) -> serde_json::Value {
+        serde_json::json!(*self)
+    }
+    fn assign_json_val(&mut self, val: &serde_json::Value) -> bool {
+        let Some(n) = val.as_f64() else { return false };
+        if !n.is_finite() {
+            return false;
         }
+        *self = n as f32;
+        true
+    }
+}
+impl TomlFieldCodec for f64 {
+    fn put_toml(&self, tbl: &mut Table, key: &str) {
+        tbl[key] = toml_edit::value(*self);
+    }
+    fn to_json_val(&self) -> serde_json::Value {
+        serde_json::json!(*self)
+    }
+    fn assign_json_val(&mut self, val: &serde_json::Value) -> bool {
+        let Some(n) = val.as_f64() else { return false };
+        if !n.is_finite() {
+            return false;
+        }
+        *self = n;
+        true
+    }
+}
+impl TomlFieldCodec for String {
+    fn put_toml(&self, tbl: &mut Table, key: &str) {
+        tbl[key] = toml_edit::value(self.as_str());
+    }
+    fn to_json_val(&self) -> serde_json::Value {
+        serde_json::Value::String(self.clone())
+    }
+    fn assign_json_val(&mut self, val: &serde_json::Value) -> bool {
+        let Some(s) = val.as_str() else { return false };
+        *self = s.to_string();
+        true
+    }
+}
+impl TomlFieldCodec for Vec<u8> {
+    fn put_toml(&self, tbl: &mut Table, key: &str) {
+        let mut arr = Array::new();
+        for &n in self {
+            arr.push(n as i64);
+        }
+        tbl[key] = Item::Value(TomlValue::Array(arr));
+    }
+    fn to_json_val(&self) -> serde_json::Value {
+        serde_json::json!(self)
+    }
+    fn assign_json_val(&mut self, val: &serde_json::Value) -> bool {
+        let Some(arr) = val.as_array() else { return false };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(n) = item.as_u64().and_then(|x| u8::try_from(x).ok()) else {
+                return false;
+            };
+            out.push(n);
+        }
+        *self = out;
+        true
+    }
+}
+impl TomlFieldCodec for Vec<String> {
+    fn put_toml(&self, tbl: &mut Table, key: &str) {
+        let mut arr = Array::new();
+        for s in self {
+            arr.push(s.as_str());
+        }
+        tbl[key] = Item::Value(TomlValue::Array(arr));
+    }
+    fn to_json_val(&self) -> serde_json::Value {
+        serde_json::json!(self)
+    }
+    fn assign_json_val(&mut self, val: &serde_json::Value) -> bool {
+        let Some(arr) = val.as_array() else { return false };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(s) = item.as_str() else { return false };
+            out.push(s.to_string());
+        }
+        *self = out;
+        true
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ControlCenterSection {
-    #[serde(default = "default_cc_tiles")]
-    pub tiles: Vec<String>,
-    #[serde(default = "default_favorites")]
-    pub favorites: Vec<String>,
+/// Declarative Free-Applicative schema: a single static specification generates
+/// every section struct, `Default`, `toml_edit` serializer, commented default TOML, and `CONFIG_SCHEMA`
+/// metadata table—making field drift across defaults, comments, and disk persistence unrepresentable.
+macro_rules! define_config_schema {
+    ($(
+        [$sec:ident : $SecTy:ident] {
+            $(
+                $(#[$doc_comment:literal])?
+                $field:ident : $fty:ty = $def:expr
+            ),+ $(,)?
+        }
+    )+) => {
+        $(
+            #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+            #[serde(default)]
+            pub struct $SecTy {
+                $(pub $field: $fty,)+
+            }
+
+            impl Default for $SecTy {
+                fn default() -> Self {
+                    Self {
+                        $($field: $def,)+
+                    }
+                }
+            }
+        )+
+
+        #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+        #[serde(default)]
+        pub struct UnifiedConfig {
+            $(pub $sec: $SecTy,)+
+            pub shortcuts: ShortcutsSection,
+        }
+
+        pub const CONFIG_SCHEMA: &[ConfigFieldMeta] = &[
+            $($(
+                ConfigFieldMeta {
+                    section: stringify!($sec),
+                    key: stringify!($field),
+                    ty: stringify!($fty),
+                    comment: define_config_schema!(@doc $($doc_comment)?),
+                },
+            )+)+
+        ];
+
+        fn sync_schema_fields_to_doc(cfg: &UnifiedConfig, doc: &mut DocumentMut) {
+            $(
+                {
+                    let t = ensure_table(doc, stringify!($sec));
+                    $(TomlFieldCodec::put_toml(&cfg.$sec.$field, t, stringify!($field));)+
+                }
+            )+
+        }
+
+        impl UnifiedConfig {
+            /// Read any schema-declared field by `(section, key)` directly from `define_config_schema!`.
+            pub fn get_schema_field_json(&self, section: &str, key: &str) -> Option<serde_json::Value> {
+                match (section, key) {
+                    $($(
+                        (stringify!($sec), stringify!($field)) => {
+                            Some(TomlFieldCodec::to_json_val(&self.$sec.$field))
+                        }
+                    )+)+
+                    _ => None,
+                }
+            }
+
+            /// Update any schema-declared field by `(section, key)` with full `normalize()` invariants.
+            pub fn set_schema_field_json(
+                &mut self,
+                section: &str,
+                key: &str,
+                val: &serde_json::Value,
+            ) -> bool {
+                let ok = match (section, key) {
+                    $($(
+                        (stringify!($sec), stringify!($field)) => {
+                            TomlFieldCodec::assign_json_val(&mut self.$sec.$field, val)
+                        }
+                    )+)+
+                    _ => false,
+                };
+                if ok {
+                    self.normalize();
+                }
+                ok
+            }
+        }
+    };
+    (@doc $lit:literal) => { $lit };
+    (@doc) => { "" };
 }
 
-impl Default for ControlCenterSection {
-    fn default() -> Self {
-        Self {
-            tiles: default_cc_tiles(),
-            favorites: default_favorites(),
-        }
+define_config_schema! {
+    [appearance : AppearanceSection] {
+        #["界面外观: \"glass-light\" | \"glass-dark\" | \"solid-light\" | \"solid-dark\""]
+        skin: String = "glass-light".into(),
+        #["主题强调色: \"blue\" | \"indigo\" | \"teal\" | \"amber\" | \"rose\" | \"emerald\""]
+        accent: String = "blue".into(),
+        #["壁纸预设 (\"stock\" | \"warm\" | \"aurora\" | \"nebula\" | \"snow\") 或本地图片路径"]
+        wallpaper: String = "stock".into(),
+        #["全局字体缩放倍率 (0.8..=1.4)"]
+        font_scale: f32 = 1.0,
+    }
+    [display : DisplaySection] {
+        #["内屏显示缩放倍率: 1.5 | 1.75 | 2.0 | 2.25"]
+        scale: f64 = 2.0,
+        #["内屏 HDR 高动态范围 (Panel EDR + KTZ8866 HBM)"]
+        hdr: bool = true,
+        #["HDR 峰值亮度目标 (cd/m², 650..=950)"]
+        hdr_peak_nits: u16 = 900,
+        #["高刷新率 (true = 120Hz 动态 120/30 无缝调速, false = 锁 60Hz)"]
+        high_refresh: bool = true,
+        #["自动旋转屏幕"]
+        auto_rotate: bool = true,
+        #["护眼模式"]
+        night_light: bool = false,
+        #["阅读模式"]
+        reading_mode: bool = false,
+        #["外接显示器配置 (留空表示自动)"]
+        ext_name: String = String::new(),
+        ext_enabled: bool = true,
+        ext_mode: String = String::new(),
+        #["外接显示器排列方向: \"left\" | \"above\" | \"right\""]
+        ext_position: String = "right".into(),
+    }
+    [window : WindowSection] {
+        #["分栏宽度档位百分比 (2..=5 档, 范围 20..=100)"]
+        width_presets: Vec<u8> = vec![33, 50, 67, 100],
+        #["窗口等比缩放: 扣除 36px 顶栏高度后保持原生 16:10 屏幕比例，其余档位同步缩放"]
+        aspect_locked_presets: bool = true,
+        #["单列/聚焦列对齐方式: \"never\" (默认靠左) | \"on-overflow\" (溢出居中) | \"always\" (始终居中)"]
+        center_focused_column: String = "never".into(),
+        #["应用菜单默认启动模式: \"new-col\" | \"new-ws\""]
+        launch_mode: String = "new-col".into(),
+        #["平铺窗口间距 (0..=64 px；默认 0 px 紧贴无白缝)"]
+        gaps: u16 = 0,
+        #["外圈贴边无缝模式: true = 上下左右贴紧顶栏与屏幕边缘 0px，仅窗口之间保留 gaps 分割线与 16:10 等比余量"]
+        outer_flush: bool = true,
+        #["窗口圆角半径 (0..=48 px；贴边模式下默认 0 直角严丝合缝并跳过合成器圆角裁剪)"]
+        corner_radius: u16 = 0,
+        #["聚焦边框开关与宽度/颜色 (gaps=0 无缝模式下自动渲染为窗口内嵌 border)"]
+        focus_ring: bool = true,
+        border_width: u16 = 1,
+        border_color: String = "#3b82f6".into(),
+        #["动画速度倍率 (0.25..=3.0)"]
+        animation_speed: f32 = 1.0,
+    }
+    [control_center : ControlCenterSection] {
+        #["下拉控制中心已启用磁贴顺序 (也可在下拉控制中心点右上角「编辑」自由增删排序)"]
+        tiles: Vec<String> = DEFAULT_CC_TILES.iter().map(|&s| s.to_string()).collect(),
+        #["应用抽屉常用列表 (Desktop ID)"]
+        favorites: Vec<String> = vec![
+            "fyi.tb520fu.Settings".into(),
+            "foot".into(),
+            "firefox".into(),
+            "chromium".into(),
+            "org.gnome.Nautilus".into(),
+            "mpv".into(),
+            "code".into(),
+        ],
+    }
+    [power : PowerSection] {
+        #["性能模式: \"power-saver\" (省电) | \"balanced\" (均衡) | \"performance\" (性能)"]
+        profile: String = "balanced".into(),
+        #["屏幕常亮开关"]
+        keep_awake: bool = false,
+        #["屏幕常亮持久记忆 (true = 锁屏/重启后仍保留常亮状态; false = 锁屏或重启后自动关闭)"]
+        keep_awake_persist: bool = true,
+        #["空闲自动锁屏秒数 (-1 = 永不, 60, 120, 300, 600)"]
+        lock_secs: i32 = 600,
+        #["锁屏后自动休眠秒数 (0 = 不自动休眠, 300, 600, 1800)"]
+        suspend_secs: i32 = 0,
+    }
+    [hardware : HardwareSection] {
+        #["自动调节屏幕亮度"]
+        autobright: bool = true,
+        #["充电保护上限百分比 (90 = 旁路直供保护, 100 = 充满)"]
+        charge_limit: u8 = 90,
+    }
+    [notifications : NotificationsSection] {
+        dnd: bool = false,
+        dnd_fullscreen: bool = true,
+        dnd_schedule_enabled: bool = false,
+        dnd_start: String = "23:00".into(),
+        dnd_end: String = "07:30".into(),
+        #["锁屏通知显示: \"full\" | \"redact\" | \"hide\""]
+        lock_notif_mode: String = "full".into(),
+        #["横幅停留时长 (毫秒): 3000 | 4200 | 8000"]
+        banner_timeout_ms: u32 = 4200,
+        seen_apps: Vec<String> = vec!["系统通知".into(), "日历".into()],
+        muted_apps: Vec<String> = Vec::new(),
+    }
+    [input : InputSection] {
+        tp_tap: bool = true,
+        tp_natural_scroll: bool = true,
+        tp_speed_pct: u8 = 55,
+        kb_caps_ctrl: bool = false,
+        #["输入法切换快捷键: \"ctrl-space\" | \"shift-l\" | \"super-space\""]
+        ime_trigger: String = "ctrl-space".into(),
+        pen_corners: bool = false,
+        pen_orb: bool = false,
+        #["笔从磁吸槽取下时的动作: \"none\" | \"quick_note\" | \"pen_orb\""]
+        pen_slot_action: String = "none".into(),
+        #["左下角/右下角上滑动作 ID"]
+        corner_left: String = "quick_note".into(),
+        corner_right: String = "screenshot_annot".into(),
+    }
+    [osk : OskSection] {
+        #["软键盘形态记忆: \"dock\" | \"side\" | \"split\" | \"float\"（平板态恢复用户选定形态，吸附实体键盘自动收起）"]
+        mode: String = "dock".into(),
+        #["键盘高度缩放倍率 (0.75..=1.35)"]
+        height_scale: f32 = 1.0,
+        sound_on: bool = true,
+        #["按键音色: \"std\" | \"soft\" | \"mech\""]
+        sound: String = "std".into(),
+        sound_volume: u8 = 5,
+        haptic_level: u8 = 3,
+        bubble: bool = true,
+        flick: bool = true,
+        cursor_swipe: bool = true,
+        tap_glow: bool = true,
+        sym_lock: bool = false,
+        float_x: i32 = 560,
+        float_y: i32 = 360,
+        pinned: Vec<String> = Vec::new(),
+        recent_emoji: Vec<String> = Vec::new(),
+    }
+    [topbar : TopbarSection] {
+        #["顶栏状态信息显隐与托盘收纳"]
+        show_power_w: bool = true,
+        show_netspeed: bool = false,
+        show_seconds: bool = false,
+        show_battery_pct: bool = true,
+        tray_collapse: bool = false,
     }
 }
 
-fn default_power_profile() -> String {
-    "balanced".into()
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PowerSection {
-    #[serde(default = "default_power_profile")]
-    pub profile: String,
-    #[serde(default)]
-    pub keep_awake: bool,
-    #[serde(default = "default_true")]
-    pub keep_awake_persist: bool,
-    #[serde(default = "default_true")]
-    pub standby_companion: bool,
-    #[serde(default = "default_lock_secs")]
-    pub lock_secs: i32,
-    #[serde(default)]
-    pub suspend_secs: i32,
-}
-
-impl Default for PowerSection {
-    fn default() -> Self {
-        Self {
-            profile: default_power_profile(),
-            keep_awake: false,
-            keep_awake_persist: true,
-            standby_companion: true,
-            lock_secs: default_lock_secs(),
-            suspend_secs: 0,
+/// Fold `CONFIG_SCHEMA` + `UnifiedConfig::default()` + `ALL_CC_TILE_IDS` into the canonical
+/// commented TOML document (zero hand-maintained duplicate TOML literals).
+pub fn render_default_commented_toml() -> String {
+    let mut doc = DocumentMut::new();
+    doc.decor_mut().set_prefix(
+        "# TB520FU 桌面统一配置文件 (`~/.config/tb520fu/config.toml`)\n\
+         # 直接编辑并保存此文件后，顶栏/控制中心 (`tb520fu-shell`)、屏幕键盘 (`tb520fu-osk`)、\n\
+         # 系统设置 (`tb520fu-settings`) 及 Niri 合成器会自动热重载生效。\n\n",
+    );
+    let def = UnifiedConfig::default();
+    sync_struct_to_doc(&def, &mut doc);
+    let all_tiles_doc = format!("全部可用 ID: {}", ALL_CC_TILE_IDS.join(", "));
+    for meta in CONFIG_SCHEMA {
+        if meta.comment.is_empty() {
+            continue;
+        }
+        if let Some(tbl) = doc.get_mut(meta.section).and_then(Item::as_table_mut) {
+            if let Some(mut k) = tbl.key_mut(meta.key) {
+                let prefix = if meta.section == "control_center" && meta.key == "tiles" {
+                    format!("# {}\n# {}\n", meta.comment, all_tiles_doc)
+                } else {
+                    format!("# {}\n", meta.comment)
+                };
+                k.leaf_decor_mut().set_prefix(prefix);
+            }
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HardwareSection {
-    #[serde(default = "default_true")]
-    pub autobright: bool,
-    #[serde(default = "default_charge_limit")]
-    pub charge_limit: u8,
-}
-
-impl Default for HardwareSection {
-    fn default() -> Self {
-        Self {
-            autobright: true,
-            charge_limit: default_charge_limit(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct NotificationsSection {
-    #[serde(default)]
-    pub dnd: bool,
-    #[serde(default = "default_true")]
-    pub dnd_fullscreen: bool,
-    #[serde(default)]
-    pub dnd_schedule_enabled: bool,
-    #[serde(default = "default_dnd_start")]
-    pub dnd_start: String,
-    #[serde(default = "default_dnd_end")]
-    pub dnd_end: String,
-    #[serde(default = "default_lock_notif_mode")]
-    pub lock_notif_mode: String,
-    #[serde(default = "default_banner_timeout_ms")]
-    pub banner_timeout_ms: u32,
-    #[serde(default = "default_seen_apps")]
-    pub seen_apps: Vec<String>,
-    #[serde(default)]
-    pub muted_apps: Vec<String>,
-}
-
-impl Default for NotificationsSection {
-    fn default() -> Self {
-        Self {
-            dnd: false,
-            dnd_fullscreen: true,
-            dnd_schedule_enabled: false,
-            dnd_start: default_dnd_start(),
-            dnd_end: default_dnd_end(),
-            lock_notif_mode: default_lock_notif_mode(),
-            banner_timeout_ms: default_banner_timeout_ms(),
-            seen_apps: default_seen_apps(),
-            muted_apps: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct InputSection {
-    #[serde(default = "default_true")]
-    pub tp_tap: bool,
-    #[serde(default = "default_true")]
-    pub tp_natural_scroll: bool,
-    #[serde(default = "default_tp_speed")]
-    pub tp_speed_pct: u8,
-    #[serde(default)]
-    pub kb_caps_ctrl: bool,
-    #[serde(default = "default_ime_trigger")]
-    pub ime_trigger: String,
-    #[serde(default)]
-    pub pen_corners: bool,
-    #[serde(default)]
-    pub pen_orb: bool,
-    /// Bottom-left corner swipe-up action id (see `CORNER_ACTIONS`).
-    #[serde(default = "default_corner_left")]
-    pub corner_left: String,
-    /// Bottom-right corner swipe-up action id.
-    #[serde(default = "default_corner_right")]
-    pub corner_right: String,
-}
-
-fn default_corner_left() -> String {
-    "quick_note".into()
-}
-fn default_corner_right() -> String {
-    "screenshot_annot".into()
-}
-
-/// Selectable bottom-corner gesture actions (id, 中文标签).
-pub const CORNER_ACTIONS: &[(&str, &str)] = &[
-    ("none", "无动作"),
-    ("quick_note", "快速便签"),
-    ("screenshot_annot", "截屏批注"),
-    ("console", "三列控制台"),
-    ("control_center", "控制中心"),
-];
-
-impl Default for InputSection {
-    fn default() -> Self {
-        Self {
-            tp_tap: true,
-            tp_natural_scroll: true,
-            tp_speed_pct: default_tp_speed(),
-            kb_caps_ctrl: false,
-            ime_trigger: default_ime_trigger(),
-            pen_corners: false,
-            pen_orb: false,
-            corner_left: default_corner_left(),
-            corner_right: default_corner_right(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OskSection {
-    #[serde(default = "default_true")]
-    pub auto_popup: bool,
-    #[serde(default = "default_osk_mode")]
-    pub mode: String,
-    #[serde(default = "default_height_scale")]
-    pub height_scale: f32,
-    #[serde(default = "default_true")]
-    pub sound_on: bool,
-    #[serde(default = "default_osk_sound")]
-    pub sound: String,
-    #[serde(default = "default_sound_vol")]
-    pub sound_volume: u8,
-    #[serde(default = "default_haptic_level")]
-    pub haptic_level: u8,
-    #[serde(default = "default_true")]
-    pub bubble: bool,
-    #[serde(default = "default_true")]
-    pub flick: bool,
-    #[serde(default = "default_true")]
-    pub cursor_swipe: bool,
-    #[serde(default = "default_true")]
-    pub tap_glow: bool,
-    #[serde(default)]
-    pub sym_lock: bool,
-    #[serde(default = "default_float_x")]
-    pub float_x: i32,
-    #[serde(default = "default_float_y")]
-    pub float_y: i32,
-    #[serde(default)]
-    pub pinned: Vec<String>,
-    #[serde(default)]
-    pub recent_emoji: Vec<String>,
-}
-
-impl Default for OskSection {
-    fn default() -> Self {
-        Self {
-            auto_popup: true,
-            mode: default_osk_mode(),
-            height_scale: default_height_scale(),
-            sound_on: true,
-            sound: default_osk_sound(),
-            sound_volume: default_sound_vol(),
-            haptic_level: default_haptic_level(),
-            bubble: true,
-            flick: true,
-            cursor_swipe: true,
-            tap_glow: true,
-            sym_lock: false,
-            float_x: default_float_x(),
-            float_y: default_float_y(),
-            pinned: Vec::new(),
-            recent_emoji: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct UnifiedConfig {
-    #[serde(default)]
-    pub appearance: AppearanceSection,
-    #[serde(default)]
-    pub display: DisplaySection,
-    #[serde(default)]
-    pub window: WindowSection,
-    #[serde(default)]
-    pub control_center: ControlCenterSection,
-    #[serde(default)]
-    pub power: PowerSection,
-    #[serde(default)]
-    pub hardware: HardwareSection,
-    #[serde(default)]
-    pub notifications: NotificationsSection,
-    #[serde(default)]
-    pub input: InputSection,
-    #[serde(default)]
-    pub osk: OskSection,
-    #[serde(default)]
-    pub topbar: TopbarSection,
-    #[serde(default)]
-    pub shortcuts: ShortcutsSection,
+    doc.to_string()
 }
 
 impl UnifiedConfig {
     pub fn normalize(&mut self) {
+        let def = Self::default();
         if !matches!(
             self.appearance.skin.as_str(),
             "glass-light" | "glass-dark" | "solid-light" | "solid-dark"
         ) {
-            self.appearance.skin = default_skin();
+            self.appearance.skin = def.appearance.skin;
         }
         if !crate::shell_prefs::ACCENT_IDS.contains(&self.appearance.accent.as_str()) {
-            self.appearance.accent = default_accent();
+            self.appearance.accent = def.appearance.accent;
         }
         if self.appearance.wallpaper.trim().is_empty() {
-            self.appearance.wallpaper = default_wallpaper();
+            self.appearance.wallpaper = def.appearance.wallpaper;
         }
 
         let raw_scale = if self.display.scale.is_finite() {
             self.display.scale
         } else {
-            default_scale()
+            def.display.scale
         };
         self.display.scale = raw_scale.clamp(1.0, 3.0);
         self.display.hdr_peak_nits = self.display.hdr_peak_nits.clamp(650, 950);
         if !matches!(self.display.ext_position.as_str(), "left" | "above" | "right") {
-            self.display.ext_position = default_ext_pos();
+            self.display.ext_position = def.display.ext_position;
         }
 
         self.window.width_presets = normalize_width_presets(&self.window.width_presets);
@@ -856,9 +691,9 @@ impl UnifiedConfig {
             normalize_center_col(&self.window.center_focused_column).to_string();
         if !matches!(
             self.window.launch_mode.as_str(),
-            "new-col" | "stack" | "new-ws"
+            "new-col" | "new-ws"
         ) {
-            self.window.launch_mode = default_launch_mode();
+            self.window.launch_mode = def.window.launch_mode;
         }
         self.window.gaps = self.window.gaps.min(64);
         self.window.corner_radius = self.window.corner_radius.min(48);
@@ -866,26 +701,29 @@ impl UnifiedConfig {
         let raw_anim = if self.window.animation_speed.is_finite() {
             self.window.animation_speed
         } else {
-            default_animation_speed()
+            def.window.animation_speed
         };
         self.window.animation_speed = raw_anim.clamp(0.25, 3.0);
         if !is_hex_color(&self.window.border_color) {
-            self.window.border_color = default_border_color();
+            self.window.border_color = def.window.border_color;
         }
         let raw_font = if self.appearance.font_scale.is_finite() {
             self.appearance.font_scale
         } else {
-            default_font_scale()
+            def.appearance.font_scale
         };
         self.appearance.font_scale = raw_font.clamp(0.8, 1.4);
         self.shortcuts.overrides.retain(|k, v| {
             SHORTCUT_CATALOG.iter().any(|d| d.id == k) && (v.is_empty() || is_valid_combo(v))
         });
         if !CORNER_ACTIONS.iter().any(|&(id, _)| id == self.input.corner_left) {
-            self.input.corner_left = default_corner_left();
+            self.input.corner_left = def.input.corner_left;
         }
         if !CORNER_ACTIONS.iter().any(|&(id, _)| id == self.input.corner_right) {
-            self.input.corner_right = default_corner_right();
+            self.input.corner_right = def.input.corner_right;
+        }
+        if !PEN_SLOT_ACTIONS.iter().any(|&(id, _)| id == self.input.pen_slot_action) {
+            self.input.pen_slot_action = def.input.pen_slot_action;
         }
 
         self.control_center.tiles = normalize_cc_tiles(&self.control_center.tiles);
@@ -902,7 +740,7 @@ impl UnifiedConfig {
             self.notifications.lock_notif_mode.as_str(),
             "full" | "redact" | "hide"
         ) {
-            self.notifications.lock_notif_mode = default_lock_notif_mode();
+            self.notifications.lock_notif_mode = def.notifications.lock_notif_mode;
         }
         self.notifications.banner_timeout_ms =
             self.notifications.banner_timeout_ms.clamp(1500, 15000);
@@ -912,22 +750,18 @@ impl UnifiedConfig {
             self.input.ime_trigger.as_str(),
             "ctrl-space" | "shift-l" | "super-space"
         ) {
-            self.input.ime_trigger = default_ime_trigger();
+            self.input.ime_trigger = def.input.ime_trigger;
         }
 
-        self.osk.mode = match self.osk.mode.to_ascii_lowercase().as_str() {
-            "split" => "split".into(),
-            "float" => "float".into(),
-            _ => "dock".into(),
-        };
+        self.osk.mode = normalize_osk_mode(&self.osk.mode).into();
         let raw_hscale = if self.osk.height_scale.is_finite() {
             self.osk.height_scale
         } else {
-            default_height_scale()
+            def.osk.height_scale
         };
         self.osk.height_scale = raw_hscale.clamp(0.75, 1.35);
         if !matches!(self.osk.sound.as_str(), "std" | "soft" | "mech") {
-            self.osk.sound = default_osk_sound();
+            self.osk.sound = def.osk.sound;
         }
         self.osk.sound_volume = self.osk.sound_volume.min(10);
         self.osk.haptic_level = self.osk.haptic_level.min(5);
@@ -959,6 +793,7 @@ impl UnifiedConfig {
             aspect_locked_presets: self.window.aspect_locked_presets,
             center_focused_column: self.window.center_focused_column.clone(),
             gaps: self.window.gaps,
+            outer_flush: self.window.outer_flush,
             corner_radius: self.window.corner_radius,
             focus_ring: self.window.focus_ring,
             border_width: self.window.border_width,
@@ -990,6 +825,108 @@ impl UnifiedConfig {
             _ => "ctrl-space".into(),
         };
     }
+
+    pub fn is_light_skin(&self) -> bool {
+        matches!(self.appearance.skin.as_str(), "glass-light" | "solid-light")
+    }
+
+    pub fn accent_idx(&self) -> usize {
+        crate::shell_prefs::ACCENT_IDS
+            .iter()
+            .position(|&id| id == self.appearance.accent.trim())
+            .unwrap_or(0)
+    }
+
+    pub fn presets_csv(&self) -> String {
+        self.window
+            .width_presets
+            .iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    pub fn is_app_muted(&self, app_name: &str) -> bool {
+        let target = app_name.trim();
+        !target.is_empty()
+            && self
+                .notifications
+                .muted_apps
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(target) || m == target)
+    }
+
+    pub fn osk_sound_idx(&self) -> usize {
+        crate::osk_ime::OSK_SOUND_IDS
+            .iter()
+            .position(|&s| s == self.osk.sound.trim())
+            .unwrap_or(0)
+    }
+
+    /// Record a notification sender into `notifications.seen_apps` (32-entry FIFO cap).
+    /// Returns `true` if `seen_apps` changed and should be persisted.
+    pub fn record_seen_notif_app(&mut self, app_name: &str) -> bool {
+        let clean = app_name.trim();
+        if clean.is_empty() || clean.len() > 96 {
+            return false;
+        }
+        if self
+            .notifications
+            .seen_apps
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(clean) || a == clean)
+        {
+            return false;
+        }
+        if self.notifications.seen_apps.len() >= 32 {
+            let drop_n = self.notifications.seen_apps.len() + 1 - 32;
+            self.notifications.seen_apps.drain(0..drop_n);
+        }
+        self.notifications.seen_apps.push(clean.to_string());
+        true
+    }
+
+    /// Determine whether a popup banner should be suppressed given DND, schedule, fullscreen,
+    /// per-app mute list, and notification urgency (`2` = Critical bypasses DND/fullscreen).
+    pub fn should_suppress_banner(
+        &self,
+        app_name: &str,
+        urgency: u8,
+        fullscreen_active: bool,
+        now_mins: u16,
+    ) -> bool {
+        if self.is_app_muted(app_name) {
+            return true;
+        }
+        if urgency >= 2 {
+            return false;
+        }
+        if self.notifications.dnd {
+            return true;
+        }
+        if self.notifications.dnd_fullscreen && fullscreen_active {
+            return true;
+        }
+        if self.notifications.dnd_schedule_enabled
+            && crate::shell_prefs::is_hm_in_window(
+                now_mins,
+                &self.notifications.dnd_start,
+                &self.notifications.dnd_end,
+            )
+        {
+            return true;
+        }
+        false
+    }
+}
+
+pub fn normalize_osk_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "side" => "side",
+        "split" => "split",
+        "float" => "float",
+        _ => "dock",
+    }
 }
 
 pub fn normalize_width_presets(raw: &[u8]) -> Vec<u8> {
@@ -998,7 +935,7 @@ pub fn normalize_width_presets(raw: &[u8]) -> Vec<u8> {
     out.dedup();
     out.truncate(5);
     if out.len() < 2 {
-        default_width_presets()
+        WindowSection::default().width_presets
     } else {
         out
     }
@@ -1021,23 +958,44 @@ pub fn normalize_cc_tiles(raw: &[String]) -> Vec<String> {
         }
     }
     if out.is_empty() {
-        default_cc_tiles()
+        ControlCenterSection::default().tiles
     } else {
         out
     }
 }
 
 /// 口径 A: Scale factor `k` (`0.5..=1.0`) so a `100%` column's net window content box
-/// (`W_tile x H_tile`, after subtracting `36px` TopBar and `2*12px` Niri gaps) preserves
+/// (`W_tile x H_tile`, after subtracting `36px` TopBar and Niri gaps/struts) preserves
 /// exact native screen aspect ratio (`sw / sh`), and multi-column splits (`50%+50%`, `33%+67%`)
 /// including inter-column gaps sum to the exact same `W_tile,100` width.
-pub fn aspect_preset_scale_factor(sw: f64, sh: f64) -> f64 {
+///
+/// Matches Niri `layout/scrolling.rs` (`compute_working_area` + `resolve_preset_size`) verbatim:
+/// - When `outer_flush == true`, negative `struts = -gaps` expand `working_area` by `+2*gaps`
+///   on each axis so outer edges sit `0 px` flush against TopBar/screen bezels while inner
+///   inter-window dividers remain `gaps` px (`w_tile(prop) = (sw + gaps) * prop - gaps`).
+/// - When `outer_flush == false`, `working_area` is `(sw, sh - 36)` (`w_tile(prop) = (sw - gaps) * prop - gaps`).
+pub fn aspect_preset_scale_factor_with_gaps(
+    sw: f64,
+    sh: f64,
+    gaps: u16,
+    outer_flush: bool,
+) -> f64 {
     if sw <= 200.0 || sh <= 200.0 {
         return 1.0;
     }
-    let h_tile_usable = (sh - TOPBAR_EXCLUSIVE_PX - 2.0 * NIRI_GAPS_PX).max(80.0);
+    let g = (gaps.min(64)) as f64;
+    let (working_w, working_h) = if outer_flush {
+        (sw + 2.0 * g, (sh - TOPBAR_EXCLUSIVE_PX) + 2.0 * g)
+    } else {
+        (sw, sh - TOPBAR_EXCLUSIVE_PX)
+    };
+    let h_tile_usable = (working_h - 2.0 * g).max(80.0);
     let w_tile_100 = h_tile_usable * (sw / sh);
-    ((w_tile_100 + NIRI_GAPS_PX) / (sw - NIRI_GAPS_PX).max(1.0)).clamp(0.5, 1.0)
+    ((w_tile_100 + g) / (working_w - g).max(1.0)).clamp(0.5, 1.0)
+}
+
+pub fn aspect_preset_scale_factor(sw: f64, sh: f64) -> f64 {
+    aspect_preset_scale_factor_with_gaps(sw, sh, NIRI_GAPS_PX as u16, false)
 }
 
 pub fn base_pct_to_proportion_100(pct: u8) -> f64 {
@@ -1048,14 +1006,33 @@ pub fn base_pct_to_proportion_100(pct: u8) -> f64 {
     }
 }
 
-pub fn effective_preset_pct(pct: u8, aspect_locked: bool, sw: f64, sh: f64) -> f64 {
+pub fn effective_preset_pct_with_gaps(
+    pct: u8,
+    aspect_locked: bool,
+    sw: f64,
+    sh: f64,
+    gaps: u16,
+    outer_flush: bool,
+) -> f64 {
     let base = base_pct_to_proportion_100(pct);
     let k = if aspect_locked {
-        aspect_preset_scale_factor(sw, sh)
+        aspect_preset_scale_factor_with_gaps(sw, sh, gaps, outer_flush)
     } else {
         1.0
     };
     (base * k).clamp(18.0, 100.0)
+}
+
+pub fn effective_preset_pct(pct: u8, aspect_locked: bool, sw: f64, sh: f64) -> f64 {
+    effective_preset_pct_with_gaps(pct, aspect_locked, sw, sh, NIRI_GAPS_PX as u16, false)
+}
+
+/// Exact inverse of Niri's `resolve_preset_size`: converts a live `tile_width` back into
+/// Niri's `ColumnWidth::Proportion` (`0.15..=1.0`), accounting for `gaps` and `outer_flush` (`struts = -gaps`).
+pub fn tile_width_to_proportion(tile_w: f64, sw: f64, gaps: u16, outer_flush: bool) -> f64 {
+    let g = (gaps.min(64)) as f64;
+    let working_w = if outer_flush { sw + 2.0 * g } else { sw };
+    ((tile_w + g) / (working_w - g).max(1.0)).clamp(0.15, 1.0)
 }
 
 fn home_dir() -> PathBuf {
@@ -1203,9 +1180,6 @@ fn migrate_from_legacy_dir(tb_dir: &Path, cfg: &mut UnifiedConfig) {
             if let Some(b) = v.get("high_refresh_144").and_then(|x| x.as_bool()) {
                 cfg.display.high_refresh = b;
             }
-            if let Some(b) = v.get("standby_companion").and_then(|x| x.as_bool()) {
-                cfg.power.standby_companion = b;
-            }
             if let Some(b) = v.get("dnd").and_then(|x| x.as_bool()) {
                 cfg.notifications.dnd = b;
             }
@@ -1244,6 +1218,9 @@ fn migrate_from_legacy_dir(tb_dir: &Path, cfg: &mut UnifiedConfig) {
             }
             if let Some(b) = v.get("pen_orb").and_then(|x| x.as_bool()) {
                 cfg.input.pen_orb = b;
+            }
+            if let Some(s) = v.get("pen_slot_action").and_then(|x| x.as_str()) {
+                cfg.input.pen_slot_action = s.to_string();
             }
             if let Some(s) = v.get("launch_mode").and_then(|x| x.as_str()) {
                 cfg.window.launch_mode = s.to_string();
@@ -1319,11 +1296,8 @@ fn migrate_from_legacy_dir(tb_dir: &Path, cfg: &mut UnifiedConfig) {
     // 4. Legacy `osk.json` + `~/.config/fcitx5/config`
     if let Ok(raw) = fs::read_to_string(tb_dir.join("osk.json")) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(b) = v.get("auto_popup").and_then(|x| x.as_bool()) {
-                cfg.osk.auto_popup = b;
-            }
-            if let Some(s) = v.get("mode").and_then(|x| x.as_str()) {
-                cfg.osk.mode = s.to_ascii_lowercase();
+            if let Some(m) = v.get("mode").and_then(|x| x.as_str()) {
+                cfg.osk.mode = normalize_osk_mode(m).into();
             }
             if let Some(h) = v.get("hadj").and_then(|x| x.as_f64()) {
                 cfg.osk.height_scale = h as f32;
@@ -1400,109 +1374,29 @@ fn ensure_table<'a>(doc: &'a mut DocumentMut, section: &str) -> &'a mut Table {
         .expect("section was just inserted as Table")
 }
 
-fn set_str_arr(tbl: &mut Table, key: &str, items: &[String]) {
-    let mut arr = Array::new();
-    for s in items {
-        arr.push(s.as_str());
-    }
-    tbl[key] = Item::Value(TomlValue::Array(arr));
-}
-
-fn set_u8_arr(tbl: &mut Table, key: &str, items: &[u8]) {
-    let mut arr = Array::new();
-    for &n in items {
-        arr.push(n as i64);
-    }
-    tbl[key] = Item::Value(TomlValue::Array(arr));
-}
-
 fn sync_struct_to_doc(cfg: &UnifiedConfig, doc: &mut DocumentMut) {
-    {
-        let t = ensure_table(doc, "appearance");
-        t["skin"] = toml_edit::value(cfg.appearance.skin.as_str());
-        t["accent"] = toml_edit::value(cfg.appearance.accent.as_str());
-        t["wallpaper"] = toml_edit::value(cfg.appearance.wallpaper.as_str());
+    // Strip retired V1 sections/keys if editing an older config.toml in place.
+    doc.remove("standby");
+    if let Some(p_tbl) = doc.get_mut("power").and_then(Item::as_table_mut) {
+        p_tbl.remove("standby_companion");
     }
-    {
-        let t = ensure_table(doc, "display");
-        t["scale"] = toml_edit::value(cfg.display.scale);
-        t["hdr"] = toml_edit::value(cfg.display.hdr);
-        t["hdr_peak_nits"] = toml_edit::value(cfg.display.hdr_peak_nits as i64);
-        t["high_refresh"] = toml_edit::value(cfg.display.high_refresh);
-        t["auto_rotate"] = toml_edit::value(cfg.display.auto_rotate);
-        t["night_light"] = toml_edit::value(cfg.display.night_light);
-        t["reading_mode"] = toml_edit::value(cfg.display.reading_mode);
-        t["ext_name"] = toml_edit::value(cfg.display.ext_name.as_str());
-        t["ext_enabled"] = toml_edit::value(cfg.display.ext_enabled);
-        t["ext_mode"] = toml_edit::value(cfg.display.ext_mode.as_str());
-        t["ext_position"] = toml_edit::value(cfg.display.ext_position.as_str());
+    if let Some(o_tbl) = doc.get_mut("osk").and_then(Item::as_table_mut) {
+        o_tbl.remove("auto_popup");
     }
-    {
-        let t = ensure_table(doc, "window");
-        set_u8_arr(t, "width_presets", &cfg.window.width_presets);
-        t["aspect_locked_presets"] = toml_edit::value(cfg.window.aspect_locked_presets);
-        t["center_focused_column"] = toml_edit::value(cfg.window.center_focused_column.as_str());
-        t["launch_mode"] = toml_edit::value(cfg.window.launch_mode.as_str());
-    }
-    {
-        let t = ensure_table(doc, "control_center");
-        set_str_arr(t, "tiles", &cfg.control_center.tiles);
-        set_str_arr(t, "favorites", &cfg.control_center.favorites);
-    }
-    {
-        let t = ensure_table(doc, "power");
-        t["profile"] = toml_edit::value(cfg.power.profile.as_str());
-        t["keep_awake"] = toml_edit::value(cfg.power.keep_awake);
-        t["keep_awake_persist"] = toml_edit::value(cfg.power.keep_awake_persist);
-        t["standby_companion"] = toml_edit::value(cfg.power.standby_companion);
-        t["lock_secs"] = toml_edit::value(cfg.power.lock_secs as i64);
-        t["suspend_secs"] = toml_edit::value(cfg.power.suspend_secs as i64);
-    }
-    {
-        let t = ensure_table(doc, "hardware");
-        t["autobright"] = toml_edit::value(cfg.hardware.autobright);
-        t["charge_limit"] = toml_edit::value(cfg.hardware.charge_limit as i64);
-    }
-    {
-        let t = ensure_table(doc, "notifications");
-        t["dnd"] = toml_edit::value(cfg.notifications.dnd);
-        t["dnd_fullscreen"] = toml_edit::value(cfg.notifications.dnd_fullscreen);
-        t["dnd_schedule_enabled"] = toml_edit::value(cfg.notifications.dnd_schedule_enabled);
-        t["dnd_start"] = toml_edit::value(cfg.notifications.dnd_start.as_str());
-        t["dnd_end"] = toml_edit::value(cfg.notifications.dnd_end.as_str());
-        t["lock_notif_mode"] = toml_edit::value(cfg.notifications.lock_notif_mode.as_str());
-        t["banner_timeout_ms"] = toml_edit::value(cfg.notifications.banner_timeout_ms as i64);
-        set_str_arr(t, "seen_apps", &cfg.notifications.seen_apps);
-        set_str_arr(t, "muted_apps", &cfg.notifications.muted_apps);
-    }
-    {
-        let t = ensure_table(doc, "input");
-        t["tp_tap"] = toml_edit::value(cfg.input.tp_tap);
-        t["tp_natural_scroll"] = toml_edit::value(cfg.input.tp_natural_scroll);
-        t["tp_speed_pct"] = toml_edit::value(cfg.input.tp_speed_pct as i64);
-        t["kb_caps_ctrl"] = toml_edit::value(cfg.input.kb_caps_ctrl);
-        t["ime_trigger"] = toml_edit::value(cfg.input.ime_trigger.as_str());
-        t["pen_corners"] = toml_edit::value(cfg.input.pen_corners);
-        t["pen_orb"] = toml_edit::value(cfg.input.pen_orb);
-    }
-    {
-        let t = ensure_table(doc, "osk");
-        t["auto_popup"] = toml_edit::value(cfg.osk.auto_popup);
-        t["mode"] = toml_edit::value(cfg.osk.mode.as_str());
-        t["height_scale"] = toml_edit::value(cfg.osk.height_scale as f64);
-        t["sound_on"] = toml_edit::value(cfg.osk.sound_on);
-        t["sound"] = toml_edit::value(cfg.osk.sound.as_str());
-        t["sound_volume"] = toml_edit::value(cfg.osk.sound_volume as i64);
-        t["haptic_level"] = toml_edit::value(cfg.osk.haptic_level as i64);
-        t["bubble"] = toml_edit::value(cfg.osk.bubble);
-        t["flick"] = toml_edit::value(cfg.osk.flick);
-        t["cursor_swipe"] = toml_edit::value(cfg.osk.cursor_swipe);
-        t["tap_glow"] = toml_edit::value(cfg.osk.tap_glow);
-        t["sym_lock"] = toml_edit::value(cfg.osk.sym_lock);
-        t["float_x"] = toml_edit::value(cfg.osk.float_x as i64);
-        t["float_y"] = toml_edit::value(cfg.osk.float_y as i64);
-        set_str_arr(t, "pinned", &cfg.osk.pinned);
-        set_str_arr(t, "recent_emoji", &cfg.osk.recent_emoji);
+    sync_schema_fields_to_doc(cfg, doc);
+    if !cfg.shortcuts.overrides.is_empty() || doc.contains_table("shortcuts") {
+        let s_tbl = ensure_table(doc, "shortcuts");
+        if !s_tbl.contains_table("overrides") {
+            s_tbl["overrides"] = Item::Table(Table::new());
+        }
+        if let Some(ov_tbl) = s_tbl["overrides"].as_table_mut() {
+            ov_tbl.clear();
+            let mut sorted: Vec<(&String, &String)> = cfg.shortcuts.overrides.iter().collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            for (k, v) in sorted {
+                ov_tbl[k.as_str()] = toml_edit::value(v.as_str());
+            }
+        }
     }
 }
 
@@ -1526,7 +1420,7 @@ fn atomic_write_str(path: &Path, text: &str) -> Result<(), String> {
 }
 
 fn write_commented_config_unlocked(path: &Path, cfg: &UnifiedConfig) -> Result<(), String> {
-    let mut doc: DocumentMut = DEFAULT_COMMENTED_TOML
+    let mut doc: DocumentMut = render_default_commented_toml()
         .parse()
         .map_err(|e: toml_edit::TomlError| e.to_string())?;
     let mut clean = cfg.clone();
@@ -1535,13 +1429,198 @@ fn write_commented_config_unlocked(path: &Path, cfg: &UnifiedConfig) -> Result<(
     atomic_write_str(path, &doc.to_string())
 }
 
+fn snapshot_path_for_target(path: &Path) -> PathBuf {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.toml");
+    match path.parent() {
+        Some(dir) => dir.join(format!("{fname}.snapshot.bak")),
+        None => PathBuf::from(format!("{fname}.snapshot.bak")),
+    }
+}
+
+fn save_snapshot_unlocked(path: &Path, existing_raw: &str) {
+    if parse_config_str(existing_raw).is_ok() {
+        let _ = atomic_write_str(&snapshot_path_for_target(path), existing_raw);
+    }
+}
+
+pub fn has_config_snapshot_at(path: &Path) -> bool {
+    fs::read_to_string(snapshot_path_for_target(path))
+        .ok()
+        .and_then(|r| parse_config_str(&r).ok())
+        .is_some()
+}
+
+pub fn has_config_snapshot() -> bool {
+    has_config_snapshot_at(&config_path())
+}
+
+/// One-click atomic rollback to the last verified configuration snapshot.
+pub fn rollback_config_at(path: &Path) -> Result<UnifiedConfig, String> {
+    let _lock = acquire_lock_file(&lock_path_for_target(path));
+    let snap_path = snapshot_path_for_target(path);
+    let snap_raw = fs::read_to_string(&snap_path)
+        .map_err(|_| "暂无可回滚的历史配置快照".to_string())?;
+    let restored = parse_config_str(&snap_raw)?;
+    let prev = fs::read_to_string(path)
+        .ok()
+        .and_then(|r| parse_config_str(&r).ok());
+    atomic_write_str(path, &snap_raw)?;
+    if path == config_path() {
+        reconcile_downstream(prev.as_ref(), &restored);
+    }
+    crate::journal::info(
+        "tb520fu-config",
+        "rollback_restored",
+        serde_json::json!({ "path": path.display().to_string() }),
+    );
+    Ok(restored)
+}
+
+pub fn rollback_config_snapshot() -> Result<UnifiedConfig, String> {
+    rollback_config_at(&config_path())
+}
+
+/// Single-source in-memory configuration store shared across threads inside a desktop process
+/// (`tb520fu-shell`, `tb520fu-osk`, `tb520fu-settings`), eliminating duplicated mirror structs
+/// (`ShellPrefs` / `OskPrefs` / `LIVE_PREFS_SNAP`).
+pub struct ConfigStore {
+    path: Option<PathBuf>,
+    current: RwLock<Arc<UnifiedConfig>>,
+    live_captions: AtomicBool,
+}
+
+static GLOBAL_CONFIG_STORE: OnceLock<ConfigStore> = OnceLock::new();
+
+impl ConfigStore {
+    /// Global process-wide configuration store backed by `config_path()`.
+    pub fn global() -> &'static Self {
+        GLOBAL_CONFIG_STORE.get_or_init(|| {
+            let cfg = load_or_migrate();
+            Self {
+                path: None,
+                current: RwLock::new(Arc::new(cfg)),
+                live_captions: AtomicBool::new(false),
+            }
+        })
+    }
+
+    /// Create an isolated store bound to an explicit file path (for hermetic unit tests).
+    pub fn new_at(path: PathBuf) -> Self {
+        let cfg = load_or_migrate_at(&path);
+        Self {
+            path: Some(path),
+            current: RwLock::new(Arc::new(cfg)),
+            live_captions: AtomicBool::new(false),
+        }
+    }
+
+    fn target_path(&self) -> PathBuf {
+        self.path.clone().unwrap_or_else(config_path)
+    }
+
+    #[inline]
+    pub fn snapshot(&self) -> Arc<UnifiedConfig> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[inline]
+    pub fn live_captions(&self) -> bool {
+        self.live_captions.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_live_captions(&self, enabled: bool) {
+        self.live_captions.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Replace the in-memory `Arc<UnifiedConfig>` when `ConfigWatcher` detects an external edit.
+    pub fn accept_external_reload(&self, mut next: UnifiedConfig) -> Arc<UnifiedConfig> {
+        next.normalize();
+        let arc = Arc::new(next);
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = arc.clone();
+        arc
+    }
+
+    /// Reload directly from disk and update the in-memory snapshot.
+    pub fn reload_from_disk(&self) -> Arc<UnifiedConfig> {
+        let cfg = load_or_migrate_at(&self.target_path());
+        self.accept_external_reload(cfg)
+    }
+
+    /// Atomically mutate, persist to `config.toml` (preserving `#` comments & rollback backup),
+    /// reconcile downstream files when bound to default `config_path()`, and publish the new `Arc`.
+    pub fn update(
+        &self,
+        f: impl FnOnce(&mut UnifiedConfig),
+    ) -> Result<Arc<UnifiedConfig>, String> {
+        let next = mutate_at(&self.target_path(), f)?;
+        let arc = Arc::new(next);
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = arc.clone();
+        Ok(arc)
+    }
+
+    /// Validate and apply a single key/value preference update (`fyi.tb520fu.Shell.SetPref` or UI).
+    /// Handles session-ephemeral `live_captions` without disk writes; rejects invalid values cleanly
+    /// without touching `config.toml`.
+    pub fn apply_kv(&self, key: &str, value_json: &str) -> Result<Arc<UnifiedConfig>, String> {
+        if key.trim() == "live_captions" {
+            let Some(on) = crate::shell_prefs::parse_bool_pref(value_json) else {
+                return Err("invalid boolean for live_captions".into());
+            };
+            self.set_live_captions(on);
+            return Ok(self.snapshot());
+        }
+        // Pre-validate on a scratch clone so invalid requests never acquire flock or touch disk.
+        {
+            let mut probe = (*self.snapshot()).clone();
+            if !crate::shell_prefs::apply_pref_kv(&mut probe, key, value_json) {
+                return Err(format!("invalid preference key or value: {key}"));
+            }
+        }
+        if key.trim() == "skin" {
+            let cur = self.update(|c| {
+                let _ = crate::shell_prefs::apply_pref_kv(c, key, value_json);
+            })?;
+            if self.path.is_none() {
+                sync_desktop_color_scheme(&cur.appearance.skin);
+            }
+            return Ok(cur);
+        }
+        self.update(|c| {
+            let _ = crate::shell_prefs::apply_pref_kv(c, key, value_json);
+        })
+    }
+
+    /// JSON snapshot exported over `fyi.tb520fu.Shell.GetPrefs` (includes ephemeral `live_captions`).
+    pub fn to_shell_prefs_json(&self) -> String {
+        let cfg = self.snapshot();
+        let mut val = serde_json::to_value(&*cfg).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "live_captions".into(),
+                serde_json::Value::Bool(self.live_captions()),
+            );
+        }
+        serde_json::to_string(&val).unwrap_or_else(|_| "{}".into())
+    }
+}
+
 pub fn write_commented_config_at(path: &Path, cfg: &UnifiedConfig) -> Result<(), String> {
     let _lock = acquire_lock_file(&lock_path_for_target(path));
+    if let Ok(existing) = fs::read_to_string(path) {
+        save_snapshot_unlocked(path, &existing);
+    }
     write_commented_config_unlocked(path, cfg)
 }
 
-/// Losslessly mutate `~/.config/tb520fu/config.toml` while preserving all user/agent `#` comments
-/// and serializing concurrent writers across processes and threads via advisory `flock(LOCK_EX)`.
+/// Losslessly mutate `~/.config/tb520fu/config.toml` while preserving all user/agent `#` comments,
+/// recording a verified rollback snapshot, and serializing concurrent writers via `flock(LOCK_EX)`.
 pub fn mutate(f: impl FnOnce(&mut UnifiedConfig)) -> Result<UnifiedConfig, String> {
     mutate_at(&config_path(), f)
 }
@@ -1560,13 +1639,20 @@ pub fn mutate_at(path: &Path, f: impl FnOnce(&mut UnifiedConfig)) -> Result<Unif
             c.normalize();
             c
         });
+    let before = cfg.clone();
     f(&mut cfg);
     cfg.normalize();
+
+    if let Some(raw) = raw_existing.as_deref() {
+        if cfg != before {
+            save_snapshot_unlocked(path, raw);
+        }
+    }
 
     let mut doc: DocumentMut = raw_existing
         .as_deref()
         .and_then(|r| r.parse::<DocumentMut>().ok())
-        .or_else(|| DEFAULT_COMMENTED_TOML.parse::<DocumentMut>().ok())
+        .or_else(|| render_default_commented_toml().parse::<DocumentMut>().ok())
         .unwrap_or_default();
     sync_struct_to_doc(&cfg, &mut doc);
     atomic_write_str(path, &doc.to_string())?;
@@ -1686,7 +1772,11 @@ pub fn reconcile_downstream(prev: Option<&UnifiedConfig>, next: &UnifiedConfig) 
     if niri_changed {
         let np = next.to_niri_prefs();
         if let Err(e) = niri_cfg::save_and_apply_niri_prefs(&np) {
-            eprintln!("[tb520fu-config] niri fragment sync warning: {e}");
+            crate::journal::warn(
+                "tb520fu-config",
+                "niri_fragment_sync_failed",
+                serde_json::json!({ "error": e }),
+            );
         }
     }
 
@@ -1700,7 +1790,11 @@ pub fn reconcile_downstream(prev: Option<&UnifiedConfig>, next: &UnifiedConfig) 
     if idle_changed {
         let ic = next.to_idle_config();
         if let Err(e) = power_idle::sync_idle_unit(&ic) {
-            eprintln!("[tb520fu-config] idle unit sync warning: {e}");
+            crate::journal::warn(
+                "tb520fu-config",
+                "idle_unit_sync_failed",
+                serde_json::json!({ "error": e }),
+            );
         }
     }
 
@@ -1852,6 +1946,13 @@ impl ConfigWatcher {
     }
 }
 
+impl std::os::fd::AsFd for ConfigWatcher {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        // The watcher owns the inotify descriptor until Drop.
+        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.fd) }
+    }
+}
+
 impl Drop for ConfigWatcher {
     fn drop(&mut self) {
         if self.fd >= 0 {
@@ -1885,8 +1986,9 @@ mod tests {
         let dir = temp_test_dir("comments");
         let path = dir.join("config.toml");
 
+        let default_toml = render_default_commented_toml();
         let custom = format!(
-            "# Agent custom header note\n{DEFAULT_COMMENTED_TOML}\n# Trailing custom note\n"
+            "# Agent custom header note\n{default_toml}\n# Trailing custom note\n"
         );
         fs::write(&path, custom).unwrap();
 
@@ -1932,6 +2034,33 @@ mod tests {
         assert!((w_tile(p100) / h_tile - 1.6).abs() < 1e-6);
         assert!((w_tile(p50) * 2.0 + NIRI_GAPS_PX - w_tile(p100)).abs() < 1e-3);
         assert!((w_tile(p33) + NIRI_GAPS_PX + w_tile(p67) - w_tile(p100)).abs() < 1e-2);
+
+        // Outer-flush hairline mode (`gaps = 2, outer_flush = true` -> `struts = -2` on all 4 sides):
+        // Outer margins vanish (`h_tile = 920 - 36 = 884`), inner window divider remains `2 px`,
+        // `100%` tile preserves exact `16:10` (`1414.4 px`, leaving `57.6 px` peek strip), and splits sum to `1414.4 px`.
+        let g = 2u16;
+        let gf = g as f64;
+        let f100 = effective_preset_pct_with_gaps(100, true, sw, sh, g, true) / 100.0;
+        let f50 = effective_preset_pct_with_gaps(50, true, sw, sh, g, true) / 100.0;
+        let f33 = effective_preset_pct_with_gaps(33, true, sw, sh, g, true) / 100.0;
+        let f67 = effective_preset_pct_with_gaps(67, true, sw, sh, g, true) / 100.0;
+        let w_flush = |prop: f64| prop * (sw + gf) - gf;
+        let h_flush = sh - TOPBAR_EXCLUSIVE_PX; // 884.0
+        assert!((w_flush(f100) - 1414.4).abs() < 1e-4);
+        assert!((w_flush(f100) / h_flush - 1.6).abs() < 1e-6);
+        assert!((w_flush(f50) * 2.0 + gf - w_flush(f100)).abs() < 1e-3);
+        assert!((w_flush(f33) + gf + w_flush(f67) - w_flush(f100)).abs() < 1e-2);
+        assert!((tile_width_to_proportion(w_flush(f50), sw, g, true) - f50).abs() < 1e-6);
+
+        // PC-first zero-gap seamless mode (`gaps = 0, outer_flush = true`):
+        // `100%` tile preserves exact `16:10` (`1414.4 × 884`, `prop = 884 / 920 = 0.96087`),
+        // and `50% + 50%` (`707.2 + 707.2`) sum directly to `1414.4 px`.
+        let z100 = effective_preset_pct_with_gaps(100, true, sw, sh, 0, true) / 100.0;
+        let z50 = effective_preset_pct_with_gaps(50, true, sw, sh, 0, true) / 100.0;
+        assert!((z100 * sw - 1414.4).abs() < 1e-4);
+        assert!(((z100 * sw) / h_flush - 1.6).abs() < 1e-6);
+        assert!((z50 * sw * 2.0 - z100 * sw).abs() < 1e-3);
+        assert!((tile_width_to_proportion(z50 * sw, sw, 0, true) - z50).abs() < 1e-6);
     }
 
     #[test]
@@ -2013,7 +2142,7 @@ mod tests {
     fn concurrent_mutate_at_preserves_all_updates_under_flock() {
         let dir = temp_test_dir("flock_race");
         let path = dir.join("config.toml");
-        let custom = format!("# Keep this header comment\n{DEFAULT_COMMENTED_TOML}");
+        let custom = format!("# Keep this header comment\n{}", render_default_commented_toml());
         fs::write(&path, custom).unwrap();
 
         let workers = 8usize;
@@ -2239,5 +2368,195 @@ unknown_id = "Mod+Z"
         assert!(!is_valid_combo("Mod"));
         assert!(!is_valid_combo("Mod+Shift"));
         assert!(!is_valid_combo("___"));
+    }
+
+    #[test]
+    fn config_snapshot_rollback_and_schema_json_accessors_work() {
+        let dir = temp_test_dir("snapshot_rollback");
+        let path = dir.join("config.toml");
+        let mut init = UnifiedConfig::default();
+        init.appearance.skin = "glass-light".into();
+        write_commented_config_at(&path, &init).unwrap();
+        assert!(!has_config_snapshot_at(&path));
+
+        mutate_at(&path, |c| {
+            assert!(c.set_schema_field_json(
+                "appearance",
+                "skin",
+                &serde_json::Value::String("glass-dark".into())
+            ));
+            assert!(c.set_schema_field_json(
+                "osk",
+                "sound_volume",
+                &serde_json::json!(9)
+            ));
+        })
+        .unwrap();
+        assert!(has_config_snapshot_at(&path));
+        let cur = parse_config_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            cur.get_schema_field_json("appearance", "skin"),
+            Some(serde_json::Value::String("glass-dark".into()))
+        );
+        assert_eq!(
+            cur.get_schema_field_json("osk", "sound_volume"),
+            Some(serde_json::json!(9))
+        );
+
+        let rolled = rollback_config_at(&path).unwrap();
+        assert_eq!(rolled.appearance.skin, "glass-light");
+        assert_eq!(rolled.osk.sound_volume, 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod pve_c4_tests {
+    use super::*;
+
+    #[test]
+    fn c4_pen_slot_action_default_validation_and_roundtrip() {
+        let c = UnifiedConfig::default();
+        assert_eq!(c.input.pen_slot_action, "none");
+        let rendered = render_default_commented_toml();
+        assert!(rendered.contains("pen_slot_action = \"none\""));
+        assert_eq!(
+            PEN_SLOT_ACTIONS.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            vec!["none", "quick_note", "pen_orb"]
+        );
+
+        let quick = parse_config_str("[input]\npen_slot_action = \"quick_note\"\n").unwrap();
+        assert_eq!(quick.input.pen_slot_action, "quick_note");
+        let orb = parse_config_str("[input]\npen_slot_action = \"pen_orb\"\n").unwrap();
+        assert_eq!(orb.input.pen_slot_action, "pen_orb");
+        // Unknown values are normalized back to the safe opt-in-off default.
+        let dirty = parse_config_str("[input]\npen_slot_action = \"bogus_action\"\n").unwrap();
+        assert_eq!(dirty.input.pen_slot_action, "none");
+
+        // The TOML renderer persists the field and round-trips it through the parser.
+        let dir = std::env::temp_dir().join(format!(
+            "tb520fu-c4-cfg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mut next = c.clone();
+        next.input.pen_slot_action = "quick_note".into();
+        write_commented_config_at(&path, &next).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("pen_slot_action = \"quick_note\""));
+        let reparsed = parse_config_str(&text).unwrap();
+        assert_eq!(reparsed.input.pen_slot_action, "quick_note");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn g40b_ext_display_tile_registered_and_default_compat() {
+        assert_eq!(ALL_CC_TILE_IDS.len(), 24);
+        let lock_idx = ALL_CC_TILE_IDS
+            .iter()
+            .position(|&id| id == "link_edge_lock")
+            .expect("link_edge_lock present");
+        assert_eq!(ALL_CC_TILE_IDS.get(lock_idx + 1), Some(&"ext_display"));
+
+        assert_eq!(DEFAULT_CC_TILES.len(), 8);
+        assert!(!DEFAULT_CC_TILES.contains(&"ext_display"));
+
+        let normalized = normalize_cc_tiles(&[
+            "ext_display".to_string(),
+            "  ext_display  ".to_string(),
+            "nonexistent".to_string(),
+            "link_edge_lock".to_string(),
+        ]);
+        assert_eq!(
+            normalized,
+            vec!["ext_display".to_string(), "link_edge_lock".to_string()]
+        );
+
+        let fallback = normalize_cc_tiles(&["nonexistent".to_string()]);
+        assert_eq!(fallback, DEFAULT_CC_TILES);
+    }
+
+    #[test]
+    fn g40b_parse_config_accepts_ext_display_tile() {
+        let cfg = parse_config_str(
+            "[control_center]\ntiles = [\"auto_rotate\", \"ext_display\", \"bad_tile\", \"ext_display\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.control_center.tiles,
+            vec!["auto_rotate".to_string(), "ext_display".to_string()]
+        );
+    }
+
+    #[test]
+    fn g46_free_applicative_schema_roundtrip_and_zero_drift() {
+        let rendered = render_default_commented_toml();
+        // Every single field in CONFIG_SCHEMA must appear in rendered TOML
+        for meta in CONFIG_SCHEMA {
+            assert!(
+                rendered.contains(&format!("[{}]", meta.section)),
+                "missing section [{}]",
+                meta.section
+            );
+            assert!(
+                rendered.contains(&format!("{} = ", meta.key)),
+                "missing key {}.{}",
+                meta.section,
+                meta.key
+            );
+        }
+        // Every CC tile ID (all 25) must appear in the generated comment
+        for id in ALL_CC_TILE_IDS {
+            assert!(rendered.contains(id), "missing CC tile ID {id} in rendered TOML doc");
+        }
+        // Rendered TOML must parse back bit-identically to UnifiedConfig::default()
+        let parsed = parse_config_str(&rendered).expect("schema TOML must parse");
+        assert_eq!(parsed, UnifiedConfig::default());
+
+        // Previously-forgotten fields (font_scale, gaps, corner_left, topbar, shortcuts) must persist via mutate_at!
+        let dir = std::env::temp_dir().join(format!("tb520fu-g46-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        mutate_at(&path, |c| {
+            c.appearance.font_scale = 1.25;
+            c.window.gaps = 20;
+            c.window.focus_ring = false;
+            c.input.corner_left = "console".into();
+            c.topbar.show_seconds = true;
+            c.shortcuts.overrides.insert("terminal".into(), "Mod+Return".into());
+        })
+        .unwrap();
+        let back = parse_config_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.appearance.font_scale, 1.25);
+        assert_eq!(back.window.gaps, 20);
+        assert!(!back.window.focus_ring);
+        assert_eq!(back.input.corner_left, "console");
+        assert!(back.topbar.show_seconds);
+        assert_eq!(back.shortcuts.overrides.get("terminal").map(String::as_str), Some("Mod+Return"));
+
+        // ConfigStore single-source persistence + osk.mode + ephemeral live_captions
+        let store = ConfigStore::new_at(path.clone());
+        assert_eq!(store.snapshot().osk.mode, "dock");
+        store.apply_kv("osk_mode", "\"side\"").unwrap();
+        assert_eq!(store.snapshot().osk.mode, "side");
+        assert_eq!(
+            parse_config_str(&std::fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .osk
+                .mode,
+            "side"
+        );
+        assert!(store.apply_kv("osk_mode", "\"invalid_mode\"").is_err());
+        assert_eq!(store.snapshot().osk.mode, "side");
+        assert!(!store.live_captions());
+        store.apply_kv("live_captions", "true").unwrap();
+        assert!(store.live_captions());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

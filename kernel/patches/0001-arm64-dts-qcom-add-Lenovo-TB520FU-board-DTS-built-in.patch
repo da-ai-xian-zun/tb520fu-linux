@@ -1,8 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 5313bb0152c7021f351f1530b3fbdf174fc5dcb6 Mon Sep 17 00:00:00 2001
 From: da-ai-xian-zun <163512031+da-ai-xian-zun@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 12:00:00 +0000
-Subject: [PATCH] arm64: dts: qcom: add Lenovo TB520FU board DTS, built-in FDT
- and boot_marks
+Subject: [PATCH 01/16] arm64: dts: qcom: add Lenovo TB520FU board DTS,
+ built-in FDT and boot_marks
 
 Add Lenovo Yoga Pad Pro 12.7 (TB520FU) SM8650 board DTS (upstream-style
 TDM audio clocks/slots, BWMON CPU-DDR decoupling, 4-stage EAS, Adreno 750
@@ -27,10 +27,10 @@ regulators), TB321FU reference DTS, built-in FDT and boot_marks.
  create mode 100644 include/linux/boot_marks.h
 
 diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
-index 70994918f..9cebb5989 100644
+index dc4292f29..7bd7e2970 100644
 --- a/arch/arm64/Kconfig
 +++ b/arch/arm64/Kconfig
-@@ -2504,6 +2504,56 @@ config ARM64_CONTPTE
+@@ -2552,6 +2552,56 @@ config ARM64_CONTPTE
  	  bit, for any mappings that meet the size and alignment requirements.
  	  This reduces TLB pressure and improves performance.
  
@@ -88,10 +88,10 @@ index 70994918f..9cebb5989 100644
  
  menu "Boot options"
 diff --git a/arch/arm64/boot/dts/qcom/Makefile b/arch/arm64/boot/dts/qcom/Makefile
-index 1c86e7e98..ab3764cce 100644
+index 88230c4e0..86666e6b3 100644
 --- a/arch/arm64/boot/dts/qcom/Makefile
 +++ b/arch/arm64/boot/dts/qcom/Makefile
-@@ -395,6 +395,8 @@ dtb-$(CONFIG_ARCH_QCOM)	+= sm8550-qrd.dtb
+@@ -441,6 +441,8 @@ dtb-$(CONFIG_ARCH_QCOM)	+= sm8550-qrd.dtb
  dtb-$(CONFIG_ARCH_QCOM)	+= sm8550-samsung-q5q.dtb
  dtb-$(CONFIG_ARCH_QCOM)	+= sm8550-sony-xperia-yodo-pdx234.dtb
  dtb-$(CONFIG_ARCH_QCOM)	+= sm8650-ayaneo-pocket-s2.dtb
@@ -5085,7 +5085,7 @@ index 000000000..5e591c9cf
 +	};
 +};
 diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
-index ea6633943..64bc22f4c 100644
+index fc5d1a0c3..219e31749 100644
 --- a/arch/arm64/kernel/Makefile
 +++ b/arch/arm64/kernel/Makefile
 @@ -72,6 +72,10 @@ obj-$(CONFIG_VMCORE_INFO)		+= vmcore_info.o
@@ -5243,10 +5243,10 @@ index 000000000..e72677579
 +	.globl __builtin_fdt_end
 +__builtin_fdt_end:
 diff --git a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
-index 29c6100f0..993fec843 100644
+index a707deba6..2007c6a9e 100644
 --- a/arch/arm64/kernel/setup.c
 +++ b/arch/arm64/kernel/setup.c
-@@ -26,6 +26,8 @@
+@@ -27,6 +27,8 @@
  #include <linux/panic_notifier.h>
  #include <linux/proc_fs.h>
  #include <linux/memblock.h>
@@ -5429,7 +5429,7 @@ index 000000000..d76c0ccc9
 +
 +#endif
 diff --git a/init/main.c b/init/main.c
-index 46c1fb7c0..f98536fdb 100644
+index f14780345..b1d76b40d 100644
 --- a/init/main.c
 +++ b/init/main.c
 @@ -27,6 +27,7 @@
@@ -5440,7 +5440,7 @@ index 46c1fb7c0..f98536fdb 100644
  #include <linux/memblock.h>
  #include <linux/acpi.h>
  #include <linux/bootconfig.h>
-@@ -1047,6 +1048,7 @@ void start_kernel(void)
+@@ -1117,6 +1118,7 @@ void start_kernel(void)
  	sort_main_extable();
  	trap_init();
  	mm_core_init();
@@ -5448,7 +5448,7 @@ index 46c1fb7c0..f98536fdb 100644
  	maple_tree_init();
  	poking_init();
  	ftrace_init();
-@@ -1187,6 +1189,7 @@ void start_kernel(void)
+@@ -1257,6 +1259,7 @@ void start_kernel(void)
  	kcsan_init();
  
  	/* Do the rest non-__init'ed, we're now alive */
@@ -5456,7 +5456,7 @@ index 46c1fb7c0..f98536fdb 100644
  	rest_init();
  
  	/*
-@@ -1413,6 +1416,8 @@ static void __init do_initcall_level(int level, char *command_line)
+@@ -1483,6 +1486,8 @@ static void __init do_initcall_level(int level, char *command_line)
  {
  	initcall_entry_t *fn;
  
@@ -5465,7 +5465,7 @@ index 46c1fb7c0..f98536fdb 100644
  	parse_args(initcall_level_names[level],
  		   command_line, __start___param,
  		   __stop___param - __start___param,
-@@ -1587,6 +1592,7 @@ static int __ref kernel_init(void *unused)
+@@ -1657,6 +1662,7 @@ static int __ref kernel_init(void *unused)
  
  	do_sysctl_args();
  
@@ -5473,7 +5473,7 @@ index 46c1fb7c0..f98536fdb 100644
  	if (ramdisk_execute_command) {
  		ret = run_init_process(ramdisk_execute_command);
  		if (!ret)
-@@ -1645,6 +1651,8 @@ void __init console_on_rootfs(void)
+@@ -1715,6 +1721,8 @@ void __init console_on_rootfs(void)
  
  static noinline void __init kernel_init_freeable(void)
  {
@@ -5482,3 +5482,6 @@ index 46c1fb7c0..f98536fdb 100644
  	/* Now the scheduler is fully set up and can do blocking allocations */
  	gfp_allowed_mask = __GFP_BITS_MASK;
  
+-- 
+2.98.0
+

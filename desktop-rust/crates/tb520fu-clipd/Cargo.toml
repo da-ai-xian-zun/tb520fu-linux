@@ -11,12 +11,13 @@ path = "src/main.rs"
 
 [dependencies]
 getrandom = "0.3"
-hmac = "0.12"
 libc.workspace = true
+ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
-subtle = "2"
+tb520fu-link = { path = "../tb520fu-link" }
+tb520fu-sys = { path = "../tb520fu-sys" }
 tokio.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
+zbus.workspace = true

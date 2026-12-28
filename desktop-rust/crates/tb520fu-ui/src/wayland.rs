@@ -30,6 +30,7 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
 };
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1, zwlr_layer_surface_v1,
 };
@@ -345,6 +346,11 @@ impl Drop for ShmSlot {
 use std::os::fd::AsRawFd;
 
 enum RoleObj {
+    Window {
+        shell: xdg_surface::XdgSurface,
+        toplevel: xdg_toplevel::XdgToplevel,
+        pending: Option<(i32, i32)>,
+    },
     Layer(zwlr_layer_surface_v1::ZwlrLayerSurfaceV1),
     Lock(ext_session_lock_surface_v1::ExtSessionLockSurfaceV1),
     Subsurface {
@@ -397,6 +403,7 @@ pub struct WlState {
     compositor: Option<wl_compositor::WlCompositor>,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
     frac_mgr: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
@@ -422,6 +429,11 @@ pub struct WlState {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     vk: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
     vk_mods: u32,
+    /// Cached 32-slot Unicode bank (`evdev 190..221` / XKB `198..229`) currently active in `vk`'s
+    /// unified US + Unicode XKB keymap, avoiding 2× `libxkbcommon` keymap recompiles inside Niri on
+    /// every Chinese punctuation or fallback character!
+    vk_unicode_slots: Vec<char>,
+    self_vk_suppress_until_ns: u64,
     session_lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
     lock_output_surfaces: HashMap<u32, SurfaceId>,
     outputs: Vec<OutputInfo>,
@@ -453,6 +465,7 @@ impl WaylandApp {
             compositor: None,
             subcompositor: None,
             shm: None,
+            wm_base: None,
             layer_shell: None,
             viewporter: None,
             frac_mgr: None,
@@ -478,6 +491,8 @@ impl WaylandApp {
             keyboard: None,
             vk: None,
             vk_mods: 0,
+            vk_unicode_slots: Vec::new(),
+            self_vk_suppress_until_ns: 0,
             session_lock: None,
             lock_output_surfaces: HashMap::new(),
             outputs: Vec::new(),
@@ -665,6 +680,19 @@ impl WaylandApp {
         &self.state.outputs
     }
 
+    /// Ordinary desktop window. The compositor may choose either dimension independently.
+    pub fn create_window(&mut self, app_id: &str, title: &str) -> Result<SurfaceId, String> {
+        let wm = self.state.wm_base.clone().ok_or("missing xdg_wm_base")?;
+        self.create_desktop_surface(None, |surface, qh, id| {
+            let shell = wm.get_xdg_surface(surface, qh, id);
+            let toplevel = shell.get_toplevel(qh, id);
+            toplevel.set_app_id(app_id.to_owned());
+            toplevel.set_title(title.to_owned());
+            toplevel.set_min_size(320, 300);
+            RoleObj::Window { shell, toplevel, pending: None }
+        })
+    }
+
     /// Create a new `zwlr_layer_shell_v1` surface (e.g. top bar, control center, OSK, OSD).
     pub fn create_layer_surface(
         &mut self,
@@ -672,18 +700,30 @@ impl WaylandApp {
         cfg: LayerConfig,
         output: Option<&wl_output::WlOutput>,
     ) -> Result<SurfaceId, String> {
+        let ls = self.state.layer_shell.clone().ok_or("missing zwlr_layer_shell_v1")?;
+        self.create_desktop_surface(Some(cfg), |surface, qh, id| {
+            let layer = ls.get_layer_surface(surface, output, cfg.layer.to_wlr(), namespace.into(), qh, id);
+            layer.set_anchor(cfg.anchor_bits());
+            layer.set_size(cfg.width, cfg.height);
+            layer.set_exclusive_zone(cfg.exclusive_zone);
+            layer.set_margin(cfg.margin_top, cfg.margin_right, cfg.margin_bottom, cfg.margin_left);
+            layer.set_keyboard_interactivity(cfg.kb_focus.to_wlr());
+            RoleObj::Layer(layer)
+        })
+    }
+
+    fn create_desktop_surface(
+        &mut self,
+        layer_cfg: Option<LayerConfig>,
+        assign: impl FnOnce(&wl_surface::WlSurface, &QueueHandle<WlState>, SurfaceId) -> RoleObj,
+    ) -> Result<SurfaceId, String> {
+        let (width, height) = layer_cfg.map_or((1024, 760), |cfg| (cfg.width, cfg.height));
         let comp = self
             .state
             .compositor
             .as_ref()
             .ok_or("missing wl_compositor")?;
         let shm = self.state.shm.as_ref().ok_or("missing wl_shm")?;
-        let ls = self
-            .state
-            .layer_shell
-            .as_ref()
-            .ok_or("missing zwlr_layer_shell_v1")?;
-
         let id = self.state.next_id;
         self.state.next_id += 1;
 
@@ -691,20 +731,7 @@ impl WaylandApp {
         let wl_obj_id = wl_surface.id().protocol_id();
         self.state.wl_id_to_surf.insert(wl_obj_id, id);
 
-        let layer_surf = ls.get_layer_surface(
-            &wl_surface,
-            output,
-            cfg.layer.to_wlr(),
-            namespace.to_string(),
-            &self.qh,
-            id,
-        );
-        layer_surf.set_anchor(cfg.anchor_bits());
-        layer_surf.set_size(cfg.width, cfg.height);
-        layer_surf.set_exclusive_zone(cfg.exclusive_zone);
-        layer_surf.set_margin(cfg.margin_top, cfg.margin_right, cfg.margin_bottom, cfg.margin_left);
-        layer_surf.set_keyboard_interactivity(cfg.kb_focus.to_wlr());
-
+        let role = assign(&wl_surface, &self.qh, id);
         let viewport = self
             .state
             .viewporter
@@ -718,8 +745,8 @@ impl WaylandApp {
 
         wl_surface.commit();
 
-        let init_cap = (cfg.width.max(64) as usize)
-            .saturating_mul(cfg.height.max(64) as usize)
+        let init_cap = (width.max(64) as usize)
+            .saturating_mul(height.max(64) as usize)
             .saturating_mul(4)
             .clamp(65536, 16 * 1024 * 1024);
         let s0 = ShmSlot::new(shm, &self.qh, id, 0, init_cap).map_err(|e| e.to_string())?;
@@ -729,12 +756,12 @@ impl WaylandApp {
             id,
             ManagedSurface {
                 wl_surface,
-                role: RoleObj::Layer(layer_surf),
-                layer_cfg: Some(cfg),
+                role,
+                layer_cfg,
                 viewport,
                 frac_scale,
-                logical_w: cfg.width,
-                logical_h: cfg.height,
+                logical_w: width,
+                logical_h: height,
                 scale_120: 120,
                 configured: false,
                 mapped: false,
@@ -903,6 +930,18 @@ impl WaylandApp {
         }
     }
 
+    /// Microseconds elapsed since the previous `wl_surface.frame` callback was requested if still
+    /// pending (0 if ready), used by OSK diagnostics to detect 30 Hz / compositor vblank throttling.
+    pub fn pending_frame_age_us(&self, id: SurfaceId) -> u64 {
+        match self.state.surfaces.get(&id) {
+            Some(ms) if ms.frame_pending => ms
+                .frame_sent_at
+                .map(|t| t.elapsed().as_micros() as u64)
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
+
     /// Tell the compositor where this frame's glass is, so it blurs what is behind exactly those
     /// shapes (ext-background-effect-v1). The region is pending state: it takes effect with the
     /// commit that presents the frame.
@@ -1001,7 +1040,13 @@ impl WaylandApp {
                             let _ = self.conn.flush();
                             return true;
                         }
-                        Err(_) => {
+                        Err(crate::vk_renderer::WsiPresentError::Transient(_)) => {
+                            // Transient DPMS/session-lock swapchain timeout or resize race:
+                            // preserve Vulkan WSI on this surface and retry on a future frame.
+                            let _ = self.conn.flush();
+                            return false;
+                        }
+                        Err(crate::vk_renderer::WsiPresentError::Fatal(_)) => {
                             vk.destroy_wsi_surface(id);
                             ms.wsi_failed = true;
                         }
@@ -1082,6 +1127,10 @@ impl WaylandApp {
             0
         } else if !ms.slots[1].busy {
             1
+        } else if ms.slots[0].buf_w != phys_w || ms.slots[0].buf_h != phys_h {
+            // Dimension changed during rapid back-and-forth rotation: `ensure_buffer` below destroys
+            // the old `WlBuffer` proxy and allocates a fresh dimensions buffer.
+            0
         } else {
             return false;
         };
@@ -1375,15 +1424,16 @@ impl WaylandApp {
 
     // ---- Virtual Keyboard (`zwp_virtual_keyboard_v1`) ----
 
-    pub fn ensure_virtual_keyboard(&mut self) -> bool {
-        if self.state.vk.is_some() {
-            return true;
-        }
-        let (Some(mgr), Some(seat)) = (&self.state.vk_mgr, &self.state.seat) else {
-            return false;
-        };
-        let vk = mgr.create_virtual_keyboard(seat, &self.qh, ());
-        let keymap_bytes = MINIMAL_US_XKB_KEYMAP.as_bytes();
+    /// Monotonic nanosecond deadline until which `tb520fu-touch-gate`'s `last_hw_key_ns`
+    /// updates came from our own `zwp_virtual_keyboard_v1` keystrokes and must NOT hide the OSK.
+    pub fn self_vk_suppress_until_ns(&self) -> u64 {
+        self.state.self_vk_suppress_until_ns
+    }
+
+    fn upload_vk_keymap_bytes(
+        vk: &zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+        keymap_bytes: &[u8],
+    ) -> bool {
         let cname = c"tb520fu-vk-keymap";
         let raw = unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC) };
         if raw < 0 {
@@ -1393,11 +1443,33 @@ impl WaylandApp {
         let total = keymap_bytes.len() + 1;
         unsafe {
             let _ = libc::ftruncate(raw, total as libc::off_t);
-            let _ = libc::write(raw, keymap_bytes.as_ptr() as *const libc::c_void, keymap_bytes.len());
+            let _ = libc::write(
+                raw,
+                keymap_bytes.as_ptr() as *const libc::c_void,
+                keymap_bytes.len(),
+            );
             let nul = 0u8;
             let _ = libc::write(raw, &nul as *const u8 as *const libc::c_void, 1);
         }
         vk.keymap(1, fd.as_fd(), total as u32);
+        true
+    }
+
+    pub fn ensure_virtual_keyboard(&mut self) -> bool {
+        if self.state.vk.is_some() {
+            return true;
+        }
+        let (Some(mgr), Some(seat)) = (&self.state.vk_mgr, &self.state.seat) else {
+            return false;
+        };
+        let vk = mgr.create_virtual_keyboard(seat, &self.qh, ());
+        let initial_slots: Vec<char> = DEFAULT_CJK_PUNCT_SLOTS.to_vec();
+        let km = build_unicode_xkb_keymap(&initial_slots);
+        if !Self::upload_vk_keymap_bytes(&vk, km.as_bytes()) {
+            vk.destroy();
+            return false;
+        }
+        self.state.vk_unicode_slots = initial_slots;
         self.state.vk = Some(vk);
         let _ = self.conn.flush();
         true
@@ -1408,8 +1480,10 @@ impl WaylandApp {
         if !self.ensure_virtual_keyboard() {
             return;
         }
+        let now_ns = crate::touch_gate::TouchGateShm::monotonic_ns();
+        self.state.self_vk_suppress_until_ns = now_ns.saturating_add(700_000_000);
         let Some(vk) = &self.state.vk else { return };
-        let now_ms = (crate::touch_gate::TouchGateShm::monotonic_ns() / 1_000_000) as u32;
+        let now_ms = (now_ns / 1_000_000) as u32;
         if mods_mask != self.state.vk_mods {
             vk.modifiers(mods_mask, 0, 0, 0);
             self.state.vk_mods = mods_mask;
@@ -1422,8 +1496,240 @@ impl WaylandApp {
         }
         let _ = self.conn.flush();
     }
+
+    /// Type arbitrary UTF-8 text (printable ASCII, CJK characters, fullwidth punctuation, symbols, Emoji)
+    /// directly via `zwp_virtual_keyboard_v1` without touching the user's clipboard.
+    /// Uses a unified US (`9..119`) + 32-slot Unicode (`198..229`) XKB keymap so ASCII, navigation,
+    /// and cached CJK punctuation/characters never trigger redundant compositor XKB recompilations.
+    pub fn send_vk_text(&mut self, text: &str) {
+        if text.is_empty() || !self.ensure_virtual_keyboard() {
+            return;
+        }
+        let now_ns = crate::touch_gate::TouchGateShm::monotonic_ns();
+        self.state.self_vk_suppress_until_ns = now_ns.saturating_add(700_000_000);
+        let Some(vk) = &self.state.vk else { return };
+        let mut t_ms = (now_ns / 1_000_000) as u32;
+        let mut unicode_run: Vec<char> = Vec::new();
+
+        let flush_unicode_run =
+            |run: &mut Vec<char>,
+             vk_ref: &zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+             vk_mods: &mut u32,
+             vk_slots: &mut Vec<char>,
+             cur_ms: &mut u32| {
+                if run.is_empty() {
+                    return;
+                }
+                if *vk_mods != 0 {
+                    vk_ref.modifiers(0, 0, 0, 0);
+                    *vk_mods = 0;
+                }
+                for chunk in run.chunks(32) {
+                    let all_cached = chunk.iter().all(|ch| vk_slots.contains(ch));
+                    if !all_cached {
+                        let mut next_slots: Vec<char> = Vec::with_capacity(32);
+                        for &ch in chunk {
+                            if !next_slots.contains(&ch) && next_slots.len() < 32 {
+                                next_slots.push(ch);
+                            }
+                        }
+                        for &existing in vk_slots.iter() {
+                            if next_slots.len() >= 32 {
+                                break;
+                            }
+                            if !next_slots.contains(&existing) {
+                                next_slots.push(existing);
+                            }
+                        }
+                        let km = build_unicode_xkb_keymap(&next_slots);
+                        if !Self::upload_vk_keymap_bytes(vk_ref, km.as_bytes()) {
+                            continue;
+                        }
+                        *vk_slots = next_slots;
+                    }
+                    for &ch in chunk {
+                        if let Some(pos) = vk_slots.iter().position(|&u| u == ch) {
+                            let evdev_code = 190 + (pos as u32);
+                            vk_ref.key(*cur_ms, evdev_code, 1);
+                            *cur_ms = cur_ms.wrapping_add(1);
+                            vk_ref.key(*cur_ms, evdev_code, 0);
+                            *cur_ms = cur_ms.wrapping_add(1);
+                        }
+                    }
+                }
+                run.clear();
+            };
+
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                if let Some((evdev_code, mods)) = ascii_byte_to_vk_combo(ch as u8) {
+                    flush_unicode_run(
+                        &mut unicode_run,
+                        vk,
+                        &mut self.state.vk_mods,
+                        &mut self.state.vk_unicode_slots,
+                        &mut t_ms,
+                    );
+                    if mods != self.state.vk_mods {
+                        vk.modifiers(mods, 0, 0, 0);
+                        self.state.vk_mods = mods;
+                    }
+                    vk.key(t_ms, evdev_code, 1);
+                    t_ms = t_ms.wrapping_add(1);
+                    vk.key(t_ms, evdev_code, 0);
+                    t_ms = t_ms.wrapping_add(1);
+                }
+            } else if (ch as u32) >= 0xA0 {
+                unicode_run.push(ch);
+            }
+        }
+        flush_unicode_run(
+            &mut unicode_run,
+            vk,
+            &mut self.state.vk_mods,
+            &mut self.state.vk_unicode_slots,
+            &mut t_ms,
+        );
+        if self.state.vk_mods != 0 {
+            vk.modifiers(0, 0, 0, 0);
+            self.state.vk_mods = 0;
+        }
+        let _ = self.conn.flush();
+    }
 }
 
+/// Map an ASCII byte (`0x20..=0x7E`, `\t`, `\n`, `\r`) to `(evdev_keycode, shift_mask)`
+/// matching `MINIMAL_US_XKB_KEYMAP`.
+pub fn ascii_byte_to_vk_combo(b: u8) -> Option<(u32, u32)> {
+    const LETTERS: &[u8; 26] = b"qwertyuiopasdfghjklzxcvbnm";
+    const LETTER_EVDEV: [u32; 26] = [
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 30, 31, 32, 33, 34, 35, 36, 37, 38, 44, 45, 46,
+        47, 48, 49, 50,
+    ];
+    if b.is_ascii_alphabetic() {
+        let lower = b.to_ascii_lowercase();
+        let pos = LETTERS.iter().position(|&c| c == lower)?;
+        let mods = if b.is_ascii_uppercase() { 1 } else { 0 };
+        return Some((LETTER_EVDEV[pos], mods));
+    }
+    if b.is_ascii_digit() {
+        let ev = if b == b'0' { 11 } else { 2 + (b - b'1') as u32 };
+        return Some((ev, 0));
+    }
+    match b {
+        b' ' => Some((57, 0)),
+        b'\t' => Some((15, 0)),
+        b'\n' | b'\r' => Some((28, 0)),
+        b'!' => Some((2, 1)),
+        b'@' => Some((3, 1)),
+        b'#' => Some((4, 1)),
+        b'$' => Some((5, 1)),
+        b'%' => Some((6, 1)),
+        b'^' => Some((7, 1)),
+        b'&' => Some((8, 1)),
+        b'*' => Some((9, 1)),
+        b'(' => Some((10, 1)),
+        b')' => Some((11, 1)),
+        b'-' => Some((12, 0)),
+        b'_' => Some((12, 1)),
+        b'=' => Some((13, 0)),
+        b'+' => Some((13, 1)),
+        b'[' => Some((26, 0)),
+        b'{' => Some((26, 1)),
+        b']' => Some((27, 0)),
+        b'}' => Some((27, 1)),
+        b';' => Some((39, 0)),
+        b':' => Some((39, 1)),
+        b'\'' => Some((40, 0)),
+        b'"' => Some((40, 1)),
+        b'`' => Some((41, 0)),
+        b'~' => Some((41, 1)),
+        b'\\' => Some((43, 0)),
+        b'|' => Some((43, 1)),
+        b',' => Some((51, 0)),
+        b'<' => Some((51, 1)),
+        b'.' => Some((52, 0)),
+        b'>' => Some((52, 1)),
+        b'/' => Some((53, 0)),
+        b'?' => Some((53, 1)),
+        _ => None,
+    }
+}
+
+const DEFAULT_CJK_PUNCT_SLOTS: &[char] = &[
+    '，', '。', '？', '！', '、', '：', '；', '“', '”', '‘', '’', '（', '）', '【', '】', '《',
+    '》', '—', '…', '·', '￥', '～', '「', '」',
+];
+
+fn build_unicode_xkb_keymap(unique_chars: &[char]) -> String {
+    use std::fmt::Write;
+    let mut keycodes = String::new();
+    let mut symbols = String::new();
+    for (idx, &ch) in unique_chars.iter().take(32).enumerate() {
+        let xkb_code = 198 + idx;
+        let cp = ch as u32;
+        let _ = write!(keycodes, " <I{xkb_code}> = {xkb_code};");
+        let _ = writeln!(symbols, "    key <I{xkb_code}> {{ [ U{cp:04X} ] }};");
+    }
+    format!(
+        "xkb_keymap {{\n\
+         xkb_keycodes \"evdev\" {{\n\
+             minimum = 8; maximum = 255;\n\
+             <ESC> = 9; <AE01> = 10; <AE02> = 11; <AE03> = 12; <AE04> = 13; <AE05> = 14;\n\
+             <AE06> = 15; <AE07> = 16; <AE08> = 17; <AE09> = 18; <AE10> = 19; <AE11> = 20; <AE12> = 21;\n\
+             <BKSP> = 22; <TAB> = 23;\n\
+             <AD01> = 24; <AD02> = 25; <AD03> = 26; <AD04> = 27; <AD05> = 28;\n\
+             <AD06> = 29; <AD07> = 30; <AD08> = 31; <AD09> = 32; <AD10> = 33; <AD11> = 34; <AD12> = 35;\n\
+             <RTRN> = 36; <LCTL> = 37;\n\
+             <AC01> = 38; <AC02> = 39; <AC03> = 40; <AC04> = 41; <AC05> = 42;\n\
+             <AC06> = 43; <AC07> = 44; <AC08> = 45; <AC09> = 46; <AC10> = 47; <AC11> = 48; <TLDE> = 49;\n\
+             <LFSH> = 50; <BKSL> = 51;\n\
+             <AB01> = 52; <AB02> = 53; <AB03> = 54; <AB04> = 55; <AB05> = 56;\n\
+             <AB06> = 57; <AB07> = 58; <AB08> = 59; <AB09> = 60; <AB10> = 61;\n\
+             <RTSH> = 62; <LALT> = 64; <SPCE> = 65;\n\
+             <HOME> = 110; <UP> = 111; <PGUP> = 112; <LEFT> = 113; <RGHT> = 114; <END> = 115; <DOWN> = 116; <PGDN> = 117; <DELE> = 119;\
+             {keycodes}\n\
+         }};\n\
+         xkb_types \"minimal\" {{\n\
+             virtual_modifiers NumLock;\n\
+             type \"ONE_LEVEL\" {{ modifiers = none; level_name[Level1] = \"Any\"; }};\n\
+             type \"TWO_LEVEL\" {{ modifiers = Shift; map[Shift] = Level2; level_name[Level1] = \"Base\"; level_name[Level2] = \"Shift\"; }};\n\
+         }};\n\
+         xkb_compatibility \"minimal\" {{\n\
+             interpret Any + AnyOf(all) {{ action = SetMods(modifiers=modMapMods); }};\n\
+         }};\n\
+         xkb_symbols \"us_unicode\" {{\n\
+             name[group1]=\"English (US) + Unicode\";\n\
+             key <ESC>  {{ [ Escape ] }};\n\
+             key <AE01> {{ [ 1, exclam ] }}; key <AE02> {{ [ 2, at ] }}; key <AE03> {{ [ 3, numbersign ] }};\n\
+             key <AE04> {{ [ 4, dollar ] }}; key <AE05> {{ [ 5, percent ] }}; key <AE06> {{ [ 6, asciicircum ] }};\n\
+             key <AE07> {{ [ 7, ampersand ] }}; key <AE08> {{ [ 8, asterisk ] }}; key <AE09> {{ [ 9, parenleft ] }};\n\
+             key <AE10> {{ [ 0, parenright ] }}; key <AE11> {{ [ minus, underscore ] }}; key <AE12> {{ [ equal, plus ] }};\n\
+             key <BKSP> {{ [ BackSpace ] }}; key <TAB>  {{ [ Tab, ISO_Left_Tab ] }};\n\
+             key <AD01> {{ [ q, Q ] }}; key <AD02> {{ [ w, W ] }}; key <AD03> {{ [ e, E ] }}; key <AD04> {{ [ r, R ] }}; key <AD05> {{ [ t, T ] }};\n\
+             key <AD06> {{ [ y, Y ] }}; key <AD07> {{ [ u, U ] }}; key <AD08> {{ [ i, I ] }}; key <AD09> {{ [ o, O ] }}; key <AD10> {{ [ p, P ] }};\n\
+             key <AD11> {{ [ bracketleft, braceleft ] }}; key <AD12> {{ [ bracketright, braceright ] }};\n\
+             key <RTRN> {{ [ Return ] }};\n\
+             key <AC01> {{ [ a, A ] }}; key <AC02> {{ [ s, S ] }}; key <AC03> {{ [ d, D ] }}; key <AC04> {{ [ f, F ] }}; key <AC05> {{ [ g, G ] }};\n\
+             key <AC06> {{ [ h, H ] }}; key <AC07> {{ [ j, J ] }}; key <AC08> {{ [ k, K ] }}; key <AC09> {{ [ l, L ] }};\n\
+             key <AC10> {{ [ semicolon, colon ] }}; key <AC11> {{ [ apostrophe, quotedbl ] }}; key <TLDE> {{ [ grave, asciitilde ] }};\n\
+             key <BKSL> {{ [ backslash, bar ] }};\n\
+             key <AB01> {{ [ z, Z ] }}; key <AB02> {{ [ x, X ] }}; key <AB03> {{ [ c, C ] }}; key <AB04> {{ [ v, V ] }}; key <AB05> {{ [ b, B ] }};\n\
+             key <AB06> {{ [ n, N ] }}; key <AB07> {{ [ m, M ] }}; key <AB08> {{ [ comma, less ] }}; key <AB09> {{ [ period, greater ] }}; key <AB10> {{ [ slash, question ] }};\n\
+             key <SPCE> {{ [ space ] }};\n\
+             key <HOME> {{ [ Home ] }}; key <UP> {{ [ Up ] }}; key <PGUP> {{ [ Prior ] }};\n\
+             key <LEFT> {{ [ Left ] }}; key <RGHT> {{ [ Right ] }}; key <END> {{ [ End ] }}; key <DOWN> {{ [ Down ] }}; key <PGDN> {{ [ Next ] }}; key <DELE> {{ [ Delete ] }};\n\
+             key <LFSH> {{ [ Shift_L ] }}; key <RTSH> {{ [ Shift_R ] }}; key <LCTL> {{ [ Control_L ] }}; key <LALT> {{ [ Alt_L ] }};\n\
+             modifier_map Shift {{ <LFSH>, <RTSH> }};\n\
+             modifier_map Control {{ <LCTL> }};\n\
+             modifier_map Mod1 {{ <LALT> }};\n\
+         {symbols}\
+         }};\n\
+         }};"
+    )
+}
+
+#[allow(dead_code)]
 const MINIMAL_US_XKB_KEYMAP: &str = r#"xkb_keymap {
 xkb_keycodes "evdev" {
     minimum = 8;
@@ -1503,6 +1809,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
                 }
                 "wl_shm" => {
                     state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind(name, 1, qh, ()));
                 }
                 "zwlr_layer_shell_v1" => {
                     state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
@@ -1618,6 +1927,10 @@ impl WlState {
                 vp.destroy();
             }
             match ms.role {
+                RoleObj::Window { shell, toplevel, .. } => {
+                    toplevel.destroy();
+                    shell.destroy();
+                }
                 RoleObj::Layer(ls) => ls.destroy(),
                 RoleObj::Lock(ls) => ls.destroy(),
                 RoleObj::Subsurface { sub, .. } => sub.destroy(),
@@ -1778,11 +2091,18 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, SurfaceId> for WlState 
             } => {
                 proxy.ack_configure(serial);
                 if let Some(ms) = state.surfaces.get_mut(id) {
+                    let prev_w = ms.logical_w;
+                    let prev_h = ms.logical_h;
                     if width > 0 {
                         ms.logical_w = width;
                     }
                     if height > 0 {
                         ms.logical_h = height;
+                    }
+                    if ms.logical_w != prev_w || ms.logical_h != prev_h {
+                        // Do not block resized layer surfaces (e.g. rotated wallpaper/topbar) for
+                        // up to 250ms waiting on a pre-rotation frame callback.
+                        ms.frame_pending = false;
                     }
                     ms.configured = true;
                     let scale = (ms.scale_120 as f32) / 120.0;
@@ -1798,6 +2118,76 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, SurfaceId> for WlState 
                 state.events.push(UiEvent::Closed { surface: *id });
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for WlState {
+    fn event(
+        _: &mut Self, wm: &xdg_wm_base::XdgWmBase, event: xdg_wm_base::Event,
+        _: &(), _: &Connection, _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, SurfaceId> for WlState {
+    fn event(
+        state: &mut Self, _: &xdg_toplevel::XdgToplevel, event: xdg_toplevel::Event,
+        id: &SurfaceId, _: &Connection, _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
+                if let Some(ManagedSurface { role: RoleObj::Window { pending, .. }, .. })
+                    = state.surfaces.get_mut(id)
+                {
+                    *pending = Some((width, height));
+                }
+            }
+            xdg_toplevel::Event::Close => state.events.push(UiEvent::Closed { surface: *id }),
+            _ => {}
+        }
+    }
+}
+
+fn window_size(previous: (u32, u32), pending: Option<(i32, i32)>) -> (u32, u32) {
+    let (w, h) = pending.unwrap_or_default();
+    (if w > 0 { w as u32 } else { previous.0 }, if h > 0 { h as u32 } else { previous.1 })
+}
+
+#[test]
+fn window_configure_keeps_unspecified_dimensions() {
+    let old = (1024, 760);
+    assert_eq!(window_size(old, None), old);
+    assert_eq!(window_size(old, Some((0, 0))), old);
+    assert_eq!(window_size(old, Some((400, 0))), (400, 760));
+    assert_eq!(window_size(old, Some((0, 900))), (1024, 900));
+    assert_eq!(window_size(old, Some((800, 600))), (800, 600));
+}
+
+impl Dispatch<xdg_surface::XdgSurface, SurfaceId> for WlState {
+    fn event(
+        state: &mut Self, proxy: &xdg_surface::XdgSurface, event: xdg_surface::Event,
+        id: &SurfaceId, _: &Connection, _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            proxy.ack_configure(serial);
+            let Some(ms) = state.surfaces.get_mut(id) else { return };
+            let RoleObj::Window { pending, .. } = &mut ms.role else { return };
+            // Commit the whole configure sequence at the xdg_surface serial.
+            let old = (ms.logical_w, ms.logical_h);
+            let (width, height) = window_size(old, pending.take());
+            if old != (width, height) {
+                ms.frame_pending = false;
+            }
+            ms.logical_w = width;
+            ms.logical_h = height;
+            ms.configured = true;
+            state.events.push(UiEvent::Configured {
+                surface: *id, width, height, scale: ms.scale_120 as f32 / 120.0,
+            });
         }
     }
 }
@@ -1836,6 +2226,9 @@ impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, SurfaceId> f
         {
             proxy.ack_configure(serial);
             if let Some(ms) = state.surfaces.get_mut(id) {
+                if ms.logical_w != width || ms.logical_h != height {
+                    ms.frame_pending = false;
+                }
                 ms.logical_w = width;
                 ms.logical_h = height;
                 ms.configured = true;
@@ -2329,3 +2722,32 @@ noop_dispatch!(wp_cursor_shape_device_v1::WpCursorShapeDeviceV1, ());
 
 #[allow(dead_code)]
 fn _keep_borrowed_fd(_: BorrowedFd<'_>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_byte_to_vk_combo_covers_all_printable_ascii_and_whitespace() {
+        for b in 0x20u8..=0x7eu8 {
+            let (ev, mods) = ascii_byte_to_vk_combo(b)
+                .unwrap_or_else(|| panic!("missing vk combo for ASCII {b:#x} ('{}')", b as char));
+            assert!(ev >= 2 && ev <= 57, "unexpected evdev {ev} for {b:#x}");
+            assert!(mods == 0 || mods == 1);
+        }
+        assert_eq!(ascii_byte_to_vk_combo(b'\t'), Some((15, 0)));
+        assert_eq!(ascii_byte_to_vk_combo(b'\n'), Some((28, 0)));
+        assert_eq!(ascii_byte_to_vk_combo(b'@'), Some((3, 1)));
+        assert_eq!(ascii_byte_to_vk_combo(b'A'), Some((30, 1)));
+        assert_eq!(ascii_byte_to_vk_combo(b'a'), Some((30, 0)));
+    }
+
+    #[test]
+    fn unicode_xkb_keymap_encodes_cjk_fullwidth_and_emoji() {
+        let km = build_unicode_xkb_keymap(&['中', '，', '😀']);
+        assert!(km.contains("<I198> = 198;"));
+        assert!(km.contains("key <I198> { [ U4E2D ] };"));
+        assert!(km.contains("key <I199> { [ UFF0C ] };"));
+        assert!(km.contains("key <I200> { [ U1F600 ] };"));
+    }
+}

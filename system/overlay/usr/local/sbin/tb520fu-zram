@@ -1,0 +1,259 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# tb520fu-zram — elastic zram0 (`zstd`) swap for TB520FU, managed by `daily-overlay/`.
+#
+# The kernel side is already built in (`CONFIG_ZRAM=y`, `CONFIG_ZRAM_BACKEND_ZSTD=y`,
+# `CONFIG_ZRAM_DEF_COMP="zstd"` in `kernel-port/config-7.3.6-tb8`), so nothing here needs a
+# kernel rebuild or a flash. Usage: tb520fu-zram {start|stop|rollback|status}
+#
+# Defaults (override via env or `/etc/default/tb520fu-zram`):
+#   size          3/8 of RAM, rounded down to 64 MiB, clamped to 4096..6144 MiB (4–6 GiB)
+#   compressor    zstd
+#   swappiness    180 (zram only holds compressed anonymous pages; swapping out is cheap)
+#   page-cluster  0 (1-page readahead: zram has no seek penalty, so batched reads waste CPU)
+#   priority      100 (preferred over any disk swap)
+#
+# Safety defaults:
+#   * idempotent — an already active zram0 keeps its size and is only re-tuned;
+#   * if any other swap device is active, `start` skips adding zram0 unless
+#     `TB520FU_ZRAM_FORCE=1` (never blindly add a second swap);
+#   * operational failures log a WARN and still exit 0 so boot / multi-user.target never blocks;
+#   * `stop` / `rollback` swapoff + reset zram0 and restore the previous `vm.swappiness` /
+#     `vm.page-cluster`.
+set -eu
+
+TAB_DEV="${TB520FU_ZRAM_DEV:-/dev/zram0}"
+TAB_SYS="${TB520FU_ZRAM_SYS:-/sys/block/zram0}"
+STATE_DIR="${TB520FU_ZRAM_STATE_DIR:-/run/tb520fu-zram}"
+PROC_SWAPS="${TB520FU_ZRAM_PROC_SWAPS:-/proc/swaps}"
+MEMINFO="${TB520FU_ZRAM_MEMINFO:-/proc/meminfo}"
+
+if [ -r /etc/default/tb520fu-zram ]; then
+	# shellcheck disable=SC1091
+	. /etc/default/tb520fu-zram
+fi
+
+ZRAM_MIN_MIB=4096
+ZRAM_MAX_MIB=6144
+SWAPPINESS="${TB520FU_ZRAM_SWAPPINESS:-180}"
+PAGE_CLUSTER="${TB520FU_ZRAM_PAGE_CLUSTER:-0}"
+PRIORITY="${TB520FU_ZRAM_PRIORITY:-100}"
+FORCE="${TB520FU_ZRAM_FORCE:-0}"
+DEFAULT_SWAPPINESS=60
+DEFAULT_PAGE_CLUSTER=3
+
+log() { echo "tb520fu-zram: $*"; }
+warn() { echo "tb520fu-zram: WARN: $*" >&2; }
+
+read_sysfs() {
+	[ -r "$1" ] || { echo ""; return 0; }
+	tr -d ' \n' < "$1" 2>/dev/null || true
+}
+
+write_sysfs() {
+	[ -e "$1" ] || return 1
+	printf '%s\n' "$2" > "$1" 2>/dev/null
+}
+
+read_sysctl() {
+	if [ -r "/proc/sys/$1" ]; then
+		tr -d ' \n' < "/proc/sys/$1" 2>/dev/null || true
+	fi
+}
+
+write_sysctl() {
+	_key="$1"
+	_val="$2"
+	if [ -w "/proc/sys/$_key" ] && printf '%s\n' "$_val" > "/proc/sys/$_key" 2>/dev/null; then
+		return 0
+	fi
+	_dotted="$(printf '%s' "$_key" | tr '/' '.')"
+	if command -v sysctl >/dev/null 2>&1 && sysctl -q -w "${_dotted}=${_val}" 2>/dev/null; then
+		return 0
+	fi
+	warn "cannot set ${_key}=${_val}"
+	return 1
+}
+
+zram_active() {
+	[ -r "$PROC_SWAPS" ] || return 1
+	awk -v d="$TAB_DEV" 'NR > 1 && $1 == d { found = 1 } END { exit(found ? 0 : 1) }' "$PROC_SWAPS"
+}
+
+other_swap_active() {
+	[ -r "$PROC_SWAPS" ] || return 1
+	awk -v d="$TAB_DEV" 'NR > 1 && $1 != d { found = 1 } END { exit(found ? 0 : 1) }' "$PROC_SWAPS"
+}
+
+active_swap_list() {
+	[ -r "$PROC_SWAPS" ] || return 0
+	awk 'NR > 1 { printf "%s ", $1 }' "$PROC_SWAPS"
+}
+
+target_mib() {
+	if [ -n "${TB520FU_ZRAM_MIB:-}" ]; then
+		case "$TB520FU_ZRAM_MIB" in
+		'' | *[!0-9]*) warn "ignoring invalid TB520FU_ZRAM_MIB=$TB520FU_ZRAM_MIB" ;;
+		*)
+			if [ "$TB520FU_ZRAM_MIB" -ge 512 ] && [ "$TB520FU_ZRAM_MIB" -le 16384 ]; then
+				echo "$TB520FU_ZRAM_MIB"
+				return 0
+			fi
+			warn "ignoring out-of-range TB520FU_ZRAM_MIB=$TB520FU_ZRAM_MIB (512..16384)"
+			;;
+		esac
+	fi
+	mem_kb=0
+	if [ -r "$MEMINFO" ]; then
+		mem_kb="$(awk '/^MemTotal:/ { print $2; exit }' "$MEMINFO" 2>/dev/null || echo 0)"
+	fi
+	case "$mem_kb" in
+	'' | *[!0-9]*) mem_kb=0 ;;
+	esac
+	# 3/8 of RAM (16 GiB -> ~5.6 GiB), rounded down to 64 MiB, clamped to 4–6 GiB.
+	mib=$((mem_kb / 1024 * 3 / 8 / 64 * 64))
+	if [ "$mib" -lt "$ZRAM_MIN_MIB" ]; then
+		mib="$ZRAM_MIN_MIB"
+	fi
+	if [ "$mib" -gt "$ZRAM_MAX_MIB" ]; then
+		mib="$ZRAM_MAX_MIB"
+	fi
+	echo "$mib"
+}
+
+save_prev_tuning() {
+	[ -f "$STATE_DIR/prev" ] && return 0
+	mkdir -p "$STATE_DIR" 2>/dev/null || {
+		warn "cannot create $STATE_DIR (previous sysctl values will not be saved)"
+		return 0
+	}
+	printf '%s %s\n' "$(read_sysctl vm/swappiness)" "$(read_sysctl vm/page-cluster)" > "$STATE_DIR/prev" 2>/dev/null ||
+		warn "cannot write $STATE_DIR/prev"
+}
+
+apply_tuning() {
+	save_prev_tuning
+	write_sysctl vm/swappiness "$SWAPPINESS" || true
+	write_sysctl vm/page-cluster "$PAGE_CLUSTER" || true
+}
+
+restore_tuning() {
+	prev_sw="$DEFAULT_SWAPPINESS"
+	prev_pc="$DEFAULT_PAGE_CLUSTER"
+	if [ -r "$STATE_DIR/prev" ]; then
+		a=""
+		b=""
+		read -r a b < "$STATE_DIR/prev" 2>/dev/null || true
+		case "$a" in '' | *[!0-9]*) ;; *) prev_sw="$a" ;; esac
+		case "$b" in '' | *[!0-9]*) ;; *) prev_pc="$b" ;; esac
+	fi
+	write_sysctl vm/swappiness "$prev_sw" || true
+	write_sysctl vm/page-cluster "$prev_pc" || true
+	rm -f "$STATE_DIR/prev" 2>/dev/null || true
+	log "restored vm.swappiness=${prev_sw} vm.page-cluster=${prev_pc}"
+}
+
+start() {
+	if [ ! -e "$TAB_SYS/disksize" ]; then
+		log "no zram0 sysfs at $TAB_SYS/disksize; skipping (kernel built without CONFIG_ZRAM?)"
+		return 0
+	fi
+	if zram_active; then
+		log "zram0 is already active; keeping existing size and re-applying tuning"
+		apply_tuning
+		return 0
+	fi
+	if other_swap_active && [ "$FORCE" != "1" ]; then
+		log "another swap device is active ($(active_swap_list)); skipping zram0 (set TB520FU_ZRAM_FORCE=1 to override)"
+		return 0
+	fi
+
+	mib="$(target_mib)"
+	log "configuring zram0: ${mib} MiB zstd (swappiness=$SWAPPINESS page-cluster=$PAGE_CLUSTER priority=$PRIORITY)"
+
+	# A non-zero disksize that is not in /proc/swaps is a stale/unfinished configuration.
+	if [ "$(read_sysfs "$TAB_SYS/disksize")" != "0" ]; then
+		if ! write_sysfs "$TAB_SYS/reset" 1; then
+			warn "zram0 disksize is non-zero but not swapon'd and reset failed; leaving it untouched"
+			apply_tuning
+			return 0
+		fi
+	fi
+
+	if ! write_sysfs "$TAB_SYS/comp_algorithm" zstd; then
+		warn "cannot select zstd compressor; using kernel default ($(read_sysfs "$TAB_SYS/comp_algorithm"))"
+	fi
+	if ! write_sysfs "$TAB_SYS/disksize" "${mib}M"; then
+		warn "failed to write disksize=${mib}M; skipping zram setup"
+		return 0
+	fi
+	if ! mkswap "$TAB_DEV" >/dev/null 2>&1; then
+		warn "mkswap $TAB_DEV failed; resetting zram0"
+		write_sysfs "$TAB_SYS/reset" 1 || true
+		return 0
+	fi
+	if ! swapon -p "$PRIORITY" "$TAB_DEV" 2>/dev/null; then
+		warn "swapon $TAB_DEV failed; resetting zram0"
+		write_sysfs "$TAB_SYS/reset" 1 || true
+		return 0
+	fi
+
+	apply_tuning
+	log "zram0 active: ${mib} MiB zstd at priority $PRIORITY (vm.swappiness=$SWAPPINESS vm.page-cluster=$PAGE_CLUSTER)"
+	return 0
+}
+
+stop() {
+	if zram_active; then
+		if ! swapoff "$TAB_DEV" 2>/dev/null; then
+			sleep 1
+			warn "swapoff $TAB_DEV failed; retrying once"
+			if ! swapoff "$TAB_DEV" 2>/dev/null; then
+				warn "swapoff $TAB_DEV still failing; zram0 left active, tuning not restored"
+				return 0
+			fi
+		fi
+	fi
+	if [ -e "$TAB_SYS/disksize" ] && [ "$(read_sysfs "$TAB_SYS/disksize")" != "0" ]; then
+		if ! write_sysfs "$TAB_SYS/reset" 1; then
+			warn "zram0 reset failed (device still busy)"
+		fi
+	fi
+	restore_tuning
+	log "zram0 stopped"
+	return 0
+}
+
+rollback() {
+	stop
+	log "one-step rollback done. To disable permanently:"
+	log "  sudo systemctl disable --now tb520fu-zram.service"
+	return 0
+}
+
+status() {
+	active="no"
+	if zram_active; then
+		active="yes"
+	fi
+	echo "zram0: active=$active disksize=$(read_sysfs "$TAB_SYS/disksize") comp=$(read_sysfs "$TAB_SYS/comp_algorithm")"
+	echo "sysctl: vm.swappiness=$(read_sysctl vm/swappiness) vm.page-cluster=$(read_sysctl vm/page-cluster)"
+	echo "--- $PROC_SWAPS"
+	cat "$PROC_SWAPS" 2>/dev/null || true
+	if [ -r "$TAB_SYS/mm_stat" ]; then
+		echo "--- $TAB_SYS/mm_stat"
+		cat "$TAB_SYS/mm_stat" 2>/dev/null || true
+	fi
+	return 0
+}
+
+case "${1:-start}" in
+start) start ;;
+stop) stop ;;
+rollback) rollback ;;
+status) status ;;
+*)
+	echo "Usage: $0 {start|stop|rollback|status}" >&2
+	exit 2
+	;;
+esac

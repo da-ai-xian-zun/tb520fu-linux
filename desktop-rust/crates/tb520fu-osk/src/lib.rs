@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+pub mod diag;
 pub mod fcitx;
 pub mod kbd_watch;
 pub mod layouts;

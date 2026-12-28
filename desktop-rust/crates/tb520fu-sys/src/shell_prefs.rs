@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
 use zbus::zvariant::Value;
 
 use crate::config::{self, UnifiedConfig};
@@ -15,249 +14,6 @@ pub const ACCENT_LABELS: [&str; 6] = [
     "绯红珊瑚",
     "翡翠森绿",
 ];
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_accent() -> String {
-    "blue".into()
-}
-
-fn default_wallpaper() -> String {
-    "stock".into()
-}
-
-fn default_dnd_start() -> String {
-    "23:00".into()
-}
-
-fn default_dnd_end() -> String {
-    "07:30".into()
-}
-
-fn default_lock_notif_mode() -> String {
-    "full".into()
-}
-
-fn default_banner_timeout_ms() -> u32 {
-    4200
-}
-
-fn default_seen_notif_apps() -> Vec<String> {
-    vec!["系统通知".into(), "日历".into()]
-}
-
-fn default_presets() -> Vec<u8> {
-    vec![33, 50, 67, 100]
-}
-
-fn default_launch_mode() -> String {
-    "new-col".into()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShellPrefsDto {
-    #[serde(default)]
-    pub skin: String,
-    #[serde(default = "default_accent")]
-    pub accent: String,
-    #[serde(default = "default_wallpaper")]
-    pub wallpaper: String,
-    #[serde(default = "default_true")]
-    pub auto_rotate: bool,
-    #[serde(default)]
-    pub dnd: bool,
-    #[serde(default = "default_true")]
-    pub dnd_fullscreen: bool,
-    #[serde(default)]
-    pub dnd_schedule_enabled: bool,
-    #[serde(default = "default_dnd_start")]
-    pub dnd_start: String,
-    #[serde(default = "default_dnd_end")]
-    pub dnd_end: String,
-    #[serde(default = "default_lock_notif_mode")]
-    pub lock_notif_mode: String,
-    #[serde(default = "default_banner_timeout_ms")]
-    pub banner_timeout_ms: u32,
-    #[serde(default = "default_seen_notif_apps")]
-    pub seen_notif_apps: Vec<String>,
-    #[serde(default)]
-    pub muted_notif_apps: Vec<String>,
-    #[serde(default = "default_true")]
-    pub standby_companion: bool,
-    #[serde(default)]
-    pub night_light: bool,
-    #[serde(default)]
-    pub reading_mode: bool,
-    #[serde(default = "default_true")]
-    #[serde(alias = "high_refresh_144")]
-    pub high_refresh: bool,
-    #[serde(default)]
-    pub pen_corners: bool,
-    #[serde(default)]
-    pub pen_orb: bool,
-    #[serde(default = "default_corner_left_dto")]
-    pub corner_left: String,
-    #[serde(default = "default_corner_right_dto")]
-    pub corner_right: String,
-    #[serde(default = "default_presets")]
-    pub win_width_presets: Vec<u8>,
-    #[serde(default = "default_true")]
-    pub aspect_locked_presets: bool,
-    #[serde(default)]
-    pub keep_awake: bool,
-    #[serde(default = "default_true")]
-    pub keep_awake_persist: bool,
-    #[serde(default = "default_true")]
-    pub dsi_hdr: bool,
-    #[serde(default)]
-    pub cc_tiles: Vec<String>,
-    #[serde(default)]
-    pub favorites: Vec<String>,
-    #[serde(default = "default_launch_mode")]
-    pub launch_mode: String,
-    #[serde(default = "default_true")]
-    pub show_power_w: bool,
-    #[serde(default)]
-    pub show_netspeed: bool,
-    #[serde(default)]
-    pub show_seconds: bool,
-    #[serde(default = "default_true")]
-    pub show_battery_pct: bool,
-    #[serde(default)]
-    pub tray_collapse: bool,
-    #[serde(default = "default_font_scale_dto")]
-    pub font_scale: f32,
-    #[serde(default = "default_gaps_dto")]
-    pub gaps: u16,
-    #[serde(default = "default_corner_radius_dto")]
-    pub corner_radius: u16,
-    #[serde(default = "default_true")]
-    pub focus_ring: bool,
-    #[serde(default = "default_border_width_dto")]
-    pub border_width: u16,
-    #[serde(default = "default_border_color_dto")]
-    pub border_color: String,
-    #[serde(default = "default_animation_speed_dto")]
-    pub animation_speed: f32,
-    #[serde(default = "default_charge_limit_dto")]
-    pub charge_limit: u8,
-}
-
-fn default_font_scale_dto() -> f32 {
-    1.0
-}
-fn default_gaps_dto() -> u16 {
-    12
-}
-fn default_corner_radius_dto() -> u16 {
-    8
-}
-fn default_border_width_dto() -> u16 {
-    2
-}
-fn default_border_color_dto() -> String {
-    "#3b82f6".into()
-}
-fn default_animation_speed_dto() -> f32 {
-    1.0
-}
-fn default_charge_limit_dto() -> u8 {
-    90
-}
-fn default_corner_left_dto() -> String {
-    "quick_note".into()
-}
-fn default_corner_right_dto() -> String {
-    "screenshot_annot".into()
-}
-
-impl Default for ShellPrefsDto {
-    fn default() -> Self {
-        Self::from_unified(&UnifiedConfig::default())
-    }
-}
-
-impl ShellPrefsDto {
-    pub fn from_unified(c: &UnifiedConfig) -> Self {
-        Self {
-            skin: c.appearance.skin.clone(),
-            accent: c.appearance.accent.clone(),
-            wallpaper: c.appearance.wallpaper.clone(),
-            auto_rotate: c.display.auto_rotate,
-            dnd: c.notifications.dnd,
-            dnd_fullscreen: c.notifications.dnd_fullscreen,
-            dnd_schedule_enabled: c.notifications.dnd_schedule_enabled,
-            dnd_start: c.notifications.dnd_start.clone(),
-            dnd_end: c.notifications.dnd_end.clone(),
-            lock_notif_mode: c.notifications.lock_notif_mode.clone(),
-            banner_timeout_ms: c.notifications.banner_timeout_ms,
-            seen_notif_apps: c.notifications.seen_apps.clone(),
-            muted_notif_apps: c.notifications.muted_apps.clone(),
-            standby_companion: c.power.standby_companion,
-            night_light: c.display.night_light,
-            reading_mode: c.display.reading_mode,
-            high_refresh: c.display.high_refresh,
-            pen_corners: c.input.pen_corners,
-            pen_orb: c.input.pen_orb,
-            corner_left: c.input.corner_left.clone(),
-            corner_right: c.input.corner_right.clone(),
-            win_width_presets: c.window.width_presets.clone(),
-            aspect_locked_presets: c.window.aspect_locked_presets,
-            keep_awake: c.power.keep_awake,
-            keep_awake_persist: c.power.keep_awake_persist,
-            dsi_hdr: c.display.hdr,
-            cc_tiles: c.control_center.tiles.clone(),
-            favorites: c.control_center.favorites.clone(),
-            launch_mode: c.window.launch_mode.clone(),
-            show_power_w: c.topbar.show_power_w,
-            show_netspeed: c.topbar.show_netspeed,
-            show_seconds: c.topbar.show_seconds,
-            show_battery_pct: c.topbar.show_battery_pct,
-            tray_collapse: c.topbar.tray_collapse,
-            font_scale: c.appearance.font_scale,
-            gaps: c.window.gaps,
-            corner_radius: c.window.corner_radius,
-            focus_ring: c.window.focus_ring,
-            border_width: c.window.border_width,
-            border_color: c.window.border_color.clone(),
-            animation_speed: c.window.animation_speed,
-            charge_limit: c.hardware.charge_limit,
-        }
-    }
-    pub fn is_light_skin(&self) -> bool {
-        matches!(self.skin.as_str(), "glass-light" | "solid-light")
-    }
-
-    pub fn accent_idx(&self) -> usize {
-        ACCENT_IDS
-            .iter()
-            .position(|&id| id == self.accent.trim())
-            .unwrap_or(0)
-    }
-
-    pub fn presets_csv(&self) -> String {
-        self.win_width_presets
-            .iter()
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join(",")
-    }
-
-    pub fn is_app_muted(&self, app_name: &str) -> bool {
-        let target = app_name.trim();
-        !target.is_empty()
-            && self
-                .muted_notif_apps
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(target) || m == target)
-    }
-}
-
-pub async fn get_shell_prefs(_conn: &zbus::Connection) -> Option<ShellPrefsDto> {
-    Some(ShellPrefsDto::from_unified(&config::load_or_migrate()))
-}
 
 pub fn parse_bool_pref(s: &str) -> Option<bool> {
     match s.trim() {
@@ -390,19 +146,29 @@ pub fn apply_pref_kv(c: &mut UnifiedConfig, key: &str, value_json: &str) -> bool
         "night_light" => { let Some(b) = parse_b(t) else { return false; }; c.display.night_light = b; }
         "reading_mode" => { let Some(b) = parse_b(t) else { return false; }; c.display.reading_mode = b; }
         "high_refresh" | "high_refresh_144" => { let Some(b) = parse_b(t) else { return false; }; c.display.high_refresh = b; }
-        "dsi_hdr" | "hdr" => { let Some(b) = parse_b(t) else { return false; }; c.display.hdr = b; }
-        "standby_companion" => { let Some(b) = parse_b(t) else { return false; }; c.power.standby_companion = b; }
-        "keep_awake" => { let Some(b) = parse_b(t) else { return false; }; c.power.keep_awake = b; }
+        "dsi_hdr" | "hdr" => {
+            let Some(b) = parse_b(t) else { return false; };
+            return c.set_schema_field_json("display", "hdr", &serde_json::Value::Bool(b));
+        }
+        "keep_awake" => {
+            let Some(b) = parse_b(t) else { return false; };
+            return c.set_schema_field_json("power", "keep_awake", &serde_json::Value::Bool(b));
+        }
         "keep_awake_persist" => { let Some(b) = parse_b(t) else { return false; }; c.power.keep_awake_persist = b; }
         "dnd" => { let Some(b) = parse_b(t) else { return false; }; c.notifications.dnd = b; }
         "dnd_fullscreen" => { let Some(b) = parse_b(t) else { return false; }; c.notifications.dnd_fullscreen = b; }
         "dnd_schedule_enabled" => { let Some(b) = parse_b(t) else { return false; }; c.notifications.dnd_schedule_enabled = b; }
         "pen_corners" => { let Some(b) = parse_b(t) else { return false; }; c.input.pen_corners = b; }
         "pen_orb" => { let Some(b) = parse_b(t) else { return false; }; c.input.pen_orb = b; }
+        "pen_slot_action" => {
+            let s = parse_s(t);
+            if !config::PEN_SLOT_ACTIONS.iter().any(|&(id, _)| id == s.trim()) { return false; }
+            c.input.pen_slot_action = s.trim().to_string();
+        }
         "aspect_locked_presets" => { let Some(b) = parse_b(t) else { return false; }; c.window.aspect_locked_presets = b; }
         "launch_mode" => {
             let s = parse_s(t);
-            if !matches!(s.trim(), "new-col" | "stack" | "new-ws") {
+            if !matches!(s.trim(), "new-col" | "new-ws") {
                 return false;
             }
             c.window.launch_mode = s.trim().to_string();
@@ -466,6 +232,10 @@ pub fn apply_pref_kv(c: &mut UnifiedConfig, key: &str, value_json: &str) -> bool
             let Ok(v) = t.trim_matches('"').parse::<u16>() else { return false; };
             c.window.gaps = v.min(64);
         }
+        "outer_flush" => {
+            let Some(b) = parse_b(t) else { return false; };
+            c.window.outer_flush = b;
+        }
         "corner_radius" => {
             let Ok(v) = t.trim_matches('"').parse::<u16>() else { return false; };
             c.window.corner_radius = v.min(48);
@@ -507,7 +277,24 @@ pub fn apply_pref_kv(c: &mut UnifiedConfig, key: &str, value_json: &str) -> bool
             if !config::CORNER_ACTIONS.iter().any(|&(id, _)| id == s.trim()) { return false; }
             c.input.corner_right = s.trim().to_string();
         }
-        _ => return false,
+        "osk_mode" | "osk.mode" => {
+            let s = parse_s(t);
+            let m = s.trim().to_ascii_lowercase();
+            if !matches!(m.as_str(), "dock" | "side" | "split" | "float") {
+                return false;
+            }
+            c.osk.mode = m;
+        }
+        _ => {
+            // Schema fallback: allow direct `"section.key"` updates validated against `define_config_schema!`.
+            if let Some((sec, k)) = key.trim().split_once('.') {
+                let Ok(jv) = serde_json::from_str::<serde_json::Value>(t) else {
+                    return false;
+                };
+                return c.set_schema_field_json(sec.trim(), k.trim(), &jv);
+            }
+            return false;
+        }
     }
     true
 }
@@ -591,8 +378,8 @@ mod tests {
     #[test]
     fn parse_width_presets_input_covers_formats_clamping_and_suspects() {
         // 平板真实样本：config.toml 默认列宽档位转 CSV 后可无损往返解析
-        let real_dto = ShellPrefsDto::from_unified(&config::parse_config_str(REAL_CONFIG_TOML).unwrap());
-        assert_eq!(parse_width_presets_input(&real_dto.presets_csv()), Some(vec![33, 50, 67, 100]));
+        let real_cfg = config::parse_config_str(REAL_CONFIG_TOML).unwrap();
+        assert_eq!(parse_width_presets_input(&real_cfg.presets_csv()), Some(vec![33, 50, 67, 100]));
 
         // 构造样例：JSON 数组、JSON 百分比字符串、乱序去重、2..=5 数量边界与 20..=100 限幅
         assert_eq!(parse_width_presets_input("[100, 50, 33, 50]"), Some(vec![33, 50, 100]));
@@ -644,5 +431,27 @@ mod tests {
         assert_eq!(parse_hm_minutes("+7:+5"), None);
         assert!(!is_hm_in_window(1440, "22:00", "07:00"));
         assert!(!is_hm_in_window(u16::MAX, "22:00", "07:00"));
+    }
+}
+
+#[cfg(test)]
+mod pve_c4_tests {
+    use super::*;
+
+    #[test]
+    fn c4_shell_pref_pen_slot_action_validator_and_dto_mapping() {
+        let mut c = UnifiedConfig::default();
+        assert!(apply_pref_kv(&mut c, "pen_slot_action", "\"quick_note\""));
+        assert_eq!(c.input.pen_slot_action, "quick_note");
+        assert!(apply_pref_kv(&mut c, "pen_slot_action", "pen_orb"));
+        assert_eq!(c.input.pen_slot_action, "pen_orb");
+        assert!(apply_pref_kv(&mut c, "pen_slot_action", "\"none\""));
+        assert_eq!(c.input.pen_slot_action, "none");
+        // Strict validator rejects unknown action ids without mutating state.
+        assert!(!apply_pref_kv(&mut c, "pen_slot_action", "\"bogus\""));
+        assert_eq!(c.input.pen_slot_action, "none");
+
+        let c_default = UnifiedConfig::default();
+        assert_eq!(c_default.input.pen_slot_action, "none");
     }
 }

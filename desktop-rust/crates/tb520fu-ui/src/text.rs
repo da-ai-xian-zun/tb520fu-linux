@@ -70,6 +70,8 @@ pub struct TextEngine {
     emoji_swash_cache: SwashCache,
     scratch: Buffer,
     shape_cache: HashMap<ShapeKey, ShapedRun>,
+    seen_r8_resets: u64,
+    swash_resets: u64,
 }
 
 impl Default for TextEngine {
@@ -161,7 +163,14 @@ impl TextEngine {
             emoji_swash_cache: SwashCache::new(),
             scratch,
             shape_cache: HashMap::with_capacity(1024),
+            seen_r8_resets: 0,
+            swash_resets: 0,
         }
+    }
+
+    /// Return `(shape_cache_len, swash_resets)` for long-uptime diagnostic heartbeats.
+    pub fn cache_stats(&self) -> (usize, u64) {
+        (self.shape_cache.len(), self.swash_resets)
     }
 
     fn ensure_emoji_fs(&mut self) {
@@ -201,11 +210,27 @@ impl TextEngine {
             wrap_w_q,
             max_lines: max_lines_u16,
         };
+        let cur_r8_resets = AtlasBank::global()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats()
+            .r8_resets;
+        if cur_r8_resets != self.seen_r8_resets {
+            self.seen_r8_resets = cur_r8_resets;
+            // Bound `cosmic_text::SwashCache` internal HashMaps across 10–20h+ uptime whenever
+            // the GPU R8 glyph shelf wraps around.
+            self.swash_cache = SwashCache::new();
+            self.emoji_swash_cache = SwashCache::new();
+            self.swash_resets += 1;
+        }
         if let Some(hit) = self.shape_cache.get(&key) {
             return hit.clone();
         }
         if self.shape_cache.len() >= 1536 {
             self.shape_cache.clear();
+            self.swash_cache = SwashCache::new();
+            self.emoji_swash_cache = SwashCache::new();
+            self.swash_resets += 1;
         }
 
         let eff_px = (phys_px_q as f32) / 16.0;

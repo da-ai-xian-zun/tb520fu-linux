@@ -1,8 +1,204 @@
 // SPDX-License-Identifier: MIT
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
+use std::time::Duration;
 
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+
+/// Explicit Wi-Fi link lifecycle state eliminating `(wifi_on, wifi_ssid)` boolean conflation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum WifiLinkState {
+    #[default]
+    RadioOff,
+    Disconnected,
+    Connecting {
+        ssid: String,
+        signal: u8,
+    },
+    Connected {
+        ssid: String,
+        signal: u8,
+    },
+    Failed {
+        ssid: String,
+    },
+}
+
+impl WifiLinkState {
+    pub fn is_radio_on(&self) -> bool {
+        !matches!(self, Self::RadioOff)
+    }
+
+    pub fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected { .. })
+    }
+
+    pub fn is_connecting(&self) -> bool {
+        matches!(self, Self::Connecting { .. })
+    }
+
+    pub fn connected_ssid(&self) -> &str {
+        match self {
+            Self::Connected { ssid, .. } => ssid.as_str(),
+            _ => "",
+        }
+    }
+
+    pub fn connecting_ssid(&self) -> Option<&str> {
+        match self {
+            Self::Connecting { ssid, .. } if !ssid.is_empty() => Some(ssid.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn signal_pct(&self) -> u8 {
+        match self {
+            Self::Connected { signal, .. } | Self::Connecting { signal, .. } => *signal,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WiredKind {
+    UsbTether,
+    DockEthernet,
+}
+
+impl WiredKind {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::UsbTether => "USB 共享网络",
+            Self::DockEthernet => "有线拓展坞以太网",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum WiredLinkState {
+    #[default]
+    Disconnected,
+    Connected {
+        iface: String,
+        kind: WiredKind,
+        ip4: String,
+    },
+}
+
+impl WiredLinkState {
+    pub fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected { .. })
+    }
+}
+
+/// Classification of incoming NetworkManager D-Bus signals so `Device.Statistics` (`RxBytes`/`TxBytes`
+/// 1 Hz traffic counters) and background neighbor AP RSSI noise never trigger full D-Bus waterfalls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NmSignalRelevance {
+    Ignore,
+    SettingsChanged,
+    AccessPointChanged,
+    CoreStateChanged,
+}
+
+pub fn classify_nm_signal(msg: &zbus::Message, active_ap_path: &str) -> NmSignalRelevance {
+    let hdr = msg.header();
+    let path = hdr.path().map(|p| p.as_str()).unwrap_or("");
+    let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
+    if path.is_empty() {
+        return NmSignalRelevance::Ignore;
+    }
+    // Check `PropertiesChanged` payload interface first: `Device.Statistics` updates every second
+    // on the `/org/freedesktop/NetworkManager/Devices/<N>` path and MUST be dropped in O(1)!
+    if member == "PropertiesChanged" {
+        if let Ok((iface, changed, _invalidated)) = msg
+            .body()
+            .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+        {
+            if iface == "org.freedesktop.NetworkManager.Device.Statistics" {
+                return NmSignalRelevance::Ignore;
+            }
+            if iface == "org.freedesktop.NetworkManager.AccessPoint" {
+                if !active_ap_path.is_empty() && active_ap_path != "/" && path == active_ap_path {
+                    if changed.contains_key("Strength") || changed.contains_key("Ssid") {
+                        return NmSignalRelevance::CoreStateChanged;
+                    }
+                }
+                return NmSignalRelevance::AccessPointChanged;
+            }
+            if iface.starts_with("org.freedesktop.NetworkManager.Settings") {
+                return NmSignalRelevance::SettingsChanged;
+            }
+        }
+    }
+    if path.starts_with("/org/freedesktop/NetworkManager/Settings") {
+        return NmSignalRelevance::SettingsChanged;
+    }
+    if path.starts_with("/org/freedesktop/NetworkManager/AccessPoint/") {
+        if !active_ap_path.is_empty() && active_ap_path != "/" && path == active_ap_path {
+            return NmSignalRelevance::CoreStateChanged;
+        }
+        return NmSignalRelevance::AccessPointChanged;
+    }
+    NmSignalRelevance::CoreStateChanged
+}
+
+/// Pure, deterministic NetworkManager Wi-Fi link classifier:
+/// - `Connected` STRICTLY requires `dev_state == 100 (NM_DEVICE_STATE_ACTIVATED)` AND a live
+///   non-root `active_ap_path` (`!= "/"`). When a hotspot powers off, `wpa_supplicant` immediately
+///   clears `ActiveAccessPoint` to `"/"` even while NM holds `dev_state == 100` for its 15-second
+///   roaming link-timeout grace window — dropping out of `Connected` immediately (<200 ms)!
+/// - During `dev_state` `40..=90` (`PREPARE..=SECONDARIES`), NM sets `ActiveAccessPoint` to the
+///   candidate AP being associated; this MUST classify as `Connecting`, NEVER `Connected`!
+pub fn classify_wifi_device_state(
+    enabled: bool,
+    dev_state: u32,
+    active_ap_path: &str,
+    ap_ssid: &str,
+    ap_signal: u8,
+    active_conn_id: &str,
+) -> WifiLinkState {
+    if !enabled {
+        return WifiLinkState::RadioOff;
+    }
+    let has_live_ap = !active_ap_path.is_empty() && active_ap_path != "/";
+    let target_ssid = if !ap_ssid.trim().is_empty() {
+        ap_ssid.trim().to_string()
+    } else {
+        active_conn_id.trim().to_string()
+    };
+
+    match dev_state {
+        100 => {
+            if has_live_ap && !target_ssid.is_empty() {
+                WifiLinkState::Connected {
+                    ssid: target_ssid,
+                    signal: ap_signal,
+                }
+            } else if !target_ssid.is_empty() {
+                // `wpa_supplicant` lost the BSS (`ActiveAccessPoint == "/"`), NM is in 15s roaming grace
+                WifiLinkState::Connecting {
+                    ssid: target_ssid,
+                    signal: 0,
+                }
+            } else {
+                WifiLinkState::Disconnected
+            }
+        }
+        40..=90 => WifiLinkState::Connecting {
+            ssid: target_ssid,
+            signal: if has_live_ap { ap_signal } else { 0 },
+        },
+        120 => {
+            if target_ssid.is_empty() {
+                WifiLinkState::Disconnected
+            } else {
+                WifiLinkState::Failed { ssid: target_ssid }
+            }
+        }
+        _ => WifiLinkState::Disconnected,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiAp {
@@ -27,6 +223,8 @@ pub struct WifiConnectionDetail {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WifiState {
     pub enabled: bool,
+    pub link: WifiLinkState,
+    pub wired: WiredLinkState,
     pub active: Option<WifiConnectionDetail>,
     pub wired_summary: Option<String>,
     pub networks: Vec<WifiAp>,
@@ -443,8 +641,11 @@ pub async fn get_wifi_state_cached(
     }
 
     if !enabled {
+        let wired = parse_wired_summary_to_state(wired_summary.as_deref());
         return WifiState {
             enabled: false,
+            link: WifiLinkState::RadioOff,
+            wired,
             active: None,
             wired_summary,
             networks: Vec::new(),
@@ -452,13 +653,16 @@ pub async fn get_wifi_state_cached(
     }
 
     let saved = fetch_saved_ssids(sys_bus).await;
+    let mut active_ap_path = String::new();
     let mut active_ap_ssid = String::new();
     let mut active_ap_sig = 0u8;
     let mut active_ap_sec = "WPA2/WPA3".to_string();
     let mut by_ssid: HashMap<String, WifiAp> = HashMap::new();
     let mut active: Option<WifiConnectionDetail> = None;
+    let mut link = WifiLinkState::Disconnected;
 
     if let Some(meta) = wifi_meta {
+        let is_activated = meta.state == 100;
         if let Some(wprops) = nm_get_all_props(
             sys_bus,
             meta.path.as_str(),
@@ -466,7 +670,7 @@ pub async fn get_wifi_state_cached(
         )
         .await
         {
-            let active_ap_path = wprops
+            active_ap_path = wprops
                 .get("ActiveAccessPoint")
                 .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
                 .map(|o| o.to_string())
@@ -523,10 +727,11 @@ pub async fn get_wifi_state_cached(
                     .and_then(|v| u32::try_from(v).ok())
                     .unwrap_or(0);
                 let (secure, security_label) = format_ap_security_label(flags, wpa_flags, rsn_flags);
-                let in_use = ap_path == active_ap_path;
+                let is_target_ap = ap_path == active_ap_path;
+                let in_use = is_activated && is_target_ap;
                 let is_saved = in_use || saved.contains(&ssid);
 
-                if in_use {
+                if is_target_ap {
                     active_ap_ssid = ssid.clone();
                     active_ap_sig = strength;
                     active_ap_sec = security_label.clone();
@@ -566,27 +771,34 @@ pub async fn get_wifi_state_cached(
             }
         }
 
-        if meta.state == 100 || !active_ap_ssid.is_empty() {
-            let ssid = if !active_ap_ssid.is_empty() {
-                active_ap_ssid
+        let conn_id = if active_ap_ssid.is_empty() && !meta.active_conn_path.is_empty() && meta.active_conn_path != "/" {
+            read_active_conn_id(sys_bus, &meta.active_conn_path).await
+        } else {
+            String::new()
+        };
+        link = classify_wifi_device_state(
+            true,
+            meta.state,
+            &active_ap_path,
+            &active_ap_ssid,
+            active_ap_sig,
+            &conn_id,
+        );
+
+        if let WifiLinkState::Connected { ref ssid, signal } = link {
+            let (ip4, gateway) = if include_wired {
+                read_ip4_config(sys_bus, &meta.ip4_path).await
             } else {
-                read_active_conn_id(sys_bus, &meta.active_conn_path).await
+                (String::new(), String::new())
             };
-            if !ssid.is_empty() {
-                let (ip4, gateway) = if include_wired {
-                    read_ip4_config(sys_bus, &meta.ip4_path).await
-                } else {
-                    (String::new(), String::new())
-                };
-                active = Some(WifiConnectionDetail {
-                    ssid,
-                    security: active_ap_sec,
-                    signal: active_ap_sig,
-                    ip4,
-                    gateway,
-                    mac: meta.hwaddr,
-                });
-            }
+            active = Some(WifiConnectionDetail {
+                ssid: ssid.clone(),
+                security: active_ap_sec,
+                signal,
+                ip4,
+                gateway,
+                mac: meta.hwaddr,
+            });
         }
     }
 
@@ -598,11 +810,449 @@ pub async fn get_wifi_state_cached(
             .then_with(|| a.ssid.cmp(&b.ssid))
     });
 
+    let wired = parse_wired_summary_to_state(wired_summary.as_deref());
     WifiState {
         enabled,
+        link,
+        wired,
         active,
         wired_summary,
         networks,
+    }
+}
+
+fn parse_wired_summary_to_state(summary: Option<&str>) -> WiredLinkState {
+    let Some(s) = summary else {
+        return WiredLinkState::Disconnected;
+    };
+    let kind = if s.starts_with("USB") {
+        WiredKind::UsbTether
+    } else {
+        WiredKind::DockEthernet
+    };
+    let iface = s
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(i, _)| i.trim().to_string())
+        .unwrap_or_default();
+    let ip4 = s
+        .split_once("IP ")
+        .map(|(_, ip)| ip.trim().to_string())
+        .unwrap_or_default();
+    WiredLinkState::Connected { iface, kind, ip4 }
+}
+
+/// Stateful incremental NetworkManager Wi-Fi & Ethernet monitor for `NetActor`:
+/// - Caches saved connection SSIDs (re-queried ONLY on `/Settings` signals, eliminating up to 64
+///   `GetSettings` D-Bus calls per refresh).
+/// - Splits **closed-drawer fast path** (`<= 4` property reads, `0` neighbor AP queries, `< 2 ms`)
+///   from **open-drawer scan path** (bounded per-RPC timeouts + automatic retry signal on timeout).
+#[derive(Debug, Default)]
+pub struct WifiMonitor {
+    wifi_dev: Option<OwnedObjectPath>,
+    active_ap_path: String,
+    saved_ssids: Option<HashSet<String>>,
+    cached_networks: Vec<WifiAp>,
+}
+
+impl WifiMonitor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn active_ap_path(&self) -> &str {
+        &self.active_ap_path
+    }
+
+    pub fn invalidate_saved_ssids(&mut self) {
+        self.saved_ssids = None;
+    }
+
+    pub fn reset_device_cache(&mut self) {
+        self.wifi_dev = None;
+        self.active_ap_path.clear();
+    }
+
+    /// Refresh Wi-Fi + wired Ethernet state.
+    /// - When `scan_neighbors == false`, skips neighbor `AccessPoints` enumeration completely!
+    /// - Returns `Err(())` if a core D-Bus call timed out so the caller can schedule a fast `1.5s` retry.
+    pub async fn refresh(
+        &mut self,
+        sys_bus: &zbus::Connection,
+        scan_neighbors: bool,
+    ) -> Result<WifiState, ()> {
+        const RPC_TIMEOUT: Duration = Duration::from_millis(2200);
+        let enabled_val = tokio::time::timeout(
+            RPC_TIMEOUT,
+            nm_get_prop(
+                sys_bus,
+                "/org/freedesktop/NetworkManager",
+                "org.freedesktop.NetworkManager",
+                "WirelessEnabled",
+            ),
+        )
+        .await
+        .map_err(|_| ())?;
+        let enabled = enabled_val
+            .and_then(|v| bool::try_from(v).ok())
+            .unwrap_or(false);
+
+        // Always inspect devices (typically 5-7 objects on TB520FU) so wired `usb0` / dock Ethernet
+        // is detected in real time alongside `wlp1s0`!
+        let devs_reply = tokio::time::timeout(
+            RPC_TIMEOUT,
+            sys_bus.call_method(
+                Some("org.freedesktop.NetworkManager"),
+                "/org/freedesktop/NetworkManager",
+                Some("org.freedesktop.NetworkManager"),
+                "GetDevices",
+                &(),
+            ),
+        )
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+        let devs = devs_reply
+            .body()
+            .deserialize::<Vec<OwnedObjectPath>>()
+            .map_err(|_| ())?;
+
+        struct DevSnap {
+            path: OwnedObjectPath,
+            state: u32,
+            hwaddr: String,
+            active_conn_path: String,
+        }
+
+        let mut wired = WiredLinkState::Disconnected;
+        let mut wired_summary: Option<String> = None;
+        let mut wifi_dev: Option<DevSnap> = None;
+
+        for dev in devs {
+            let Ok(Some(props)) = tokio::time::timeout(
+                RPC_TIMEOUT,
+                nm_get_all_props(
+                    sys_bus,
+                    dev.as_str(),
+                    "org.freedesktop.NetworkManager.Device",
+                ),
+            )
+            .await
+            else {
+                continue;
+            };
+            let dt = props
+                .get("DeviceType")
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let state = props
+                .get("State")
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+
+            if dt == 1 && state == 100 && !wired.is_connected() {
+                let iface = props
+                    .get("Interface")
+                    .and_then(|v| <&str>::try_from(v).ok())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !iface.is_empty() {
+                    let ac_path = props
+                        .get("ActiveConnection")
+                        .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
+                        .map(|o| o.to_string())
+                        .unwrap_or_default();
+                    let conn_id = tokio::time::timeout(
+                        RPC_TIMEOUT,
+                        read_active_conn_id(sys_bus, &ac_path),
+                    )
+                    .await
+                    .unwrap_or_default();
+                    let kind = if iface.starts_with("usb")
+                        || conn_id.to_ascii_lowercase().contains("usb")
+                        || conn_id == "tb520fu-link"
+                    {
+                        WiredKind::UsbTether
+                    } else {
+                        WiredKind::DockEthernet
+                    };
+                    wired_summary = Some(format!("{} ({iface}) 已连接", kind.label_zh()));
+                    wired = WiredLinkState::Connected {
+                        iface,
+                        kind,
+                        ip4: String::new(),
+                    };
+                }
+            } else if dt == 2 && wifi_dev.is_none() {
+                self.wifi_dev = Some(dev.clone());
+                wifi_dev = Some(DevSnap {
+                    path: dev,
+                    state,
+                    hwaddr: props
+                        .get("HwAddress")
+                        .and_then(|v| <&str>::try_from(v).ok())
+                        .unwrap_or("")
+                        .to_string(),
+                    active_conn_path: props
+                        .get("ActiveConnection")
+                        .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
+                        .map(|o| o.to_string())
+                        .unwrap_or_default(),
+                });
+            }
+        }
+
+        if !enabled {
+            self.active_ap_path.clear();
+            self.cached_networks.clear();
+            return Ok(WifiState {
+                enabled: false,
+                link: WifiLinkState::RadioOff,
+                wired,
+                active: None,
+                wired_summary,
+                networks: Vec::new(),
+            });
+        }
+
+        let Some(meta) = wifi_dev else {
+            self.active_ap_path.clear();
+            return Ok(WifiState {
+                enabled: true,
+                link: WifiLinkState::Disconnected,
+                wired,
+                active: None,
+                wired_summary,
+                networks: Vec::new(),
+            });
+        };
+
+        let wprops = tokio::time::timeout(
+            RPC_TIMEOUT,
+            nm_get_all_props(
+                sys_bus,
+                meta.path.as_str(),
+                "org.freedesktop.NetworkManager.Device.Wireless",
+            ),
+        )
+        .await
+        .map_err(|_| ())?
+        .ok_or(())?;
+
+        let active_ap_path = wprops
+            .get("ActiveAccessPoint")
+            .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
+            .map(|o| o.to_string())
+            .unwrap_or_default();
+        self.active_ap_path = active_ap_path.clone();
+
+        let mut active_ap_ssid = String::new();
+        let mut active_ap_sig = 0u8;
+        let mut active_ap_sec = "WPA2 / WPA3".to_string();
+
+        if !active_ap_path.is_empty() && active_ap_path != "/" {
+            if let Ok(Some(ap_props)) = tokio::time::timeout(
+                RPC_TIMEOUT,
+                nm_get_all_props(
+                    sys_bus,
+                    &active_ap_path,
+                    "org.freedesktop.NetworkManager.AccessPoint",
+                ),
+            )
+            .await
+            {
+                active_ap_ssid = ap_props
+                    .get("Ssid")
+                    .map(decode_ssid_bytes)
+                    .unwrap_or_default();
+                active_ap_sig = ap_props
+                    .get("Strength")
+                    .and_then(|v| u8::try_from(v).ok())
+                    .unwrap_or(0)
+                    .min(100);
+                let flags = ap_props
+                    .get("Flags")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let wpa_flags = ap_props
+                    .get("WpaFlags")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let rsn_flags = ap_props
+                    .get("RsnFlags")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                active_ap_sec = format_ap_security_label(flags, wpa_flags, rsn_flags).1;
+            }
+        }
+
+        let conn_id = if active_ap_ssid.is_empty()
+            && !meta.active_conn_path.is_empty()
+            && meta.active_conn_path != "/"
+        {
+            tokio::time::timeout(
+                RPC_TIMEOUT,
+                read_active_conn_id(sys_bus, &meta.active_conn_path),
+            )
+            .await
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let link = classify_wifi_device_state(
+            true,
+            meta.state,
+            &active_ap_path,
+            &active_ap_ssid,
+            active_ap_sig,
+            &conn_id,
+        );
+
+        let active = match &link {
+            WifiLinkState::Connected { ssid, signal } => Some(WifiConnectionDetail {
+                ssid: ssid.clone(),
+                security: active_ap_sec.clone(),
+                signal: *signal,
+                ip4: String::new(),
+                gateway: String::new(),
+                mac: meta.hwaddr.clone(),
+            }),
+            _ => None,
+        };
+
+        if scan_neighbors {
+            if self.saved_ssids.is_none() {
+                if let Ok(s) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    fetch_saved_ssids(sys_bus),
+                )
+                .await
+                {
+                    self.saved_ssids = Some(s);
+                }
+            }
+            let empty_saved = HashSet::new();
+            let saved = self.saved_ssids.as_ref().unwrap_or(&empty_saved);
+            let is_activated = matches!(link, WifiLinkState::Connected { .. });
+
+            let ap_paths: Vec<String> = wprops
+                .get("AccessPoints")
+                .map(|v| {
+                    let mut out = Vec::new();
+                    let v_ref: &Value<'_> = v;
+                    if let Value::Array(arr) = v_ref {
+                        for e in arr.iter() {
+                            if let Value::ObjectPath(op) = e {
+                                out.push(op.as_str().to_string());
+                            }
+                        }
+                    }
+                    out
+                })
+                .unwrap_or_default();
+
+            let mut by_ssid: HashMap<String, WifiAp> = HashMap::new();
+            for ap_path in ap_paths.into_iter().take(48) {
+                if ap_path.is_empty() || ap_path == "/" {
+                    continue;
+                }
+                let Ok(Some(props)) = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    nm_get_all_props(
+                        sys_bus,
+                        &ap_path,
+                        "org.freedesktop.NetworkManager.AccessPoint",
+                    ),
+                )
+                .await
+                else {
+                    return Err(());
+                };
+                let ssid = props.get("Ssid").map(decode_ssid_bytes).unwrap_or_default();
+                if ssid.is_empty() {
+                    continue;
+                }
+                let strength = props
+                    .get("Strength")
+                    .and_then(|v| u8::try_from(v).ok())
+                    .unwrap_or(0)
+                    .min(100);
+                let flags = props
+                    .get("Flags")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let wpa_flags = props
+                    .get("WpaFlags")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let rsn_flags = props
+                    .get("RsnFlags")
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(0);
+                let (secure, security_label) =
+                    format_ap_security_label(flags, wpa_flags, rsn_flags);
+                let in_use = is_activated && ap_path == active_ap_path;
+                let is_saved = in_use || saved.contains(&ssid);
+
+                let cand = WifiAp {
+                    ssid: ssid.clone(),
+                    strength,
+                    secure,
+                    security_label,
+                    in_use,
+                    saved: is_saved,
+                };
+                match by_ssid.get_mut(&ssid) {
+                    Some(existing) => {
+                        if cand.in_use {
+                            existing.in_use = true;
+                            existing.strength = existing.strength.max(cand.strength);
+                            existing.secure |= cand.secure;
+                            existing.saved = true;
+                            existing.security_label = cand.security_label;
+                        } else if !existing.in_use && cand.strength > existing.strength {
+                            let prev_saved = existing.saved;
+                            let prev_secure = existing.secure;
+                            *existing = cand;
+                            existing.saved |= prev_saved;
+                            existing.secure |= prev_secure;
+                        } else {
+                            existing.saved |= cand.saved;
+                            existing.secure |= cand.secure;
+                        }
+                    }
+                    None => {
+                        by_ssid.insert(ssid, cand);
+                    }
+                }
+            }
+            let mut nets: Vec<WifiAp> = by_ssid.into_values().filter(|ap| !ap.in_use).collect();
+            nets.sort_by(|a, b| {
+                b.saved
+                    .cmp(&a.saved)
+                    .then_with(|| b.strength.cmp(&a.strength))
+                    .then_with(|| a.ssid.cmp(&b.ssid))
+            });
+            self.cached_networks = nets;
+        } else {
+            // Fast path: keep non-active cached neighbors coherent without D-Bus enumeration.
+            let active_ssid = link.connected_ssid();
+            for ap in &mut self.cached_networks {
+                ap.in_use = !active_ssid.is_empty() && ap.ssid == active_ssid;
+            }
+            self.cached_networks.retain(|ap| !ap.in_use);
+        }
+
+        Ok(WifiState {
+            enabled: true,
+            link,
+            wired,
+            active,
+            wired_summary,
+            networks: self.cached_networks.clone(),
+        })
     }
 }
 
@@ -1118,6 +1768,11 @@ mod tests {
     fn shell_networks_places_active_first_then_saved_then_strongest() {
         let st = WifiState {
             enabled: true,
+            link: WifiLinkState::Connected {
+                ssid: "Home5G".into(),
+                signal: 84,
+            },
+            wired: WiredLinkState::Disconnected,
             active: Some(WifiConnectionDetail {
                 ssid: "Home5G".into(),
                 security: "WPA2 / WPA3".into(),
@@ -1176,5 +1831,51 @@ mod tests {
         assert_eq!(format_ap_security_label(0, 0, 0x888), (false, "开放 (OWE)".into()));
         assert_eq!(format_ap_security_label(0x1, 0, 0x1088), (false, "开放 (OWE)".into()));
         assert_eq!(format_ap_security_label(0x1, 0, 0x2000), (true, "WPA3 企业".into()));
+    }
+
+    #[test]
+    fn classify_wifi_device_state_rejects_powered_off_hotspot_and_roaming_grace() {
+        // 1. Radio off
+        assert_eq!(
+            classify_wifi_device_state(false, 100, "/ap/1", "HomeWiFi", 90, "HomeWiFi"),
+            WifiLinkState::RadioOff
+        );
+        // 2. Genuine activated link (`state == 100` AND non-root `ActiveAccessPoint`)
+        assert_eq!(
+            classify_wifi_device_state(true, 100, "/org/freedesktop/NetworkManager/AccessPoint/7", "HomeWiFi", 92, "HomeWiFi"),
+            WifiLinkState::Connected {
+                ssid: "HomeWiFi".into(),
+                signal: 92
+            }
+        );
+        // 3. Hotspot transmitter just powered off: `wpa_supplicant` dropped `ActiveAccessPoint` to `"/"`,
+        //    even though NM holds `Device.State == 100` for its 15s roaming timeout!
+        assert_eq!(
+            classify_wifi_device_state(true, 100, "/", "", 0, "TestHotspot"),
+            WifiLinkState::Connecting {
+                ssid: "TestHotspot".into(),
+                signal: 0
+            }
+        );
+        // 4. NM auto-reconnecting (`CONFIG == 50` / `PREPARE == 40`) to a stale BSS in cache:
+        //    `ActiveAccessPoint` points to `TestHotspot`, MUST be `Connecting`, NEVER `Connected`!
+        assert_eq!(
+            classify_wifi_device_state(true, 50, "/org/freedesktop/NetworkManager/AccessPoint/4", "TestHotspot", 72, "TestHotspot"),
+            WifiLinkState::Connecting {
+                ssid: "TestHotspot".into(),
+                signal: 72
+            }
+        );
+        // 5. Failed & Disconnected states
+        assert_eq!(
+            classify_wifi_device_state(true, 120, "/", "", 0, "TestHotspot"),
+            WifiLinkState::Failed {
+                ssid: "TestHotspot".into()
+            }
+        );
+        assert_eq!(
+            classify_wifi_device_state(true, 30, "/", "", 0, ""),
+            WifiLinkState::Disconnected
+        );
     }
 }

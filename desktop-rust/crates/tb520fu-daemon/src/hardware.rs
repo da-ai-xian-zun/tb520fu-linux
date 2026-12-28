@@ -28,50 +28,114 @@ pub const HQ_PROP_BATTERY_CV: i32 = 37;
 
 pub const BYPASS_CHARGE_LIMIT_PCT: u8 = 90;
 
+const HQ_SYSFS_DEVICES: &str = "/sys/bus/auxiliary/devices";
+
 /// Thread-safe, mutex-serialized accessor for `pmic_glink.power-supply.*/lenovo_qi_{prop,value}`
 /// shared between battery protection/maintenance controls and stylus Qi wireless charging so
 /// two threads can never interleave selector (`lenovo_qi_prop`) and data (`lenovo_qi_value`) I/O.
-#[derive(Default)]
 pub struct LenovoHqSysfs {
     dir: Mutex<Option<PathBuf>>,
+    devices_root: PathBuf,
+    #[cfg(test)]
+    fail_prop: Mutex<Option<i32>>,
+}
+
+impl Default for LenovoHqSysfs {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LenovoHqSysfs {
     pub fn new() -> Self {
         Self {
             dir: Mutex::new(None),
+            devices_root: PathBuf::from(HQ_SYSFS_DEVICES),
+            #[cfg(test)]
+            fail_prop: Mutex::new(None),
         }
     }
 
-    fn resolve_dir_locked(slot: &mut Option<PathBuf>) -> Option<PathBuf> {
+    fn is_stale_error(err: &std::io::Error) -> bool {
+        matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENODEV))
+            || err.kind() == std::io::ErrorKind::NotFound
+    }
+
+    fn resolve_dir_locked(slot: &mut Option<PathBuf>, root: &Path) -> Option<PathBuf> {
+        // ADSP SSR / pmic_glink rebind can renumber `pmic_glink.power-supply.0` -> `.1`.
+        // Drop a cached path that no longer exists so the next access re-probes.
+        if slot.as_ref().is_some_and(|p| !p.is_dir()) {
+            *slot = None;
+        }
         if slot.is_none() {
-            let entries = fs::read_dir("/sys/bus/auxiliary/devices").ok()?;
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|s| s.starts_with("pmic_glink.power-supply."))
-                    && p.join("lenovo_qi_value").exists()
-                {
-                    *slot = Some(p);
-                    break;
+            if let Ok(entries) = fs::read_dir(root) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|s| s.starts_with("pmic_glink.power-supply."))
+                        && p.join("lenovo_qi_value").exists()
+                    {
+                        *slot = Some(p);
+                        break;
+                    }
                 }
             }
         }
         slot.clone()
     }
 
+    fn set_once(&self, prop: i32, value: i32) -> bool {
+        #[cfg(test)]
+        {
+            let fail = lock_unpoison(&self.fail_prop);
+            if *fail == Some(prop) {
+                return false;
+            }
+        }
+        let mut guard = lock_unpoison(&self.dir);
+        let Some(d) = Self::resolve_dir_locked(&mut guard, &self.devices_root) else {
+            return false;
+        };
+        if let Err(err) = fs::write(d.join("lenovo_qi_prop"), prop.to_string()) {
+            if Self::is_stale_error(&err) {
+                *guard = None;
+            }
+            return false;
+        }
+        if let Err(err) = fs::write(d.join("lenovo_qi_value"), value.to_string()) {
+            if Self::is_stale_error(&err) {
+                *guard = None;
+            }
+            return false;
+        }
+        true
+    }
+
+    fn get_once(&self, prop: i32) -> Option<i32> {
+        let mut guard = lock_unpoison(&self.dir);
+        let d = Self::resolve_dir_locked(&mut guard, &self.devices_root)?;
+        if let Err(err) = fs::write(d.join("lenovo_qi_prop"), prop.to_string()) {
+            if Self::is_stale_error(&err) {
+                *guard = None;
+            }
+            return None;
+        }
+        match fs::read_to_string(d.join("lenovo_qi_value")) {
+            Ok(s) => s.trim().parse::<i32>().ok(),
+            Err(err) => {
+                if Self::is_stale_error(&err) {
+                    *guard = None;
+                }
+                None
+            }
+        }
+    }
+
     pub fn set(&self, prop: i32, value: i32) -> bool {
         for _ in 0..12 {
-            {
-                let mut guard = lock_unpoison(&self.dir);
-                if let Some(d) = Self::resolve_dir_locked(&mut guard) {
-                    if fs::write(d.join("lenovo_qi_prop"), prop.to_string()).is_ok()
-                        && fs::write(d.join("lenovo_qi_value"), value.to_string()).is_ok()
-                    {
-                        return true;
-                    }
-                }
+            if self.set_once(prop, value) {
+                return true;
             }
             std::thread::sleep(Duration::from_millis(120));
         }
@@ -80,17 +144,8 @@ impl LenovoHqSysfs {
 
     pub fn get(&self, prop: i32) -> Option<i32> {
         for _ in 0..12 {
-            {
-                let mut guard = lock_unpoison(&self.dir);
-                if let Some(d) = Self::resolve_dir_locked(&mut guard) {
-                    if fs::write(d.join("lenovo_qi_prop"), prop.to_string()).is_ok() {
-                        if let Ok(s) = fs::read_to_string(d.join("lenovo_qi_value")) {
-                            if let Ok(v) = s.trim().parse::<i32>() {
-                                return Some(v);
-                            }
-                        }
-                    }
-                }
+            if let Some(v) = self.get_once(prop) {
+                return Some(v);
             }
             std::thread::sleep(Duration::from_millis(120));
         }
@@ -99,8 +154,15 @@ impl LenovoHqSysfs {
 
     pub fn set_pen_attached(&self, attached: bool) {
         let mut guard = lock_unpoison(&self.dir);
-        if let Some(d) = Self::resolve_dir_locked(&mut guard) {
-            let _ = fs::write(d.join("pen_attached"), if attached { "1\n" } else { "0\n" });
+        if let Some(d) = Self::resolve_dir_locked(&mut guard, &self.devices_root) {
+            if let Err(err) = fs::write(
+                d.join("pen_attached"),
+                if attached { "1\n" } else { "0\n" },
+            ) {
+                if Self::is_stale_error(&err) {
+                    *guard = None;
+                }
+            }
         }
     }
 }
@@ -353,16 +415,27 @@ pub fn decode_protection_limit(raw: i32) -> Option<u8> {
 /// Apply 90% / 100% battery charge protection ("旁路供电") to Lenovo ADSP firmware
 /// (`HQ_PROP_PROTECTION_SETTING`, `HQ_PROP_PROTECTION_SETTING_EU`, `HQ_PROP_RECHARGE_SETTING`),
 /// and mirror the target value onto standard sysfs `charge_control_end_threshold` for consistency.
-pub fn apply_charge_limit(hq: &LenovoHqSysfs, limit: u8) -> bool {
+///
+/// `charge_blocked` is the latched USB-C over-temperature stop (`ThermalGuard`): when true,
+/// or when the primary `prop 29` protection setting fails to write, charging (`prop 28 = 1`)
+/// is never re-enabled. Callers must re-assert `prop 28 = 0` when `charge_blocked` is true.
+pub fn apply_charge_limit(hq: &LenovoHqSysfs, limit: u8, charge_blocked: bool) -> bool {
     let normalized = normalize_charge_limit(limit);
     let (encoded, recharge_start) = encode_protection_setting(normalized);
 
     let adsp_wrote = hq.set(HQ_PROP_PROTECTION_SETTING, encoded);
+    if !adsp_wrote {
+        // Never open charging when the ADSP reject/ignored the 90% protection setting.
+        return false;
+    }
     let _ = hq.set(HQ_PROP_PROTECTION_SETTING_EU, encoded);
     let _ = hq.set(HQ_PROP_RECHARGE_SETTING, recharge_start);
 
-    // Ensure charging itself remains enabled (`prop 28 = 1`) so ADSP regulates at the target stop %
-    let _ = hq.set(HQ_PROP_CHARGING_ENABLE, 1);
+    // Ensure charging itself remains enabled (`prop 28 = 1`) only when writing the protection
+    // setting succeeded and USB-C over-temperature is not latched.
+    if !charge_blocked {
+        let _ = hq.set(HQ_PROP_CHARGING_ENABLE, 1);
+    }
 
     let candidates = [
         "/sys/class/power_supply/qcom-battmgr-bat/charge_control_end_threshold",
@@ -374,7 +447,35 @@ pub fn apply_charge_limit(hq: &LenovoHqSysfs, limit: u8) -> bool {
             let _ = fs::write(path, format!("{normalized}\n"));
         }
     }
-    adsp_wrote
+    true
+}
+
+/// Apply the charge limit and unconditionally re-assert a latched USB-C over-temperature
+/// charging stop afterwards — deliberately outside any `if applied` branch, because a failed
+/// `prop 29` write (`applied == false`) must still force `HQ_PROP_CHARGING_ENABLE = 0`.
+pub fn apply_charge_limit_preserving_stop(
+    hq: &LenovoHqSysfs,
+    limit: u8,
+    charge_blocked: bool,
+) -> bool {
+    let applied = apply_charge_limit(hq, limit, charge_blocked);
+    if charge_blocked {
+        let _ = hq.set(HQ_PROP_CHARGING_ENABLE, 0);
+    }
+    applied
+}
+
+/// Enable/disable ADSP charging entirely (`HQ_PROP_CHARGING_ENABLE`). Used by the USB-C
+/// receptacle thermal guard to stop charging while the connector is critically hot; the
+/// normal charge-limit path re-enables charging (`1`) when (re)applying its protection setting,
+/// so callers must re-assert a latched stop after `apply_charge_limit` (e.g. across S3 resume).
+pub fn set_charging_enabled(hq: &LenovoHqSysfs, enabled: bool) -> bool {
+    hq.set(HQ_PROP_CHARGING_ENABLE, i32::from(enabled))
+}
+
+/// Read back `HQ_PROP_CHARGING_ENABLE` (`Some(true)` = charging allowed).
+pub fn read_charging_enabled(hq: &LenovoHqSysfs) -> Option<bool> {
+    hq.get(HQ_PROP_CHARGING_ENABLE).map(|v| v != 0)
 }
 
 pub fn read_charge_limit_from_adsp(hq: &LenovoHqSysfs, fallback: u8) -> u8 {
@@ -424,18 +525,37 @@ fn find_flash_v4l_subdevs() -> Vec<PathBuf> {
     out
 }
 
-/// Toggle rear camera dual-LED torch (`v4l-subdev*` `led_mode=2`/`0` first since camera stack holds LED sysfs,
-/// falling back to `/sys/class/leds/*torch*|*flash*`).
-pub fn set_torch(on: bool) -> bool {
-    // 1. V4L2 flash subdevices (`intensity_torch_mode=100000` + `led_mode=2`, or `led_mode=0`)
+/// V4L2 `intensity_torch_mode` value for a derate percentage (`100%` -> `100000`, `50%` -> `50000`).
+pub fn torch_v4l2_intensity(pct: u8) -> u32 {
+    u32::from(pct.min(100)) * 1_000
+}
+
+/// Sysfs `/sys/class/leds/*torch*|flash*/brightness` value for a derate percentage.
+/// `0%` writes `0`; any non-zero level keeps at least 1 so a dimmed torch stays on.
+pub fn torch_sysfs_brightness(max_b: u32, pct: u8) -> u32 {
+    let pct = pct.min(100);
+    if pct == 0 {
+        0
+    } else {
+        ((max_b as u64 * u64::from(pct)) / 100).max(1) as u32
+    }
+}
+
+/// Set rear camera dual-LED torch at a brightness percentage (`0` = off, `100` = full).
+/// Used by the camera-flash NTC guard to derate (`50%`) or force off (`0%`) an overheated torch.
+pub fn set_torch_pct(pct: u8) -> bool {
+    let pct = pct.min(100);
+    let intensity = torch_v4l2_intensity(pct);
+    // 1. V4L2 flash subdevices (`intensity_torch_mode=...` + `led_mode=2`, or `led_mode=0`)
     let subdevs = find_flash_v4l_subdevs();
     if !subdevs.is_empty() {
         let mut any_ok = false;
         for subdev in subdevs {
             let dev_s = subdev.to_string_lossy().into_owned();
-            let st = if on {
+            let st = if pct > 0 {
+                let mode_arg = format!("intensity_torch_mode={intensity}");
                 Command::new("/usr/bin/v4l2-ctl")
-                    .args(["-d", &dev_s, "-c", "intensity_torch_mode=100000", "-c", "led_mode=2"])
+                    .args(["-d", &dev_s, "-c", &mode_arg, "-c", "led_mode=2"])
                     .status()
             } else {
                 Command::new("/usr/bin/v4l2-ctl")
@@ -461,7 +581,7 @@ pub fn set_torch(on: bool) -> bool {
                     .ok()
                     .and_then(|s| s.trim().parse::<u32>().ok())
                     .unwrap_or(100);
-                let target = if on { (max_b / 2).max(1) } else { 0 };
+                let target = torch_sysfs_brightness(max_b, pct);
                 if fs::write(e.path().join("brightness"), format!("{target}\n")).is_ok() {
                     hit = true;
                 }
@@ -474,9 +594,168 @@ pub fn set_torch(on: bool) -> bool {
     false
 }
 
+/// Toggle rear camera dual-LED torch (`v4l-subdev*` `led_mode=2`/`0` first since camera stack holds LED sysfs,
+/// falling back to `/sys/class/leds/*torch*|*flash*`).
+pub fn set_torch(on: bool) -> bool {
+    set_torch_pct(if on { 100 } else { 0 })
+}
+
+/// `/sys/class/leds` root used by the dual-tone camera flash nodes.
+pub const LED_CLASS_DIR: &str = "/sys/class/leds";
+/// `spmi-adc5-gen3` PMIC ADC exposing `pm8550_cam_flash_therm`.
+pub const IIO_ADC_DIR: &str = "/sys/bus/iio/devices/iio:device0";
+
+/// Scale a duty byte (`0..=255`) by a node's `max_brightness` (both flash nodes are 255).
+pub fn led_duty_for_max(duty: u8, max_brightness: u32) -> u32 {
+    if max_brightness == 0 || max_brightness == u32::from(crate::dual_led::LED_MAX_BRIGHTNESS) {
+        return u32::from(duty);
+    }
+    let max_b = max_brightness.min(u32::from(crate::dual_led::LED_MAX_BRIGHTNESS));
+    ((u32::from(duty) * max_b + 127) / 255).min(max_b)
+}
+
+/// Write the dual-tone LED duty pair under an arbitrary `class/leds` directory.
+///
+/// Used by `tb520fu-safetyd` (`white:flash-1` = cool, `yellow:flash-0` = warm) and by the
+/// unit tests (temp dir mock). A missing node is reported through `Err` while the other
+/// node is still written so a single failed LED never leaves the lamp stuck on.
+pub fn write_dual_led_at(
+    leds_root: &Path,
+    duty: crate::dual_led::LedDuty,
+) -> Result<(), String> {
+    use crate::dual_led::{COOL_LED_NAME, WARM_LED_NAME};
+    let mut errors = Vec::new();
+    for (name, value) in [(COOL_LED_NAME, duty.cool), (WARM_LED_NAME, duty.warm)] {
+        let dir = leds_root.join(name);
+        let max_b = fs::read_to_string(dir.join("max_brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&m| m > 0)
+            .unwrap_or(255);
+        let target = led_duty_for_max(value, max_b);
+        if let Err(e) = fs::write(dir.join("brightness"), format!("{target}\n")) {
+            errors.push(format!("{name}: {e}"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Apply a mixed dual-tone duty pair to the real `/sys/class/leds` flash nodes.
+pub fn set_dual_led_duty(duty: crate::dual_led::LedDuty) -> bool {
+    write_dual_led_at(Path::new(LED_CLASS_DIR), duty).is_ok()
+}
+
+/// Scan one IIO device directory for the channel whose `*_label` equals `label` and parse
+/// its `in_temp*_input` millidegree reading. Returns `None` when the probe is absent or
+/// the reading is out of the plausible NTC range (same bounds as `dual_led::TEMP_*`).
+pub fn read_iio_temp_from_dir(dir: &Path, label: &str) -> Option<f64> {
+    let entries = fs::read_dir(dir).ok()?;
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let Some(stem) = name.strip_suffix("_label") else {
+            continue;
+        };
+        let got = fs::read_to_string(e.path()).unwrap_or_default();
+        if got.trim() != label {
+            continue;
+        }
+        let input = dir.join(format!("{stem}_input"));
+        let raw = fs::read_to_string(input).ok()?;
+        return crate::dual_led::parse_iio_temp_c(&raw);
+    }
+    None
+}
+
+/// Read the camera-flash NTC (`pm8550_cam_flash_therm`) from the on-board `iio:device0`.
+pub fn read_flash_therm_c() -> Option<f64> {
+    read_iio_temp_from_dir(Path::new(IIO_ADC_DIR), crate::dual_led::LABEL_FLASH_THERM)
+}
+
+/// Pure attribute predicate identifying Waydroid `tb520fu-inputd` `/dev/uinput` clone nodes
+/// mirrored onto the shared host kernel (`/sys/devices/virtual/input/*`).
+///
+/// Preserves genuine host virtual input devices that also live under `/sys/devices/virtual/`:
+/// - Novatek SPI stylus `NVTCapacitivePen` (`phys="input/pen"`, `id/version="0000"`)
+/// - BLE stylus UHID (`Lenovo Tab Pen Pro *` under `/sys/devices/virtual/misc/uhid/...`)
+/// - `BlueZ * (MCS)` (`phys="<bt-mac>"`, `id/version="0000"`)
+/// - `ydotoold virtual device` (`phys=""`, `name="ydotoold virtual device"`)
+pub fn is_waydroid_uinput_clone_attrs(
+    canon_dev_path: &str,
+    name: &str,
+    phys: &str,
+    version: &str,
+) -> bool {
+    let name = name.trim();
+    let phys = phys.trim();
+    let version = version.trim();
+
+    if phys.starts_with("waydroid-bridge/") || name.starts_with("waydroid-") {
+        return true;
+    }
+    if !canon_dev_path.starts_with("/sys/devices/virtual/input/") {
+        return false;
+    }
+    name.starts_with("Lenovo External Touch ")
+        || phys == "input/ts"
+        || (phys == "input/pen" && version == "0001")
+        || phys.starts_with("lenovo-kb/")
+        || phys.starts_with("gpio-keys/")
+        || phys.starts_with("pmic_pwrkey/")
+        || phys.starts_with("pmic_resin/")
+        || phys.starts_with("qwerty/")
+        || phys == "ALSA"
+}
+
+/// Returns `true` if `/sys/class/input/eventN/device` (`dev_dir`) is a Waydroid `uinput` clone
+/// that host daemons (`tb520fu-tuned` / `tb520fu-safetyd`) must ignore to prevent host-container
+/// feedback wakeups and false 120 Hz / CPU input boosts.
+pub fn is_waydroid_uinput_clone(dev_dir: &Path) -> bool {
+    let canon = fs::canonicalize(dev_dir)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = fs::read_to_string(dev_dir.join("name")).unwrap_or_default();
+    let phys = fs::read_to_string(dev_dir.join("phys")).unwrap_or_default();
+    let version = fs::read_to_string(dev_dir.join("id/version")).unwrap_or_default();
+    is_waydroid_uinput_clone_attrs(&canon, &name, &phys, &version)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn torch_derate_scales_v4l2_intensity_and_sysfs_brightness() {
+        assert_eq!(torch_v4l2_intensity(0), 0);
+        assert_eq!(torch_v4l2_intensity(50), 50_000);
+        assert_eq!(torch_v4l2_intensity(100), 100_000);
+        assert_eq!(torch_v4l2_intensity(250), 100_000);
+
+        assert_eq!(torch_sysfs_brightness(255, 0), 0);
+        assert_eq!(torch_sysfs_brightness(255, 100), 255);
+        assert_eq!(torch_sysfs_brightness(255, 50), 127);
+        assert_eq!(torch_sysfs_brightness(1, 50), 1);
+        assert_eq!(torch_sysfs_brightness(0, 100), 1);
+        assert_eq!(torch_sysfs_brightness(255, 250), 255);
+    }
+
+    #[test]
+    fn hq_sysfs_charging_enable_roundtrips() {
+        let dir = temp_mock_dir("chgen");
+        fs::write(dir.join("lenovo_qi_value"), "1").unwrap();
+        let hq = mock_hq_with_dir(dir);
+        assert!(set_charging_enabled(&hq, false));
+        assert_eq!(fs::read_to_string(hq.dir.lock().unwrap().as_ref().unwrap().join("lenovo_qi_value")).unwrap(), "0");
+        assert_eq!(read_charging_enabled(&hq), Some(false));
+        assert!(set_charging_enabled(&hq, true));
+        assert_eq!(read_charging_enabled(&hq), Some(true));
+        let _ = fs::remove_dir_all(hq.dir.lock().unwrap().as_ref().unwrap());
+    }
 
     #[test]
     fn encode_and_decode_lenovo_protection_setting() {
@@ -495,7 +774,10 @@ mod tests {
 
     fn mock_hq_with_dir(dir: PathBuf) -> LenovoHqSysfs {
         LenovoHqSysfs {
-            dir: Mutex::new(Some(dir)),
+            dir: Mutex::new(Some(dir.clone())),
+            devices_root: dir,
+            #[cfg(test)]
+            fail_prop: Mutex::new(None),
         }
     }
 
@@ -560,8 +842,8 @@ mod tests {
     fn g31_mock_hq_apply_charge_limit_and_fallback_probe() {
         let dir = temp_mock_dir("limit");
         let hq = mock_hq_with_dir(dir.clone());
-        assert!(apply_charge_limit(&hq, 90));
-        // Final write in apply_charge_limit enables prop 28 = 1
+        assert!(apply_charge_limit(&hq, 90, false));
+        // Final write in apply_charge_limit enables prop 28 = 1 when charging is allowed.
         assert_eq!(fs::read_to_string(dir.join("lenovo_qi_prop")).unwrap(), "28");
         assert_eq!(fs::read_to_string(dir.join("lenovo_qi_value")).unwrap(), "1");
 
@@ -599,5 +881,213 @@ mod tests {
         assert_eq!(hc.charge_limit, 80);
         assert_eq!(hc.power_profile, "balanced");
         assert!(hc.high_refresh);
+    }
+
+    #[test]
+    fn waydroid_uinput_clone_filter_matches_clones_and_preserves_real_host_devices() {
+        // Real hardware devices under /sys/devices/platform/... -> NEVER ignored
+        assert!(!is_waydroid_uinput_clone_attrs(
+            "/sys/devices/platform/soc@0/ac0000.geniqup/a90000.spi/spi_master/spi0/spi0.0/input/input226",
+            "NVTCapacitiveTouchScreen",
+            "input/ts",
+            "0000",
+        ));
+        assert!(!is_waydroid_uinput_clone_attrs(
+            "/sys/devices/platform/soc@0/8c0000.geniqup/888000.serial/serial1/serial1-0/input/input3",
+            "Lenovo Keyboard Pack For Yoga Tab",
+            "lenovo-kb/input0",
+            "0010",
+        ));
+        assert!(!is_waydroid_uinput_clone_attrs(
+            "/sys/devices/platform/soc@0/c400000.spmi/pwrkey/input/input6",
+            "pmic_pwrkey",
+            "pmic_pwrkey/input0",
+            "0000",
+        ));
+
+        // Real host virtual / UHID input devices -> NEVER ignored
+        assert!(!is_waydroid_uinput_clone_attrs(
+            "/sys/devices/virtual/input/input227",
+            "NVTCapacitivePen",
+            "input/pen",
+            "0000",
+        ));
+        assert!(!is_waydroid_uinput_clone_attrs(
+            "/sys/devices/virtual/misc/uhid/0005:17EF:61A1.0004/input/input262",
+            "Lenovo Tab Pen Pro Mouse",
+            "02:00:00:00:00:01",
+            "0001",
+        ));
+        assert!(!is_waydroid_uinput_clone_attrs(
+            "/sys/devices/virtual/input/input10",
+            "BlueZ 5.88 (MCS)",
+            "02:00:00:00:00:01",
+            "0000",
+        ));
+        assert!(!is_waydroid_uinput_clone_attrs(
+            "/sys/devices/virtual/input/input109",
+            "ydotoold virtual device",
+            "",
+            "0001",
+        ));
+
+        // Waydroid tb520fu-inputd virtual uinput clones -> ALL ignored
+        for (name, phys) in [
+            ("NVTCapacitiveTouchScreen", "input/ts"),
+            ("Lenovo Keyboard Pack For Yoga Tab Touchpad", "lenovo-kb/input1"),
+            ("Lenovo Keyboard Pack For Yoga Tab Keyboard", "lenovo-kb/input0"),
+            ("NVTCapacitivePen", "input/pen"),
+            ("gpio-keys", "gpio-keys/input0"),
+            ("pmic_pwrkey", "pmic_pwrkey/input0"),
+            ("pmic_resin", "pmic_resin/input0"),
+            ("qwerty", "qwerty/input0"),
+            ("pineapple-qrd-snd-card Headset Jack", "ALSA"),
+            ("Lenovo External Touch 1", "usb-xhci-hcd.1.auto-1/input0"),
+        ] {
+            assert!(
+                is_waydroid_uinput_clone_attrs(
+                    "/sys/devices/virtual/input/input320",
+                    name,
+                    phys,
+                    "0001",
+                ),
+                "expected Waydroid uinput clone ({name}, {phys}) to be filtered"
+            );
+        }
+    }
+
+    #[test]
+    fn write_dual_led_at_writes_both_nodes_and_reports_missing() {
+        let root = temp_mock_dir("leds");
+        for name in ["white:flash-1", "yellow:flash-0"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("max_brightness"), "255\n").unwrap();
+        }
+        let duty = crate::dual_led::mix_leds(100, 4000, 100);
+        assert!(write_dual_led_at(&root, duty).is_ok());
+        let cool: u32 = fs::read_to_string(root.join("white:flash-1/brightness"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let warm: u32 = fs::read_to_string(root.join("yellow:flash-0/brightness"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!((cool, warm), (u32::from(duty.cool), u32::from(duty.warm)));
+        assert_eq!(cool + warm, 255);
+
+        // Turning off writes 0 to both nodes.
+        assert!(write_dual_led_at(&root, crate::dual_led::LedDuty::OFF).is_ok());
+        assert_eq!(
+            fs::read_to_string(root.join("white:flash-1/brightness")).unwrap().trim(),
+            "0"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("yellow:flash-0/brightness")).unwrap().trim(),
+            "0"
+        );
+
+        // A missing warm node still updates the cool node and reports an error.
+        fs::remove_dir_all(root.join("yellow:flash-0")).unwrap();
+        let err = write_dual_led_at(&root, crate::dual_led::mix_leds(100, 5000, 100)).unwrap_err();
+        assert!(err.contains("yellow:flash-0"), "err: {err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn led_duty_scales_with_node_max_brightness() {
+        assert_eq!(led_duty_for_max(255, 255), 255);
+        assert_eq!(led_duty_for_max(0, 255), 0);
+        assert_eq!(led_duty_for_max(255, 100), 100);
+        assert_eq!(led_duty_for_max(128, 0), 128);
+        assert_eq!(led_duty_for_max(127, 255), 127);
+    }
+
+    #[test]
+    fn h04_05_charge_limit_never_enables_charge_when_blocked_or_prop29_fails() {
+        let dir = temp_mock_dir("charge-guard");
+        let hq = mock_hq_with_dir(dir.clone());
+        fs::write(dir.join("lenovo_qi_value"), "1").unwrap();
+
+        // Latched USB-C thermal stop: apply_charge_limit must not write prop 28 = 1.
+        assert!(apply_charge_limit(&hq, 90, true));
+        assert_eq!(fs::read_to_string(dir.join("lenovo_qi_prop")).unwrap(), "31");
+        assert_eq!(fs::read_to_string(dir.join("lenovo_qi_value")).unwrap(), "85");
+
+        // Even when prop 29 fails (`applied == false`), the preserving helper still forces
+        // HQ_PROP_CHARGING_ENABLE = 0.
+        fs::write(dir.join("lenovo_qi_value"), "1").unwrap();
+        *lock_unpoison(&hq.fail_prop) = Some(HQ_PROP_PROTECTION_SETTING);
+        assert!(!apply_charge_limit_preserving_stop(&hq, 90, true));
+        assert_eq!(fs::read_to_string(dir.join("lenovo_qi_prop")).unwrap(), "28");
+        assert_eq!(fs::read_to_string(dir.join("lenovo_qi_value")).unwrap(), "0");
+
+        // prop 29 failure with no thermal block must also refuse to write prop 28 = 1.
+        fs::write(dir.join("lenovo_qi_prop"), "99").unwrap();
+        fs::write(dir.join("lenovo_qi_value"), "111").unwrap();
+        assert!(!apply_charge_limit(&hq, 90, false));
+        assert_eq!(fs::read_to_string(dir.join("lenovo_qi_prop")).unwrap(), "99");
+        assert_eq!(fs::read_to_string(dir.join("lenovo_qi_value")).unwrap(), "111");
+
+        // Normal path with no thermal block still writes 28 = 1 after prop 29 succeeds.
+        *lock_unpoison(&hq.fail_prop) = None;
+        assert!(apply_charge_limit(&hq, 90, false));
+        assert_eq!(fs::read_to_string(dir.join("lenovo_qi_prop")).unwrap(), "28");
+        assert_eq!(fs::read_to_string(dir.join("lenovo_qi_value")).unwrap(), "1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h04_06_ssr_renumber_invalidates_cached_hq_sysfs_dir() {
+        let root = temp_mock_dir("ssr");
+        let old = root.join("pmic_glink.power-supply.0");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("lenovo_qi_value"), "85090").unwrap();
+        let hq = LenovoHqSysfs {
+            dir: Mutex::new(Some(old.clone())),
+            devices_root: root.clone(),
+            #[cfg(test)]
+            fail_prop: Mutex::new(None),
+        };
+        assert_eq!(hq.get_once(HQ_PROP_PROTECTION_SETTING), Some(85_090));
+
+        // Simulate ADSP SSR: `.0` disappears and the power-supply device re-enumerates as `.1`.
+        fs::remove_dir_all(&old).unwrap();
+        let new = root.join("pmic_glink.power-supply.1");
+        fs::create_dir_all(&new).unwrap();
+        fs::write(new.join("lenovo_qi_value"), "75080").unwrap();
+
+        // Stale cached path is dropped on ENOENT and re-probed to `.1`.
+        assert_eq!(hq.get_once(HQ_PROP_PROTECTION_SETTING), Some(75_080));
+        assert_eq!(lock_unpoison(&hq.dir).as_deref(), Some(new.as_path()));
+        assert!(hq.set_once(HQ_PROP_CHARGING_ENABLE, 0));
+        assert_eq!(fs::read_to_string(new.join("lenovo_qi_prop")).unwrap(), "28");
+        assert_eq!(fs::read_to_string(new.join("lenovo_qi_value")).unwrap(), "0");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_iio_temp_by_label_finds_probe_and_ignores_others() {
+        let dir = temp_mock_dir("iio");
+        for (ch, label, val) in [
+            ("in_temp1", "pm8550b_usb1_conn_therm", "30100\n"),
+            ("in_temp7", "pm8550_cam_flash_therm", "26100\n"),
+            ("in_temp9", "pm8550_quiet_therm", "33000\n"),
+        ] {
+            fs::write(dir.join(format!("{ch}_label")), format!("{label}\n")).unwrap();
+            fs::write(dir.join(format!("{ch}_input")), val).unwrap();
+        }
+        let t = read_iio_temp_from_dir(&dir, "pm8550_cam_flash_therm").unwrap();
+        assert!((t - 26.1).abs() < 1e-6);
+        assert!(read_iio_temp_from_dir(&dir, "absent_probe").is_none());
+
+        // Unparseable / out-of-range reading fails to None instead of panicking.
+        fs::write(dir.join("in_temp7_input"), "garbage\n").unwrap();
+        assert!(read_iio_temp_from_dir(&dir, "pm8550_cam_flash_therm").is_none());
+        fs::write(dir.join("in_temp7_input"), "999000\n").unwrap();
+        assert!(read_iio_temp_from_dir(&dir, "pm8550_cam_flash_therm").is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

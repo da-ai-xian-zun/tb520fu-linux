@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+[Desktop Entry]
+Type=Application
+Name=Side-by-Side Link Console
+Name[zh_CN]=并肩控制台
+Exec=tb520fu-link-panel
+Icon=network-wired
+StartupWMClass=tb520fu-link-panel
+Terminal=false
+Categories=Network;Utility;

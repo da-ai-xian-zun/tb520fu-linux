@@ -43,6 +43,7 @@ center_focused_column = "never"
 launch_mode = "new-col"
 
 gaps = 12
+outer_flush = false
 corner_radius = 8
 border_width = 2
 border_color = "#3b82f6"

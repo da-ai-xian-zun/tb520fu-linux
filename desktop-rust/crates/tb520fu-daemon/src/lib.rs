@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
+pub mod audio_field;
 pub mod autobright;
+pub mod dual_led;
 pub mod haptics_stylus;
 pub mod hardware;
 pub mod pen_charge;
@@ -9,3 +11,4 @@ pub mod sched;
 pub mod sd_notify;
 pub mod sync_util;
 pub mod telemetry;
+pub mod thermal;
